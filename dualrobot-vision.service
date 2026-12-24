@@ -1,0 +1,20 @@
+[Unit]
+Description=DualRobotAgent local SAM3 and LingBot-Depth inference
+StartLimitIntervalSec=900
+StartLimitBurst=3
+
+[Service]
+Type=simple
+WorkingDirectory=%h/python_project/Fast_Practics_Agent_System/DualRobotAgent
+ExecStart=%h/miniconda3/envs/Robot_Agent/bin/python -u -m dual_agent.service serve
+Environment=HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 HF_HUB_DISABLE_PROGRESS_BARS=1 OMP_NUM_THREADS=4
+RuntimeDirectory=dualrobot-vision
+RuntimeDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=8
+TimeoutStopSec=12
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
