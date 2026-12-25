@@ -1,5 +1,7 @@
 # DualRobotAgent 在 Ubuntu 上的安装与复现
 
+[原生 Ubuntu 迁移注意事项与分项验收](UBUNTU_NOTES.md) · 先区分环境可用、流程跑通与装配成功。
+
 面向 Ubuntu 24.04 x86_64，使用 Bash 和 Conda 独立环境。参考环境为 Ubuntu 24.04 / WSL2、Python 3.10.22、MuJoCo 3.3.7。项目支持模拟工位和双 PiPER 仿真。这里的操作不会连接真机。
 
 **迁移时先看这里**　只运行双臂仿真，完成第 1 至 3 节即可。需要本地视觉时，另行复制原机的 `model/sam3/` 和 `model/lingbot-depth/`，并完成第 4 节。测试源码和验证脚本均保留，运行测试是可选的。旧测试记录、缓存、权重和密钥不会随克隆迁移。
