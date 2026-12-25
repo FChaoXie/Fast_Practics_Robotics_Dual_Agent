@@ -4,13 +4,12 @@
 
 ~~~bash
 conda activate Robot_Agent
-cd /home/casia/python_project/Fast_Practics_Agent_System/DualRobotAgent
+cd "$HOME/python_project/Fast_Practics_Agent_System/DualRobotAgent"
 python -m dual_agent sim --brief "根据力觉找到稳定接触位置" --sensor bad_depth
 ~~~
 
 `--sensor bad_depth` 用于复现深度完全缺失，可省略。配置密钥后，`--brief` 默认使用 GPT-6.3 Astra High。传入 `--planner local` 可离线复现实验。任务描述、反馈摘要和补充建议可能发送给模型。使用新运动控制策略时见 [ASTRA.md](ASTRA.md)。
 
-[实测摘要](runs/autonomy-c40d4d38a6/summary.json)中，图像提供了水平方向，深度无有效值。第一次在模拟位置 3 试探，法向响应 0.5，侧向偏差 −1。E 采样后退回，重新观察并修正候选位置。第二次在位置 2 得到法向响应 1.0、侧向偏差 0。系统确认回退并完成。共四次模拟提交，零次人类咨询。可查看[逐轮事件](runs/autonomy-c40d4d38a6/auto.json)。
 
 ## 原先限制了哪些动作
 
@@ -74,5 +73,3 @@ print(result["progress"]["evidence"]["probe_cycle"])
 python -m unittest discover
 python tools/verify_autonomy.py
 ~~~
-
-本机 81 项测试通过。独立进程验证覆盖自主执行、保留暂停进程和另一个终端提供建议后继续。测试使用本地规则和模拟的文本模型回复，未调用外部大模型。每次验证写入独立的 `runs/autonomy-*/` 目录。

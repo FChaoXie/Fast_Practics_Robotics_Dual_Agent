@@ -36,6 +36,7 @@ def main(argv=None):
     group.add_argument("--task",choices=[*ALL, *SIM_SINGLE, *VISION_SINGLE])
     group.add_argument("--brief")
     parser.add_argument("--planner",choices=["auto","local","chat"],default="auto")
+    parser.add_argument("--monitor",action=argparse.BooleanOptionalAction,default=None)
     parser.add_argument("--job")
     parser.add_argument("--resume",action="store_true",help="Resume a pending, identical read-only vision job")
     parser.add_argument("--runs",type=Path,default=ROOT/"runs")
@@ -108,6 +109,11 @@ def main(argv=None):
     executor=ExecuteAgent(args.runs,models,reasoner=planner)
     options=dict(job=job,frame=frame,target=args.target,station=station,threshold=args.threshold,
                  brief=args.brief or "",resume=args.resume,dynamic=args.dynamic)
+    from .monitor import episode
+    with episode(args.runs,args.brief or args.task,args.monitor,frame) as trace:
+        return execute_task(args,executor,planner,permitted,options,trace)
+
+def execute_task(args,executor,planner,permitted,options,trace):
     if args.once:
         out=executor.execute(plan=planner.plan(args.brief or "",permitted,args.task,dynamic=args.dynamic),**options)
     else:
@@ -116,11 +122,16 @@ def main(argv=None):
         out=executor.run(task=args.task,on_pause=notify,**options)
     print(json.dumps(out,ensure_ascii=False,indent=2,allow_nan=False))
     status=out["execution"]["status"] if "execution" in out else out["status"]
+    if trace:
+        trace.emit("result",status=status)
     return 0 if status in ("VERIFIED_SIM","OBSERVED") else 2
 
 if __name__=="__main__":
     try:
         sys.exit(main())
+    except KeyboardInterrupt:
+        print("已由操作员取消任务",file=sys.stderr)
+        sys.exit(130)
     except (ValueError,FileNotFoundError,ServiceError) as exc:
         print(json.dumps({"status":"BLOCKED","reason":str(exc)},ensure_ascii=False),file=sys.stderr)
         sys.exit(2)

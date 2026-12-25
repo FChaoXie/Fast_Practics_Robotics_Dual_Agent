@@ -1,4 +1,35 @@
 {
+  "monitor": {
+    "_comment": "独立只读监控，按实际采集批次保存预览。可通过 --monitor 或 --no-monitor 覆盖。",
+    "enabled": {"value": false, "comment": "默认是否为普通 Agent 任务启用监控。装配台命令行默认开启。"},
+    "serve": {"value": true, "comment": "开启监控时自动启动本地网页服务。关闭后只记录，稍后可单独启动网页。"},
+    "port": {"value": 8878, "comment": "监控服务起始端口，仅绑定 127.0.0.1。"},
+    "preview_width": {"value": 800, "comment": "预览图最大宽度，单位像素，不改变机器人使用的原始数组。"},
+    "jpeg_quality": {"value": 82, "comment": "监控预览 JPEG 压缩质量，范围 1 到 95。"},
+    "refresh_ms": {"value": 500, "comment": "页面查询新事件的间隔，毫秒。刷新不会触发拍摄。"},
+    "pending_groups": {"value": 4, "comment": "最多等待传输的图像组数，队列满时跳过预览并记录缺失。"}
+  },
+  "planner_retry": {
+    "_comment": "对临时限流、部分 5xx、408、连接重置、超时、TLS 意外断开和 DNS 故障做有限重试。证书校验失败不重试。装配在线会话遇到明确计费问题或重试耗尽时等待人工处理。",
+    "retries": {"value": 3, "comment": "每轮规划最多追加的 HTTP 尝试次数。0 表示不重试。"},
+    "base_delay_s": {"value": 2.0, "comment": "服务未给出等待时间时的初始退避秒数，随后递增并加入随机抖动。"},
+    "total_wait_s": {"value": 90.0, "comment": "每轮累计退避等待上限，不含网络耗时。服务要求更久时结束自动重试，交给上层处理。"}
+  },
+  "assembly_agent": {
+    "_comment": "MuJoCo 自主装配入口预算。运动与外发图片分别由命令行显式授权。",
+    "max_requests": {"value": 30, "comment": "在线装配每份授权可用的规划轮数，包含看图和纠错。用尽后等待人工 /extend。"},
+    "max_calls": {"value": 128, "comment": "在线装配每份授权的工具分派上限，含技能内部动作、观察和本地重读。"}
+  },
+  "session": {
+    "_comment": "可选工具会话。默认在内存中处理，只有显式要求导出时才写结果文件。",
+    "memory_mb": {"value": 256, "comment": "会话数组缓存上限 MiB，优先淘汰最久未使用的数据。"},
+    "candidates": {"value": 16, "comment": "每轮提供给模型的扩展工具或技能候选上限，内置接口另列。"},
+    "max_calls": {"value": 64, "comment": "单次 run 或 execute 允许的工具调用次数，跨轮累积，包含嵌套调用。"},
+    "max_requests": {"value": 3, "comment": "每次自然语言任务的请求上限，含看图和依据反馈继续规划。"},
+    "image_side": {"value": 768, "comment": "按需发给视觉模型的图片最长边，单位像素。"},
+    "max_skew_ms": {"value": 20, "comment": "多路相机同组曝光最大时差，毫秒。"},
+    "reprojection_px": {"value": 2.0, "comment": "三角测量两视图各自允许的最大重投影误差，像素。"}
+  },
   "mission": {
     "_comment": "持续任务与人工建议。提问额度按同一个外层任务累计。",
     "max_questions": {"value": 2, "comment": "最多主动向人提问多少次。0 表示不主动提问。额度用尽仍可等待条件变化或 advise。"},
@@ -25,8 +56,8 @@
   },
   "recovery": {
     "_comment": "E 异常恢复。恢复次数、向 R 重选次数和人工咨询次数各自计数。",
-    "max_recoveries": {"value": 5, "comment": "每次执行共享的额外恢复次数。0 关闭额外恢复。"},
-    "max_replans": {"value": 2, "comment": "恢复时最多向 R 请求几次方法重选。达到上限后采用本地首选。"},
+    "max_recoveries": {"value": 5, "comment": "预设执行各阶段独立的额外恢复次数。工具会话按采集、视觉、几何、计算、运动、夹爪等阶段分别计数。0 关闭额外恢复。"},
+    "max_replans": {"value": 2, "comment": "预设流程达到上限后采用本地首选。工具会话每个阶段独立使用此值和 max_recoveries 的较小值，纠错仍计入任务总轮次及工具上限。"},
     "max_read_methods": {"value": 4, "comment": "单次只读恢复最多尝试的方法数，含原方法。"},
     "strict_after_failures": {"value": 2, "comment": "连续停滞或同阶段同类失败达到该次数时升级提醒。"},
     "retry_delay_s": {"value": 0.05, "comment": "临时故障重读前的等待秒数。"},

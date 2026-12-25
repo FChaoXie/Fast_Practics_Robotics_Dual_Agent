@@ -78,7 +78,7 @@ R 在前两轮的回复示例为 `{"choice":"local_holes","estimated_rounds":3}`
 
 ~~~bash
 conda activate Robot_Agent
-cd /home/casia/python_project/Fast_Practics_Agent_System/DualRobotAgent
+cd "$HOME/python_project/Fast_Practics_Agent_System/DualRobotAgent"
 python -m dual_agent vision --task locate --sample 0 --target floor --threshold 0.35 --job demo-view
 ~~~
 
@@ -101,7 +101,3 @@ python -m unittest discover
 python tools/verify_recovery.py
 python tools/verify_models.py
 ~~~
-
-Ubuntu 的 Robot_Agent 环境下 早期版本 66 项逻辑测试全部通过。[故障注入脚本](tools/verify_recovery.py) 在客户端模拟深度工具缺包，保留 SAM3 分割结果。脚本解除模拟故障并显式续跑，再注入两次超时。此样例没有满足插值条件的孔洞，E 自动复查服务并恢复深度调用。最后补回 1513 个像素，状态为 `OBSERVED`。SAM3 与 LingBot-Depth 各完成一次实际推理。测试没有卸载包、停止服务或连接真实机械臂。
-
-本机可查看[恢复摘要](runs/recovery-c80e939dc9/recovery.json)、[逐轮记录](runs/recovery-c80e939dc9/report.json)和[两个独立客户端的正常路径记录](runs/resident-20261224T012754Z-2b0888.json)。这些文件属于本机运行产物，重新执行验证脚本会生成独立的新任务。

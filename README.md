@@ -1,12 +1,24 @@
 # DualRobotAgent · 任务级规划与本地技能执行
 
+**[Ubuntu 24.04 安装与复现](UBUNTU.md)** · 可先运行离线双臂仿真，按需添加视觉模型和在线规划。
+
+[所有持续任务的分层恢复、暂停与人工建议](TASK_RECOVERY.md)
+
+[双 PiPER 自主装配、运动预检与离线 RAM 测试](ASSEMBLY_AGENT.md)
+
+[三相机快照、模型轮次与执行监控](MONITOR.md) · [本机监控页面](http://127.0.0.1:8878/)
+
+[工具会话、技能复用、视觉数据与性能验证](SESSION.md) · [会话规划提示词](dual_agent/session.md)
+
+[MuJoCo 双 PiPER 主动视觉装配台与测试指南](assembly/README.md) · [三相机和机器人安装参数](assembly/rig.json)
+
 [GPT-6.3 Astra High、按需建工具和隔离执行指南](ASTRA.md)
 
-[查看 R 提示词原文、自建工具流程与实测样例](TOOLMAKING.md)
+[查看 R 提示词原文、自建工具流程与示例](TOOLMAKING.md)
 
-[自主执行、力觉试探与暂停续行](AUTONOMY.md) · [进度监督、异常恢复与断点续跑](RECOVERY.md) · [常驻视觉服务](SERVICE.md) · [早期 GPU 联合推理基线](VERIFICATION.md)
+[自主执行、力觉试探与暂停续行](AUTONOMY.md) · [进度监督、异常恢复与断点续跑](RECOVERY.md) · [常驻视觉服务](SERVICE.md)
 
-项目根目录为 `/home/casia/python_project/Fast_Practics_Agent_System/DualRobotAgent`。使用已有的 **Robot_Agent** 环境，不需要另建环境。项目与 `Fast-RUA/`、`model/` 并列，模型权重按路径引用。
+下文命令在仓库根目录执行。建议将仓库克隆为 `DualRobotAgent`，可选视觉权重默认放在同级的 `model/`。
 
 ## 参数配置
 
@@ -14,6 +26,8 @@
 
 | 分类 | 常用参数 |
 |---|---|
+| `monitor` | 监控启用、只读服务、预览尺寸、JPEG 质量、刷新周期和排队上限 |
+| `session` | 工具候选、请求和调用预算、内存、图像尺寸、同步和重投影阈值 |
 | `mission` | `max_questions` 限制同一持续任务主动向人提问的次数，默认 2。设 0 不主动提问，仍可用 status / advise。需要执行后立即返回时用 --once |
 | `planning`、`model` | 调度选择次数、提醒轮数、上下文大小、模型名、推理强度、输出预算与网络超时 |
 | `recovery` | 恢复总额度、向 R 重选方法的次数、只读尝试上限与等待间隔。与人工提问分别计数 |
@@ -29,21 +43,21 @@
 
 ## 1. 快速运行
 
-**当前默认使用同一个常驻视觉服务**。命令行与 Python 共享权重，详见 [服务管理与任务恢复边界](SERVICE.md)。原 VERIFICATION.md 里的两次计时是切换前的进程内基线。
+**当前默认使用同一个常驻视觉服务**。命令行与 Python 共享权重，详见 [服务管理与任务恢复边界](SERVICE.md)。首次部署也可用 `--backend inprocess` 单进程运行视觉任务。
 
 在 Ubuntu 终端运行。已配置密钥时，`--brief` 默认使用 OpenAI GPT-6.3 Astra，推理强度为 high，会产生 API 调用和费用。离线使用请加 `--planner local`。
 
 ~~~bash
 conda activate Robot_Agent
-cd /home/casia/python_project/Fast_Practics_Agent_System/DualRobotAgent
-python -m dual_agent doctor
-python -m unittest discover
-python -m dual_agent sim --brief "根据力觉找到稳定接触位置" --sensor bad_depth
-python -m dual_agent sim --task reframe_sim
-python -m dual_agent vision --sample 0 --brief "分割地面并进行三维定位" --target floor --threshold 0.35
+cd "$HOME/python_project/Fast_Practics_Agent_System/DualRobotAgent"
+export MUJOCO_GL=egl
+python -m dual_agent.config
+python -m dual_agent sim --planner local --task reframe_sim --no-monitor
+python -m assembly peg --mode scan
+python -m tools.run_assembly --task ram --planner offline --allow-motion --no-monitor
 ~~~
 
-如本终端未初始化 Conda，可直接用 `/home/casia/miniconda3/envs/Robot_Agent/bin/python` 代替 python。`doctor` 检查包、GPU 和文件存在性。`python -m dual_agent.service status` 查看实际服务。`python tools/verify_models.py` 用两个独立客户端调用同一个进程，检查权重复用、非空掩码、数据形状、有效量测保持和空洞补全。该测试使用官方公开样例，无需相机或控制器。
+完成 [Ubuntu 视觉环境配置](UBUNTU.md) 后，`doctor` 检查包、GPU 和文件存在性。`python -m dual_agent.service status` 查看实际服务。`python tools/verify_models.py` 用两个独立客户端调用同一个进程，检查权重复用、非空掩码、数据形状、有效量测保持和空洞补全。该测试使用官方公开样例，无需相机或控制器。
 
 ### 可选的混合调度
 
@@ -180,7 +194,7 @@ R 可以自主选择 `reframe_sim` 和 `probe_sim`。虚拟相机有四个离散
 
 ## 6. 环境与来源
 
-使用现有 Robot_Agent 环境。已安装时不要重复安装。若要在另一台 Linux 机器重建，先选合适的 PyTorch/CUDA 组合，再在目标 Python 环境安装 requirements.txt；将官方推理源码放在 `vendor/lingbot-depth`，版本 `f3a237e434ae987bc38281476d6cfb5df3e4d739`。仅依赖其 mdm 推理代码，不需要重复下载权重或训练数据。
+仿真依赖见 [requirements-sim.txt](requirements-sim.txt)，包含视觉功能的完整版本见 [requirements-ubuntu.txt](requirements-ubuntu.txt)。第三方推理代码与模型权重需按 [Ubuntu 复现指南](UBUNTU.md) 单独准备。
 
 - [SAM3 Transformers 文档](https://huggingface.co/docs/transformers/model_doc/sam3) 对应本地文本分割后端。
 - [LingBot-Depth 官方代码](https://github.com/robbyant/lingbot-depth/tree/f3a237e434ae987bc38281476d6cfb5df3e4d739) 提供 MDM 和示例数据。使用前请核对本地模型和仓库随附的许可条件。

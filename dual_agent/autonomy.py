@@ -7,10 +7,14 @@ from pathlib import Path
 import re
 import os
 import sqlite3
+import sys
 from time import sleep
 from uuid import uuid4
 from .config import CONFIG
 from .journal import encode
+from .monitor import current
+from .handoff import HumanGate
+from .mission_recovery import model_repair
 from .dynamic import single_goals
 from .reasoning import PlanError,ReasoningAgent,ToolPlan,VISUAL
 from .runtime import RECIPES
@@ -103,7 +107,12 @@ def run(executor,*,job=None,**options):
             raise ValueError("mission active, use status or advise") from exc
         session=copy(executor)
         session.reasoner=copy(executor.reasoner)
-        return _supervise(session,job=job,**options)
+        session.reasoner.supervised=True
+        try:
+            return _supervise(session,job=job,**options)
+        except KeyboardInterrupt:
+            MissionControl(executor.root).publish(job,"CANCELLED")
+            raise
 
 def _supervise(executor,*,job,task=None,brief="",station=None,frame=None,target=None,
         threshold=CONFIG.vision.segment.threshold,resume=False,on_pause=None,dynamic=False):
@@ -120,7 +129,9 @@ def _supervise(executor,*,job,task=None,brief="",station=None,frame=None,target=
     if task is not None and task not in goals:
         raise PlanError("recipe_not_allowed")
     control=MissionControl(executor.root)
+    gate=HumanGate(control,domain=domain,job=job)
     questions=0
+    repairs={}
     revision=0
     hint=""
     active_job=job
@@ -135,11 +146,13 @@ def _supervise(executor,*,job,task=None,brief="",station=None,frame=None,target=
                 available&={"segment"}
             if not target:
                 available-={"segment","locate"}
+        failure_note="no_matching_plan"
         if plan is None:
             goal=brief if not hint or task else brief+"\n补充建议 "+hint
             try:
                 plan=executor.reasoner.plan(goal,available,task,rounds=rounds,dynamic=dynamic)
-            except PlanError as failure:
+            except Exception as failure:
+                failure_note=str(failure)[:150] if isinstance(failure,PlanError) else type(failure).__name__
                 # Exhaust deterministic local routing before requesting human help.
                 for text in (hint,brief):
                     if not text or task:
@@ -150,20 +163,18 @@ def _supervise(executor,*,job,task=None,brief="",station=None,frame=None,target=
                             continue
                         plan=candidate
                         break
-                    except PlanError:
+                    except Exception:
                         continue
         if plan is None:
-            result=dict(status="PLAN_PENDING",note="no_matching_plan")
+            result=dict(status="PLAN_PENDING",note=failure_note)
         else:
             try:
                 result=executor.execute(active_job,plan,station=station,frame=frame,target=target,
                                         threshold=threshold,brief=brief,resume=resume,rounds=rounds,dynamic=dynamic)
-            except (ValueError,PlanError):
-                raise
             except Exception as exc:
-                # An unexpected error outside registered skills has no replay authority.
-                result=dict(status="RECONCILE" if station else "WAITING_FOR_INPUT",
-                            note=type(exc).__name__)
+                # An unexpected simulator failure may follow a submission. Never replay it.
+                result=dict(status="RECONCILE" if station else "PLAN_PENDING",
+                            note=str(exc)[:160] if isinstance(exc,PlanError) else type(exc).__name__)
         execution=result.get("execution",result)
         status=execution["status"]
         if status in SUCCESS:
@@ -174,6 +185,31 @@ def _supervise(executor,*,job,task=None,brief="",station=None,frame=None,target=
         reason=execution.get("note")
         progress=result.get("progress") or {}
         held=status in LOCKED
+        question=None
+        # A new execution ID must never repeat a previously submitted motion.
+        submitted=bool(station and station.sent)
+        pending = progress.get("remaining") or []
+        stage = (progress.get("last_advice") or {}).get("stage") or (pending[0] if pending else "planning")
+        if not held:
+            proposal=model_repair(executor.reasoner,domain=domain,status=status,reason=reason,
+                goal=plan.recipe if plan else task,brief=brief,progress=progress,
+                can_retry=not submitted,attempt=repairs.get(stage,0)+progress.get("stage_replans",{}).get(stage,0))
+            if proposal:
+                choice,text=proposal
+                if choice=="retry":
+                    repairs[stage]=repairs.get(stage,0)+1
+                    hint=text
+                    executor.reasoner.hint=hint
+                    if plan and domain=="vision" and status in RESUMABLE:
+                        resume=True
+                    else:
+                        if plan:
+                            revision+=1
+                            active_job=f"{job[:35]}-{hashlib.sha256(job.encode()).hexdigest()[:12]}-r{revision}"
+                        plan=None
+                        resume=False
+                    continue
+                question=text
         baseline=(station.sensor,station.target_slot,station.snapshot().scene) if station else None
         def ready():
             if status=="WAIT_HANDOFF":
@@ -190,14 +226,24 @@ def _supervise(executor,*,job,task=None,brief="",station=None,frame=None,target=
                     completed=progress.get("completed",[]),remaining=progress.get("remaining",[]),
                     suggestion=result.get("next_action") or progress.get("last_proposal"),
                     diagnosis=progress.get("last_advice"),
-                    question=(f"当前任务暂时等待，原因是 {reason}。请提供能帮助继续的线索或新的观测条件。"
+                    question=(question or f"当前任务暂时等待，原因是 {reason}。请提供能帮助继续的线索或新的观测条件。"
                               if ask else None))
+            trace=current.get()
+            if trace:
+                trace.emit("pause",job=job,locked=held,message=f"{job} · {status} · {state['question'] or reason}")
             if on_pause and ask:
                 on_pause(state)
-            reply=control.wait(job,ready)
+            else:
+                print(f"任务 {job} 暂停 · {status} · {state['question'] or reason}",file=sys.stderr,flush=True)
+            print("等待现场条件恢复，可输入 /cancel 取消。" if held else
+                  "可输入简短建议或 /retry，输入 /cancel 取消。",file=sys.stderr,flush=True)
+            reply=gate.wait_for_mission(ready,held)
             if not held or ready():
                 break
             # A text reply never resolves an uncertain receipt or a protection state.
+        if trace:
+            trace.emit("resume",job=job,message="已收到建议或检测到现场条件变化")
+        repairs.pop(stage,None)
         hint=reply["advice"]
         executor.reasoner.hint=hint
         if station is not None and reply.get("sensor"):

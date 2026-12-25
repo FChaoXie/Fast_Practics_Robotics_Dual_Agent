@@ -6,6 +6,8 @@ import http.client
 import os
 import time
 from .config import CONFIG
+from .monitor import monitored_request
+from .rate_limit import post_json, LimitError
 from .creation import Admission,BUILTIN,missing,optimize
 from urllib.parse import urlsplit
 from .journal import encode
@@ -66,33 +68,54 @@ def planner_provider(mode="auto"):
 
 class ChatPlanner:
     """The project credential is used exclusively with OpenAI's HTTPS endpoint."""
+    require_global_plan = True
+
     def __init__(self,*,official=False):
         self.official=official or not os.getenv("DUAL_CHAT_URL")
         self.model=MODEL if self.official else os.environ["DUAL_CHAT_MODEL"]
         self.last_model=None
 
     def choose(self,context_json):
+        return self.choose_images(context_json, ())
+
+    def choose_images(self, context_json, images):
         cfg=urlsplit(OPENAI_URL if self.official else os.environ["DUAL_CHAT_URL"])
         if cfg.username or cfg.password or cfg.fragment or cfg.query or not cfg.hostname:
             raise PlanError("invalid_endpoint")
         if cfg.scheme=="https":
-            client=http.client.HTTPSConnection(cfg.hostname,cfg.port,timeout=CONFIG.model.https_timeout_s)
+            connection,timeout=http.client.HTTPSConnection,CONFIG.model.https_timeout_s
         elif cfg.scheme=="http" and cfg.hostname in {"localhost","127.0.0.1","::1"}:
-            client=http.client.HTTPConnection(cfg.hostname,cfg.port,timeout=CONFIG.model.localhost_timeout_s)
+            connection,timeout=http.client.HTTPConnection,CONFIG.model.localhost_timeout_s
         else:
             raise PlanError("https_or_localhost_required")
         prompt=Path(__file__).with_name("reasoning.md").read_text(encoding="utf8")
         mode=json.loads(context_json).get("mode")
-        if mode=="build_tool":
+        if mode=="task_recovery":
+            prompt=Path(__file__).with_name("recovery.md").read_text(encoding="utf8")
+        elif mode=="build_tool":
             prompt=Path(__file__).with_name("tool_builder.md").read_text(encoding="utf8")
         elif mode in ("choose_step", "route_dynamic"):
             prompt+="\n"+Path(__file__).with_name("dynamic.md").read_text(encoding="utf8")
+        elif mode=="session":
+            prompt=Path(__file__).with_name("session.md").read_text(encoding="utf8")
+            folder = Path(__file__).with_name("prompts")
+            parts = ["decision"]
+            if json.loads(context_json).get("workcell"):
+                parts.extend(["embodiment","active_vision","motion"])
+            prompt += "\n"+"\n".join((folder/(part+".md")).read_text(encoding="utf8") for part in parts)
+        content=context_json
+        if images:
+            if mode!="session":
+                raise PlanError("unsupported_image_context")
+            content=[{"type":"text","text":context_json}]
+            for uri in images:
+                content.append({"type":"image_url","image_url":{"url":uri}})
         body={"model":self.model,"messages":[
-            {"role":"system","content":prompt},{"role":"user","content":context_json}],
+            {"role":"system","content":prompt},{"role":"user","content":content}],
             "stream":False}
         if self.official:
             body.update(reasoning_effort=EFFORT,store=False,
-                        max_completion_tokens=(CONFIG.model.tool_completion_tokens if mode=="build_tool"
+                        max_completion_tokens=(CONFIG.model.tool_completion_tokens if mode in ("build_tool","session")
                                                else CONFIG.model.max_completion_tokens))
         payload=encode(body)
         headers={"Content-Type":"application/json"}
@@ -106,18 +129,15 @@ class ChatPlanner:
         elif os.getenv("DUAL_CHAT_KEY"):
             headers["Authorization"]="Bearer "+os.environ["DUAL_CHAT_KEY"]
         try:
-            client.request("POST",cfg.path or "/",payload.encode(),headers)
-            reply=client.getresponse()
-            if reply.status!=200:
-                raise PlanError("planner_http_"+str(reply.status))
-            data=json.loads(reply.read(262144))
-            self.last_model=data.get("model")
-            message=data["choices"][0]["message"]
-            if message.get("tool_calls") or message.get("refusal"):
-                raise PlanError("no_valid_choice")
-            return message["content"]
-        finally:
-            client.close()
+            data=post_json(lambda:connection(cfg.hostname,cfg.port,timeout=timeout),
+                           cfg.path or "/",payload.encode(),headers)
+        except LimitError as exc:
+            raise PlanError(str(exc)) from exc
+        self.last_model=data.get("model")
+        message=data["choices"][0]["message"]
+        if message.get("tool_calls") or message.get("refusal"):
+            raise PlanError("no_valid_choice")
+        return message["content"]
 
 class ReasoningAgent:
     def __init__(self,provider=None):
@@ -127,7 +147,8 @@ class ReasoningAgent:
         self.tool_log=None
         self.rounds=ReasoningRounds()
 
-    def _request(self,payload,*,reply_limit=CONFIG.planning.max_step_reply_bytes,error="invalid_replan"):
+    @monitored_request
+    def _request(self,payload,*,reply_limit=CONFIG.planning.max_step_reply_bytes,error="invalid_replan",images=()):
         request=self.rounds.prompt(payload)
         data=encode(request)
         size=len(data.encode())
@@ -136,11 +157,16 @@ class ReasoningAgent:
             self.tool_log("reasoning_request",mode=request.get("mode","plan"),
                           **self.rounds.summary(),round_instruction=request["round_instruction"],
                           severity=request.get("severity","normal"))
-        raw=self.provider.choose(data)
+        raw=self.provider.choose_images(data,images) if images else self.provider.choose(data)
         if not isinstance(raw,str) or len(raw.encode())>reply_limit:
             if error=="tool_response_size":
                 raise ToolError(error)
             raise PlanError(error)
+        # Unwrap only a single complete fenced JSON reply. Never extract a plan from prose.
+        if payload.get("mode")=="session" or getattr(self,"supervised",False):
+            lines=raw.strip().splitlines()
+            if len(lines)>=3 and lines[0].strip().lower() in ("```json","```") and lines[-1].strip()=="```":
+                raw="\n".join(lines[1:-1])
         response=self.rounds.accept(json.loads(raw,object_pairs_hook=no_duplicates))
         if self.tool_log and request["request_estimate"]:
             self.tool_log("reasoning_estimate",**self.rounds.summary())

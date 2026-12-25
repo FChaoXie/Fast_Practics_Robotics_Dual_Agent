@@ -92,11 +92,11 @@ class Rounds(unittest.TestCase):
         frame=RGBD(np.ones((6,8,3),np.uint8),np.ones((6,8),np.float32),np.eye(3))
         out=self.agent.observe(frame,brief="三维定位",target="item")
         self.assertEqual(out["status"],"OBSERVED")
-        self.assertEqual((requests[1]["mode"],requests[1]["round"],requests[1]["rounds_left"]),
-                         ("recover",2,10))
+        self.assertEqual(len(requests),1)
+        self.assertEqual(out["progress"]["methods"]["refine"],"refine_alt")
         self.assertEqual(out["progress"]["rounds"],5)
-        self.assertEqual(out["progress"]["reasoning"]["round"],2)
-        self.assertEqual(out["progress"]["reasoning"]["expected_rounds"],3)
+        self.assertEqual(out["progress"]["reasoning"]["round"],1)
+        self.assertEqual(out["progress"]["reasoning"]["expected_rounds"],12)
 
     def test_invalid_estimates_keep_local_reference_and_validate_actions(self):
         for bad in [None,True,0,-1,"7",3.5,[],10000]:

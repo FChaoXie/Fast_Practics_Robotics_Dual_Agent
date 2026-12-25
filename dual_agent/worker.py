@@ -99,7 +99,7 @@ def launcher():
         raise ToolError("isolated_worker_unavailable")
     return str(exe)
 
-def run_python(code,packages,names,values,arrays):
+def run_python(code,packages,names,values,arrays,*,array_output=False):
     import numpy as np
     exe=launcher()
     if any(not isinstance(x,np.ndarray) or x.dtype.kind not in "buif" for x in arrays.values()):
@@ -112,7 +112,10 @@ def run_python(code,packages,names,values,arrays):
         if isinstance(exc,ToolError):
             raise
         raise ToolError("package_setup_failed") from exc
-    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as reply:
+    # Prefer RAM-backed IPC; no persistent image or point cloud is created.
+    space = sum(a.nbytes for a in arrays.values()) + 36*1024**2
+    shm = "/dev/shm" if array_output and Path("/dev/shm").is_dir() and shutil.disk_usage("/dev/shm").free>space else None
+    with tempfile.TemporaryDirectory(dir=shm) as tmp, tempfile.TemporaryFile(dir=shm) as reply:
         data=Path(tmp)
         np.savez(data/"data.npz",**arrays)
         (data/"request.json").write_text(json.dumps(dict(code=code,values=values),allow_nan=False))
@@ -128,6 +131,8 @@ def run_python(code,packages,names,values,arrays):
         if deps:
             cmd.extend(["--ro-bind",str(deps),"/packages"])
         cmd.extend(["--chdir","/tmp","--remount-ro","/","/opt/python/bin/python","-I","-S","-B","/worker.py"])
+        if array_output:
+            cmd.append("--arrays")
         p=subprocess.Popen(cmd,cwd=tmp,env=ENV,close_fds=True,stdin=subprocess.DEVNULL,
                            stdout=reply,stderr=subprocess.DEVNULL,start_new_session=True)
         try:
@@ -137,7 +142,7 @@ def run_python(code,packages,names,values,arrays):
             p.wait()
             raise ToolError("worker_timeout") from exc
         reply.seek(0)
-        raw=reply.read(16385)
+        raw=reply.readline(16385) if array_output else reply.read(16385)
         if p.returncode or not raw or len(raw)>16384:
             raise ToolError("isolated_worker_failed_"+str(p.returncode))
         try:
@@ -146,8 +151,18 @@ def run_python(code,packages,names,values,arrays):
                 raise ToolError("invalid_worker_output")
             if "error" in response:
                 reason=str(response["error"])+"_"+str(response.get("line"))+"_"+str(response.get("module",""))
-                raise ToolError("worker_"+re.sub("[^A-Za-z0-9_.]","",reason)[:96])
+                failure=ToolError("worker_"+re.sub("[^A-Za-z0-9_.]","",reason)[:96])
+                line=response.get("line")
+                if type(line) is int and 0<line<=len(code.splitlines()):
+                    failure.line=line
+                field=response.get("field")
+                if isinstance(field,str) and (field in values or field in arrays or field in names):
+                    failure.field=field
+                raise failure
             row=response.get("result")
+            if array_output:
+                from .artifacts import read_packet
+                return read_packet(reply, row, response.get("arrays"), names)
             if not isinstance(row,dict) or set(row)!=set(names):
                 raise ToolError("worker_output_mismatch")
             return {key:scalar(value) for key,value in row.items()}

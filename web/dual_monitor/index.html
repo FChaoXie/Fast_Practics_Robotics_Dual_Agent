@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DualAgent · 任务监控</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header><div class="bar">
+  <svg class="logo" viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="3.8" stroke-linejoin="round"><path d="M4 7H19L27 20L19 33H4L12 20Z"/><path d="M23 7H29L37 20L29 33H23"/></svg>
+  <strong>DualAgent</strong><span class="sub">任务监控</span>
+  <span id="state" class="pill">正在连接</span>
+  <label class="run"><span>任务记录</span><select id="runs" aria-label="选择任务记录"><option value="">跟随最新任务</option></select></label>
+</div></header>
+<main>
+<div class="intro"><div><small id="date">EXECUTION MONITOR</small><h1 id="title">等待任务</h1></div>
+<div class="metrics"><div><small>模型轮次</small><b id="turns">0</b></div><div><small>工具调用</small><b id="calls">0</b></div><div><small>模型耗时</small><b id="wait">0 s</b></div><div><small>已记录时长</small><b id="time">00:00</b></div></div></div>
+<div id="notice" role="status" hidden></div>
+<div class="layout">
+<div class="left">
+<section class="vision">
+<div class="head"><h2><i></i>相机快照</h2><span id="stale"></span><button id="follow" class="accent">跟随最新</button></div>
+<div id="cameras"></div>
+<div class="controls">
+<button id="prev" aria-label="上一组快照">‹</button><span id="number">0 / 0</span><button id="next" aria-label="下一组快照">›</button>
+<input type="range" min="0" max="0" value="0" id="seek" aria-label="快照序号">
+<span id="stamp">未采集</span>
+</div>
+<div class="caption"><span id="shot">等待任务采集图像</span><span id="clock"></span></div>
+</section>
+<section id="armPanel" hidden><div class="head"><h2><i></i>双臂状态</h2><small>最近一次回执 · TCP 相对各自基座</small></div><div id="arms"></div></section>
+<section class="log">
+<div class="head"><h2><i></i>执行记录</h2>
+<div class="tabs" id="filters">
+<button data-mode="all" class="selected">全部</button><button data-mode="tools">工具</button><button data-mode="motion">运动</button><button data-mode="images">图像</button><button data-mode="errors">异常</button>
+</div></div>
+<div id="events" class="scroll"></div>
+</section>
+</div>
+<section class="reason">
+<div class="head"><h2><i></i>模型决策</h2><small id="model">R / PLANNER</small></div>
+<div id="rounds" class="scroll"></div>
+</section>
+</div>
+<footer><span id="foot">本机只读监控</span><span>画面仅随任务采集更新</span></footer>
+</main>
+<dialog id="detail"><div class="head"><h2 id="dialogTitle"></h2><button id="close" aria-label="关闭">×</button></div><div id="body"></div></dialog>
+</body></html>

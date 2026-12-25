@@ -1,6 +1,7 @@
 """One offline station per database. Unsettled writes block subsequent submissions."""
 import json
 import sqlite3
+from .monitor import current
 
 def encode(obj):
     return json.dumps(obj,ensure_ascii=False,separators=(",",":"),allow_nan=False)
@@ -48,6 +49,9 @@ class Journal:
 
     def log(self,job,kind,**fields):
         self._batch.append((job,encode({"event":kind,**fields})))
+        trace = current.get()
+        if trace:
+            trace.emit("journal",name=kind,details=fields)
         if len(self._batch)>=256:
             with self.db:
                 self._flush()

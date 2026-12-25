@@ -107,7 +107,16 @@ class RecoveryTests(unittest.TestCase):
             r=self.locate(job="t"+str(i))
             self.assertEqual(r["status"],"OBSERVED")
             self.assertEqual(self.m.refine.call_count,1)
-            self.assertTrue(any(e["event"]=="replan_rejected" for e in r["events"]))
+            provider.choose.assert_not_called()
+            # With two choices remaining after local repair fails, check R cannot
+            # inject an unregistered action or end the task.
+            events=[]
+            progress=ProgressSupervisor(["refine"],lambda e,**kw:events.append(e))
+            manager=RecoveryManager(progress,self.agent.reasoning)
+            msg=progress.advise("refine","invalid_result",["refine_alt","local_holes"])
+            self.assertEqual(manager.select(msg),"refine_alt")
+            provider.choose.assert_called_once()
+            self.assertIn("replan_rejected",events)
 
     def test_partial_result_and_resume(self):
         old=self.m.refine
@@ -230,8 +239,27 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(manager.read(stage,"tool",fail,alternatives={"refresh":lambda:1}),1)
         with self.assertRaises(NeedsRepair):
             manager.read("observe","tool",fail,alternatives={"refresh":lambda:1})
-        self.assertEqual((p.recoveries,p.replans),(3,2))
+        self.assertEqual((p.recoveries,p.replans),(3,0))
+        q=ProgressSupervisor(["segment"],lambda *a,**kw:None)
+        r=Mock()
+        r.replan.return_value="contrast"
+        m=RecoveryManager(q,r)
+        for _ in range(3):
+            m.select({"stage":"segment","allowed":["contrast","refresh"]})
+        self.assertEqual((r.replan.call_count,q.replans),(2,2))
         self.assertEqual(p.alerts[-1]["severity"],"critical")
+
+    def test_default_stage_allowances_are_independent(self):
+        p=ProgressSupervisor(["segment","refine"],lambda *a,**kw:None)
+        for _ in range(p.extra):
+            p.charge_recovery("segment")
+        self.assertEqual(p.remaining_recovery("segment"),0)
+        self.assertEqual(p.remaining_recovery("refine"),p.extra)
+        self.assertTrue(p.charge_replan("segment"))
+        self.assertTrue(p.charge_replan("segment"))
+        self.assertFalse(p.charge_replan("segment"))
+        self.assertTrue(p.charge_replan("refine"))
+        self.assertEqual(p.summary()["stage_replans"],{"segment":2,"refine":1})
 
     def test_sim_camera_recovers_after_dispatch_without_repeat(self):
         station=VirtualStation()
@@ -274,7 +302,7 @@ class RecoveryTests(unittest.TestCase):
         def delayed(advice):
             s.change(scene=s.state.scene+1)
             return advice["recommended"]
-        self.agent.reasoning.replan=delayed
-        report=self.simulate(s)
+        with patch.object(RecoveryManager,"select",side_effect=delayed):
+            report=self.simulate(s)
         self.assertEqual(report["execution"]["note"],"stale_advice")
         self.assertFalse(s.sent)

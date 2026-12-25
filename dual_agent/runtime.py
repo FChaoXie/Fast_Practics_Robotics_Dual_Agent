@@ -149,13 +149,13 @@ class LocalExecutor:
                 elif err.code=="no_target" and self.method=="standard":
                     option="contrast"
                 p=self.progress
-                if not option or attempt + 1 >= attempts or p.recoveries>=p.extra:
+                if not option or attempt + 1 >= attempts or not p.remaining_recovery(self.stage):
                     raise Halt("BLOCKED",err.code) from err
                 advice=p.advise(self.stage,err.code,[option],err)
                 option=self.recovery.select(advice)
                 if self.snapshot()!=origin:
                     raise Halt("BLOCKED","stale_advice")
-                p.recoveries+=1
+                p.charge_recovery(self.stage)
                 p.begin(self.stage,option)
                 self.log("recovery",stage=self.stage,reason=err.code,strategy=option)
                 if option=="refresh":

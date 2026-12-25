@@ -1,6 +1,6 @@
 # Reasoning Agent 提示词与自建工具
 
-当前还支持 Python 算法、依赖自动安装和模拟运动策略。最新准入条件、模型设置和验证结果见 [ASTRA.md](ASTRA.md)。
+当前还支持 Python 算法、依赖自动安装和模拟运动策略。最新准入条件、模型设置和验证命令见 [ASTRA.md](ASTRA.md)。
 
 ## 修改前的系统提示词原文
 
@@ -31,7 +31,7 @@ mode=recover 表示 E 正在处理工具异常。结合阶段、已取得的证�
 
 ~~~bash
 conda activate Robot_Agent
-cd /home/casia/python_project/Fast_Practics_Agent_System/DualRobotAgent
+cd "$HOME/python_project/Fast_Practics_Agent_System/DualRobotAgent"
 python -m dual_agent vision --sample 0 --target floor --threshold 0.35 \
   --brief "计算每个目标的像素外接框、宽高比和掩码占比"
 ~~~
@@ -53,7 +53,6 @@ python -m dual_agent vision --sample 0 --target floor --threshold 0.35 \
 }
 ~~~
 
-[本机样例结果](runs/toolmaking-bf9cbeef55/summary.json)中，两个独立客户端得到相同版本的工具。左上角为 (114, 68)，宽 498、高 412、宽高比约 1.209、覆盖率约 45.80%。结果通过直接读取掩码交叉检查。可运行 `python tools/verify_toolmaking.py` 生成新的验证记录。
 
 ## 可以组合哪些数据
 

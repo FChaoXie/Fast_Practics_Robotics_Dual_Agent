@@ -11,6 +11,18 @@ CONFIG_PATH = Path(os.environ.get("DUAL_AGENT_CONFIG") or
 
 # Only validation rules live here. All runtime defaults come from the JSON file.
 SCHEMA = {
+    "monitor": {
+        "enabled": "bool", "serve": "bool", "port": "port",
+        "preview_width": "int", "jpeg_quality": "quality",
+        "refresh_ms": "int", "pending_groups": "int",
+    },
+    "planner_retry": {"retries":"count","base_delay_s":"positive","total_wait_s":"positive"},
+    "assembly_agent": {"max_requests":"int","max_calls":"int"},
+    "session": {
+        "memory_mb": "int", "candidates": "int", "max_calls": "int",
+        "max_requests": "int", "image_side": "int", "max_skew_ms": "count",
+        "reprojection_px": "positive",
+    },
     "mission": {
         "max_questions": "count",
         "poll_interval_s": "positive",
@@ -116,6 +128,10 @@ def _unique(pairs):
 
 
 def _validate(value, rule):
+    if rule == "bool":
+        return type(value) is bool
+    if rule in ("port","quality"):
+        return type(value) is int and 1 <= value <= (65535 if rule=="port" else 95)
     if rule == "text":
         return isinstance(value, str) and bool(value.strip())
     if rule in ("count", "int", "channel", "trials"):
@@ -164,6 +180,11 @@ def load_config(path=CONFIG_PATH):
     """Reject typos, missing fields and conflicting thresholds instead of silently falling back."""
     try:
         raw = json.loads(Path(path).read_text(encoding="utf-8-sig"), object_pairs_hook=_unique)
+        if isinstance(raw,dict):
+            for section in ("monitor","assembly_agent","planner_retry"):
+                if section not in raw:
+                    defaults = Path(__file__).resolve().parents[1]/"config.json"
+                    raw[section] = json.loads(defaults.read_text(encoding="utf8"))[section]
         config = _section(raw)
         measure = config.recipes.measure
         if measure.contrast_red_min > measure.standard_red_min:

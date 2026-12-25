@@ -2,7 +2,7 @@
 
 ## 当前接入方式
 
-项目根目录的 `api_key.txt` 保存单行项目密钥。文件已加入忽略清单，本机权限为 0600。项目文件密钥仅用于 OpenAI 官方 HTTPS 接口。使用 Chat Completions 的 `model="gpt-6.3-astra"`、`reasoning_effort="high"` 与 `store=false`。参数可查阅 [官方模型说明](https://developers.openai.com/api/docs/models/gpt-6.3-astra) 和 [推理指南](https://developers.openai.com/api/docs/guides/reasoning)。
+项目根目录的 `api_key.txt` 保存单行项目密钥。文件已加入忽略清单，建议权限为 0600。项目文件密钥仅用于 OpenAI 官方 HTTPS 接口。使用 Chat Completions 的 `model="gpt-6.3-astra"`、`reasoning_effort="high"` 与 `store=false`。参数可查阅 [官方模型说明](https://developers.openai.com/api/docs/models/gpt-6.3-astra) 和 [推理指南](https://developers.openai.com/api/docs/guides/reasoning)。
 
 - `--brief` 默认通过 `auto` 选择模型，配置文件存在时使用 Astra High，无文件时走本地规则。`DualAgent()` 的默认规划器也采用此策略。常规 CLI 显式 `--task` 直接选择内置流程。
 - `--planner local` 或 `DualAgent(planner="local")` 使用本地规则。历史工具库仍可复用已有工具，若需要重新准备依赖，可能访问 PyPI。
@@ -11,7 +11,7 @@
 
 ~~~bash
 conda activate Robot_Agent
-cd /home/casia/python_project/Fast_Practics_Agent_System/DualRobotAgent
+cd "$HOME/python_project/Fast_Practics_Agent_System/DualRobotAgent"
 python -m dual_agent vision --sample 0 --target floor --threshold 0.35 --brief "计算目标掩码的像素外接框宽高比"
 python -m dual_agent sim --brief "在模拟工位按 0、2、1、3 的顺序搜索接触位置，接触成功后回退并结束"
 ~~~
@@ -77,15 +77,7 @@ abs(x - y) <= max(1e-6, 1e-4 * max(abs(x), abs(y)))
 - `route` 定义模拟视角的分段步长和下个位置。`motion` 定义模拟接触试探的搜索次序，可用上次法向、侧向反馈与已尝试位置选择新候选。策略返回数值建议，E 检查有效位置、运动能力和当前状态，负责提交、采样、回退及核对回执。策略只有通过模拟执行验证后才进入复用库。当前仍没有接入 JAKA 或 Piper 真机，也没有开放生成代码直接连接设备的接口。
 
 ## 本机验证
-
-| 实验 | 结果 |
-|---|---|
-| [真实模型轮数估计](runs/astra-rounds-d248ae93/summary.json) | 模拟力觉任务首轮预计 4 轮，第二轮确认，第三轮完成并退回。后两轮均收到严格催促 |
-| [真实模型生成公式](runs/astra-formula-831a1d9f/summary.json) | 合成图像的红色通道最大值减绿色通道均值为 93.5 |
-| [真实模型生成 Python](runs/astra-stats-b4e1d711/summary.json) | 自动准备 SciPy 1.15.3，Shapiro-Wilk 统计量约 0.955129，p 值约 0.020617，第二次复用 |
-| [真实模型设计运动策略](runs/astra-motion-a4f485b3/summary.json) | 虚拟工位按新策略先尝试 0 再尝试 2，4 次提交，回退完成 |
-
-以上实测使用合成输入，运行产物位于本机 runs。`python -m unittest discover` 运行离线回归测试，覆盖准入、隔离、策略约束和基准对比。重新运行以下任一命令会调用真实 API。
+`python -m unittest discover` 运行离线回归测试，覆盖准入、隔离、策略约束和基准对比。重新运行以下任一命令会调用真实 API。
 
 ~~~bash
 python tools/verify_astra.py formula

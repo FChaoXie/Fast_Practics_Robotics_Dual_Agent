@@ -63,8 +63,22 @@ class DynamicSteps:
                 choice = self.reasoner.choose_step(context)
             except Exception as exc:
                 progress.log("step_rejected", error_type=type(exc).__name__)
-                raise StepRejected("invalid_step_reply") from exc
+                if not getattr(self.reasoner,"supervised",False):
+                    raise StepRejected("invalid_step_reply") from exc
+                choice = None
             source = "chat" if self.reasoner.provider else "local"
+            if getattr(self.reasoner,"supervised",False) and (not isinstance(choice,str) or choice not in allowed):
+                # Only take a missing read stage locally. Never infer permission to move.
+                choice = next((x for x in steps if x in ("measure","check_depth","segment","refine",
+                               "project","check_quality","verify_frame","verify_return") and x not in self.history),None)
+                if choice is not None:
+                    source = "local_recovery"
+                    progress.log("recovery",stage=choice,strategy="authorized_read")
+                elif self.reasoner.provider and progress.charge_replan("planning"):
+                    try:
+                        choice = self.reasoner.choose_step(dict(context,repair="previous choice invalid; choose only from allowed"))
+                    except Exception as exc:
+                        raise StepRejected("invalid_step_reply") from exc
         if not isinstance(choice, str) or choice not in allowed:
             progress.log("step_rejected", allowed=allowed)
             raise StepRejected("step_not_allowed")

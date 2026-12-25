@@ -162,6 +162,8 @@ class ReasoningRounds:
             message+=f"请{action}完成整个任务的总轮数，在 JSON 顶层返回 estimated_rounds（正整数，含本轮及已用轮数）。"
             if not goal:
                 message+="请根据实际情况合理分配轮数。"
+        if payload.get("request_global_plan"):
+            message+="本次回复必须附顶层 global_plan，用 1 至 8 个简短的字符串按顺序概括整个任务的实施步骤，最后一步说明如何验收。"
         request["round_instruction"]=message
         return request
 
@@ -178,7 +180,7 @@ class ReasoningRounds:
 
 class ProgressSupervisor:
     """Operational rounds are local skill attempts, never LLM thought counts."""
-    def __init__(self,steps,log,*,extra=RECOVERY.max_recoveries,now=monotonic,reasoning=None):
+    def __init__(self,steps,log,*,extra=None,now=monotonic,reasoning=None):
         self.steps=tuple(steps)
         self.log=log
         self.now=now
@@ -186,7 +188,11 @@ class ProgressSupervisor:
         self.goal_rounds=len(steps)
         self.reasoning=reasoning or ReasoningRounds()
         self.reasoning.local_reference=self.goal_rounds
-        self.extra=extra
+        # Preserve a caller's explicit global cap. Normal missions isolate stages.
+        self.shared_limit = extra is not None
+        self.extra = RECOVERY.max_recoveries if extra is None else extra
+        self.stage_recoveries = Counter()
+        self.stage_replans = Counter()
         self.completed=[]
         self.tried={}
         self.repeats=Counter()
@@ -201,7 +207,22 @@ class ProgressSupervisor:
         self.proposals=[]
         self.failures={}
         self.log("progress_plan",steps=self.steps,expected_rounds=self.goal_rounds,
-                 recovery_allowance=extra,reasoning=self.reasoning.summary())
+                 recovery_allowance=self.extra,reasoning=self.reasoning.summary())
+
+    def remaining_recovery(self,stage):
+        used = self.recoveries if self.shared_limit else self.stage_recoveries[stage]
+        return max(0,self.extra-used)
+
+    def charge_recovery(self,stage):
+        self.stage_recoveries[stage] += 1
+        self.recoveries += 1
+
+    def charge_replan(self,stage):
+        if self.stage_replans[stage]>=min(self.extra,RECOVERY.max_replans):
+            return False
+        self.stage_replans[stage] += 1
+        self.replans += 1
+        return True
 
     def begin(self,stage,method):
         self.rounds+=1
@@ -254,7 +275,7 @@ class ProgressSupervisor:
                  round=self.rounds,expected_rounds=self.goal_rounds,
                  rounds_left=max(0,self.goal_rounds-self.rounds),
                  overrun=max(0,self.rounds-self.goal_rounds),
-                 recoveries_left=max(0,self.extra-self.recoveries),stalled=self.stalled,
+                 recoveries_left=self.remaining_recovery(stage),stalled=self.stalled,
                  same_error=count,completed=[s for s in self.completed if s not in self.degraded],missing=missing,tried=tried,
                  required=CRITERIA.get(stage,"核对任务约束与实际结果。"),
                  allowed=allowed,recommended=method,
@@ -294,7 +315,8 @@ class ProgressSupervisor:
         return {"expected_rounds":self.goal_rounds,"rounds":self.rounds,
                 "reasoning":self.reasoning.summary(),
                 "elapsed_ms":round((self.now()-self.started)*1000,1),
-                "recoveries_left":max(0,self.extra-self.recoveries),
+                "recoveries_left":self.remaining_recovery((self.remaining() or ["done"])[0]),
+                "stage_recoveries":dict(self.stage_recoveries),"stage_replans":dict(self.stage_replans),
                 "completed":[s for s in self.completed if s not in self.degraded],"remaining":self.remaining(),
                 "evidence":dict(self.evidence),"over_budget":self.rounds>self.goal_rounds,
                 "methods":dict(self.methods),"degraded":list(self.degraded),
@@ -313,9 +335,9 @@ class RecoveryManager:
 
     def select(self,msg):
         allowed=msg["allowed"]
-        if self.reasoner is None or self.p.replans >= RECOVERY.max_replans:
+        if (len(allowed)==1 or self.reasoner is None or not self.reasoner.provider
+                or not self.p.charge_replan(msg['stage'])):
             return allowed[0]
-        self.p.replans+=1
         try:
             choice=self.reasoner.replan(msg)
             if choice not in allowed:
@@ -372,19 +394,21 @@ class RecoveryManager:
                     options.pop("contrast",None)
                 if code=="insufficient_support":
                     options.pop("ray_projection",None)
-                if p.recoveries>=p.extra or len(tried) >= RECOVERY.max_read_methods:
+                if not p.remaining_recovery(stage) or len(tried) >= RECOVERY.max_read_methods:
                     local,options=None,{}
                 if local:
                     method,action=local
                     p.advise(stage,code,[method],exc)
                 elif options:
                     feedback=p.advise(stage,code,list(options),exc)
-                    method=next(iter(options)) if stage=="save" else self.select(feedback)
+                    # Use the best registered fallback locally before paying for advice.
+                    # A model only arbitrates remaining choices after local attempts failed.
+                    method=next(iter(options)) if stage=="save" or len(tried)==1 else self.select(feedback)
                     action=options[method]
                 else:
                     p.advise(stage,code,["check_storage" if stage=="save" else "repair"],exc,final=True)
                     raise NeedsRepair(stage,root) from exc
-                p.recoveries+=1
+                p.charge_recovery(stage)
                 p.log("recovery",stage=stage,reason=code,strategy=method)
                 if method=="retry_read":
                     sleep(RECOVERY.retry_delay_s)

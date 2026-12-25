@@ -12,7 +12,7 @@ import traceback
 def restrict():
     for key,limit in ((resource.RLIMIT_CORE,0),(resource.RLIMIT_CPU,14),
                       (resource.RLIMIT_AS,3*1024**3),(resource.RLIMIT_NOFILE,64),
-                      (resource.RLIMIT_FSIZE,128*1024)):
+                      (resource.RLIMIT_FSIZE,34*1024**2 if "--arrays" in sys.argv else 128*1024)):
         resource.setrlimit(key,(limit,limit))
     lib=ctypes.CDLL("libseccomp.so.2")
     lib.seccomp_init.restype=ctypes.c_void_p
@@ -32,6 +32,10 @@ def restrict():
         raise RuntimeError("seccomp_load")
 
 
+class InvalidScalar(TypeError):
+    pass
+
+
 def main():
     restrict()
     sys.path.extend(["/packages","/opt/python/lib/python%d.%d/site-packages"%sys.version_info[:2]])
@@ -45,6 +49,22 @@ def main():
     result=namespace["compute"](request["values"],arrays)
     if not isinstance(result,dict):
         raise TypeError("result")
+    if "--arrays" in sys.argv:
+        scalars, meta, blocks = {}, {}, []
+        for k,v in result.items():
+            if isinstance(v,np.ndarray) and v.ndim:
+                if v.dtype.kind not in "buif" or v.ndim>3 or not v.size:
+                    raise TypeError("array")
+                meta[k] = [v.dtype.str, list(v.shape)]
+                if v.nbytes + sum(map(len,blocks)) > 32*1024**2:
+                    raise ValueError("output too large")
+                blocks.append(v.tobytes())
+            else:
+                if isinstance(v,(dict,list,tuple)):
+                    raise InvalidScalar(k)
+                scalars[k] = float(v)
+        head = json.dumps(dict(result=scalars,arrays=meta),allow_nan=False).encode()
+        return head+b"\n"+b"".join(blocks)
     return {k:float(v) for k,v in result.items()}
 
 
@@ -53,11 +73,15 @@ if __name__=="__main__":
     output=os.dup(1)
     os.dup2(2,1)
     try:
-        payload=json.dumps({"result":main()},allow_nan=False)
+        value=main()
+        payload=value if isinstance(value,bytes) else json.dumps({"result":value},allow_nan=False).encode()
     except BaseException as exc:
         frames=[f.lineno for f in traceback.extract_tb(exc.__traceback__) if f.filename=="generated_tool.py"]
         info={"error":type(exc).__name__,"line":frames[-1] if frames else 0}
+        if isinstance(exc,(KeyError,InvalidScalar)) and exc.args and type(exc.args[0]) is str:
+            info["field"]=exc.args[0][:40]
         if isinstance(exc,ImportError):
             info["module"]=exc.name
-        payload=json.dumps(info)
-    os.write(output,payload.encode("utf8"))
+        payload=json.dumps(info).encode()
+    with os.fdopen(output,"wb") as stream:
+        stream.write(payload)

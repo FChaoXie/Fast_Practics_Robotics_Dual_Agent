@@ -250,14 +250,15 @@ class ToolStore:
         except (ValueError,TypeError,KeyError,OSError,RecursionError):
             return None
 
-    def library(self,sources):
+    def library(self,sources,*,limit=12):
         # Expose only data-tool signatures. Motion always needs an exact mission binding.
         candidates={}
-        for path in self.path.glob("*.json"):
+        paths = self.path.glob("*.json")
+        for path in (sorted(paths) if limit is None else paths):
             tool=self._load(path,set(sources)-{*POLICIES,"feedback"},())
             if tool:
                 candidates[tool.version()]=tool
-            if len(candidates)>=12:
+            if limit is not None and len(candidates)>=limit:
                 break
         return candidates
 
