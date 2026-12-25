@@ -2,6 +2,8 @@
 
 面向 Ubuntu 24.04 x86_64，使用 Bash 和 Conda 独立环境。参考环境为 Ubuntu 24.04 / WSL2、Python 3.10.22、MuJoCo 3.3.7。项目支持模拟工位和双 PiPER 仿真。这里的操作不会连接真机。
 
+**迁移时先看这里**　只运行双臂仿真，完成第 1 至 3 节即可。需要本地视觉时，另行复制原机的 `model/sam3/` 和 `model/lingbot-depth/`，并完成第 4 节。测试源码和验证脚本均保留，运行测试是可选的。旧测试记录、缓存、权重和密钥不会随克隆迁移。
+
 | 想运行的功能 | 按顺序完成 | 需要准备 |
 | --- | --- | --- |
 | 本地规划、三相机扫描、双 PiPER 离线 RAM 装配 | 第 1 至 3 节 | 无需模型权重、API 密钥或 NVIDIA 显卡 |
@@ -30,7 +32,7 @@ source "$HOME/miniconda3/etc/profile.d/conda.sh"
 ```bash
 mkdir -p "$HOME/python_project/Fast_Practics_Agent_System"
 cd "$HOME/python_project/Fast_Practics_Agent_System"
-git clone https://github.com/FChaoXie/Fast_Practics_Robotics_Dual_Agent.git DualRobotAgent
+git clone --recurse-submodules https://github.com/FChaoXie/Fast_Practics_Robotics_Dual_Agent.git DualRobotAgent
 cd DualRobotAgent
 git rev-parse HEAD
 ```
@@ -95,12 +97,10 @@ python -c 'import torch; print(torch.__version__,torch.version.cuda); assert tor
 
 原始 `requirements.txt` 只列部分直接依赖。此处使用完整的 [Ubuntu 依赖版本](requirements-ubuntu.txt)。若要更换 CUDA 组合，参考 [PyTorch 官方版本表](https://pytorch.org/get-started/previous-versions/)，同时核对 torchvision 和 xformers 的版本。
 
-**下载第三方推理代码和样例**。项目会从仓库内的 `vendor/lingbot-depth` 导入 `mdm` 并读取 `examples/0`。若已有源码，先核对提交号，避免覆盖已有修改。
+**第三方推理代码和样例**。第 1 节的递归克隆会获取 [LingBot-Depth](https://github.com/robbyant/lingbot-depth/tree/f3a237e434ae987bc38281476d6cfb5df3e4d739) 子模块，供程序导入 `mdm` 和读取 `examples/0`。若之前只克隆了主仓库，请在项目根目录执行下面的命令。GitHub 网页下载的 ZIP 不包含子模块内容，建议用 Git 克隆。
 
 ```bash
-mkdir -p vendor
-git clone https://github.com/robbyant/lingbot-depth.git vendor/lingbot-depth
-git -C vendor/lingbot-depth checkout --detach f3a237e434ae987bc38281476d6cfb5df3e4d739
+git submodule update --init --recursive -- vendor/lingbot-depth
 test -f vendor/lingbot-depth/mdm/model/v2.py
 ```
 
