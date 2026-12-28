@@ -1,40 +1,7 @@
 """Measured arrays only. No simulator access and no implicit motion."""
 import numpy as np
 
-from .tool_specs import spec
 from .toolmaking import ToolError
-
-
-spec("color_mask","image:ImageID lower:Vec3 upper:Vec3","MaskID","RGB 颜色阈值分割",
-     "按 RGB 通道闭区间筛选像素，范围 0..255，无匹配报空。不能代替材质或语义判断。",image="$rgb",lower=[0,80,0],upper=[90,255,90])
-spec("mask_stats","mask:MaskID","area_px,center_uv,box","掩码面积、质心与包围框",
-     "按所有真像素统计，box 为含端点的 [u最小,v最小,u最大,v最大]，质心可能落在空洞。",mask="$mask")
-spec("depth_stats","depth:DepthID mask:MaskID","count,median_m,p05_m,p95_m","统计有效深度",
-     "可选同帧布尔掩码。忽略零深度，返回相机光轴深度分位数，非基座高度。",depth="$d",mask="$mask")
-spec("crop_cloud","cloud:CloudID lower:Vec3 upper:Vec3","CloudID","按 XYZ 区域裁剪点云",
-     "沿当前坐标轴取闭区间，lower 与 upper 是 XYZ 米值。空集需调整边界。",cloud="$pc",lower="$lo",upper="$hi")
-spec("merge_clouds","clouds:Clouds","CloudID","拼接多视角点云",
-     "输入 2 到 16 个已变换到同一坐标系的点云。仅堆叠，不做配准、去重或运动补偿。",clouds=["$left","$right"])
-spec("filter_cloud","cloud:CloudID sigma:Number","CloudID","抑制点云离群点",
-     "按距坐标中位点的半径剔除超过中位数加 sigma 倍稳健标准差的点。默认 3.5，适合紧凑单目标。",cloud="$pc")
-spec("cloud_stats","cloud:CloudID","count,center,lower,upper,span,p05,p50,p95","点云范围与高度分位数",
-     "全部向量按 XYZ 排列，center 为均值，span 为极差。p95.2 是 Z 高度 95 分位，单位 m。",cloud="$pc")
-spec("cross_section","cloud:CloudID axis:Int center:Number thickness:Number","CloudID","提取点云截面",
-     "axis=0/1/2 对应 X/Y/Z。保留距中心坐标不超过厚度一半的点，单位 m。",cloud="$pc",axis=2,center="$z",thickness=0.002)
-spec("height_profile","cloud:CloudID axis:Int bins:Int","bins[],range_m","沿长度统计高度轮廓",
-     "沿 X=0 或 Y=1 等宽分 2..128 段，各段返回中心 at_m、count、Z 高度 p50_m 和 p95_m，空段高度为 null。",cloud="$pc",axis=0,bins=12)
-spec("fit_plane","cloud:CloudID","center,normal,offset,rms_m","最小二乘拟合平面",
-     "至少三个非共线点，方程 normal·xyz+offset=0。返回单位法向和正交残差，先裁出单个平面。",cloud="$pc")
-spec("fit_line","cloud:CloudID","center,axis,rms_m","估计直线与长轴方向",
-     "至少两个不同点，主成分单位方向符号任意。rms_m 为点到轴线均方根距离。",cloud="$pc")
-spec("estimate_obb","cloud:CloudID","center,axes,size_m","主成分有向包围盒",
-     "至少三个非共线点。axes 各行是由主到次的单位轴，size_m 同序。对称物体朝向可能不稳定。",cloud="$pc")
-spec("fit_circle","cloud:CloudID","center,normal,radius_m,rms_m","拟合圆孔或圆柱截面",
-     "输入已提取的三维圆周边缘点，至少三个非共线点。投影到拟合平面再代数拟合，残差含离面误差。",cloud="$rim")
-spec("estimate_alignment","source:Vec3 target:Vec3","delta_m,distance_m,xy_m","估计三维对齐偏差",
-     "同一坐标系中目标减源点，返回三维距离及水平误差。只计算几何差，不发运动。",source="$part.center",target="$slot.center")
-spec("estimate_clearance","outer_m:Number inner_m:Number","diametral_m,radial_m","计算圆孔插销间隙",
-     "输入孔内径与销外径 m，径向间隙为直径差的一半，负值意味着干涉。未计入测量误差。",outer_m="$hole_d",inner_m="$peg_d")
 
 
 def require(ok, reason="invalid_geometry"):

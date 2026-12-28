@@ -7,12 +7,13 @@ from threading import RLock
 from uuid import uuid4
 import numpy as np
 
+from robot_mcp.tools import SESSION_SPECS, camera
+
 from .artifacts import ArtifactStore, KINDS
 from .config import CONFIG
 from .contracts import Contracts, condition, parameter_types
 from .geometry import GEOMETRY, Geometry
 from .library import Library, Failures, digest, fingerprint
-from .tool_specs import SPECS
 from .handoff import HumanGate
 from .monitor import open_trace, scoped, traced_call
 from .journal import encode
@@ -54,8 +55,10 @@ class _ToolSession:
         self._active = []
         self._routes = {}
         self._reusable = set()
-        self._reads = {"capture","capture_multi","get_camera","get_rgb","get_depth","cloud","region",
-                       "to_world","to_pixel","triangulate","transform_points","render_overlay",*VISUAL}
+        self._reads = {
+            *camera.CAPTURE, *VISUAL, "cloud", "region", "to_world", "to_pixel",
+            "triangulate", "transform_points", "render_overlay",
+        }
         from assembly.client import Sim
         self.max_calls = CONFIG.session.max_calls if max_calls is None else max_calls
         self.max_requests = CONFIG.session.max_requests if max_requests is None else max_requests
@@ -112,8 +115,7 @@ class _ToolSession:
         add("search_tools",self.registry.search_tools)
         add("publish_tool",self.library.publish_tool)
         if cell is not None:
-            for name in ("capture","capture_multi","get_camera","get_rgb","get_depth",
-                         "to_world","to_pixel","triangulate","cloud"):
+            for name in (*camera.CAPTURE, "to_world", "to_pixel", "triangulate", "cloud"):
                 add(name,getattr(self.sensors,name))
             add("region", self._region)
             for name in VISUAL:
@@ -121,7 +123,7 @@ class _ToolSession:
             sources = ("rgb","segment","locate","depth","raw_depth")
             for tool in self.executor.reasoner.store.library(sources,limit=None).values():
                 name = tool.name
-                if name in self.registry.entries or name in SPECS or name in (
+                if name in self.registry.entries or name in SESSION_SPECS or name in (
                     "call_tool","args","create_skill","create_tool","inspect_image","transform_points",
                     "render_overlay","save_artifact","remember",*ACTIONS,*QUERIES,*VISION,*RECIPES):
                     name = name[:23]+"_"+tool.version()

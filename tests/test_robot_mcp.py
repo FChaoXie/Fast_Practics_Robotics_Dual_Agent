@@ -9,13 +9,7 @@ import unittest
 
 from mcp import ClientSession, StdioServerParameters, stdio_client
 
-
-PUBLIC = """
-get_workcell get_robot_state capture capture_multi get_camera segment depth locate
-cloud region crop_cloud merge_clouds fit_plane fit_line estimate_obb to_world to_pixel
-get_transform move_j move_l move_relative grip get_gripper adjust_view look_at
-create_tool create_skill search_tools publish_tool
-""".split()
+from robot_mcp.tools import SPECS
 
 
 class TestRobotMCP(unittest.IsolatedAsyncioTestCase):
@@ -67,7 +61,7 @@ class TestRobotMCP(unittest.IsolatedAsyncioTestCase):
     async def test_discovery_capture_motion_and_skill(self):
         async with self.connect("--images", "--allow-motion") as client:
             tools = {t.name for t in (await client.list_tools()).tools}
-            self.assertFalse(set(PUBLIC) - tools)
+            self.assertEqual(tools, set(SPECS))
             bad = await client.call_tool("move_j", {"arm": "operator", "q": [0]})
             self.assertTrue(bad.is_error)
             shot = await client.call_tool("capture_multi", {})

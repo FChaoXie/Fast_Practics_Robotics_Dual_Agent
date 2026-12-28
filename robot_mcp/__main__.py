@@ -13,9 +13,9 @@ from assembly.client import Sim
 from dual_agent.config import CONFIG
 from dual_agent.execution import ExecuteAgent
 from dual_agent.session import _ToolSession
-from dual_agent.tool_specs import SPECS
 from dual_agent.vision_tools import LocalModels
 from .server import serve
+from .tools import SPECS, assembly
 
 
 def main():
@@ -35,9 +35,9 @@ def main():
     trajectory = root / "trajectory.npz"
     models = LocalModels(store / "weights")
     executor = ExecuteAgent(root, models)
-    allowed = set(SPECS) - {"inspect_image"}
+    allowed = set(SPECS)
     if args.generic:
-        allowed -= {"measure_assembly", "check_ram_edges"}
+        allowed.difference_update(assembly.TOOLS)
 
     CONFIG.monitor.serve = False
     print(f"Run: {root}", file=sys.stderr, flush=True)

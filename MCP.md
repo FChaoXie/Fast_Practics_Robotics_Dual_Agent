@@ -2,6 +2,25 @@
 
 每次 stdio 连接启动一台 MuJoCo 双 PiPER 工位。客户端负责观察和决策，服务端负责检查参数、预检运动、执行和记录。服务端不配置语言模型，也不需要 API 密钥。
 
+## 工具定义
+
+内置工具统一定义在 [robot_mcp/tools](robot_mcp/tools/)。每个文件中的 `TOOLS` 声明工具名、参数类型、返回值、说明和调用示例。[目录入口](robot_mcp/tools/__init__.py) 汇总各组，运行时根据权限和设备能力筛选。
+
+| 类别 | 定义文件 | 代表工具 |
+| --- | --- | --- |
+| 工位与状态 | [workcell.py](robot_mcp/tools/workcell.py) | `get_robot_state`、`preview_motion` |
+| 相机与视角 | [camera.py](robot_mcp/tools/camera.py) | `capture_multi`、`compare_views` |
+| 视觉感知 | [perception.py](robot_mcp/tools/perception.py) | `segment`、`depth`、`locate` |
+| 坐标转换 | [coordinates.py](robot_mcp/tools/coordinates.py) | `to_world`、`triangulate` |
+| 点云 | [point_cloud.py](robot_mcp/tools/point_cloud.py) | `region`、`crop_cloud`、`cloud_stats` |
+| 几何分析 | [geometry.py](robot_mcp/tools/geometry.py) | `fit_plane`、`estimate_obb` |
+| 双臂运动 | [motion.py](robot_mcp/tools/motion.py) | `move_l`、`grip`、`look_at` |
+| 装配测量 | [assembly.py](robot_mcp/tools/assembly.py) | `measure_assembly`、`check_ram_edges` |
+| 数据与可视化 | [artifacts.py](robot_mcp/tools/artifacts.py) | `render_overlay`、`save_artifact` |
+| 工具与技能 | [skills.py](robot_mcp/tools/skills.py) | `create_skill`、`publish_tool`、`execute_steps` |
+
+修改工具说明或示例时，只需编辑对应的分类文件。参数默认值由 [注册表](dual_agent/registry.py) 从实际函数签名读取，[schema.py](robot_mcp/schema.py) 生成 MCP 输入规范。新增工具还需在执行层绑定实现。
+
 ## 启动
 
 在项目根目录准备好 [仿真环境](UBUNTU.md)，使用 Python 3.11 及以上版本。将 `STORE` 指向数据目录，`ROBOT_PREFIX` 指向已有 Python 环境。已经激活目标环境时可以省略 `ROBOT_PREFIX`。

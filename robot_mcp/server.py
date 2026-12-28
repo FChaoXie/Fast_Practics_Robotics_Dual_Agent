@@ -6,17 +6,8 @@ from jsonschema import Draft202012Validator, ValidationError
 from mcp import stdio_server, types
 from mcp.server import NotificationOptions, Server
 
-from dual_agent.motion import ACTIONS
 from .schema import schema_for
-
-
-BATCH = {
-    "purpose": "按顺序执行显式步骤",
-    "notes": "as 使用小写标识符，后续参数引用 $变量。返回末步结果，失败中止，已完成动作不回滚。",
-    "parameters": {"steps": "Steps"},
-    "returns": "last",
-}
-WRITES = {*ACTIONS, "execute_steps", "create_tool", "create_skill", "publish_tool", "remember", "save_artifact"}
+from .tools import SPECS, WRITES
 
 
 def _tool(name, contract, *, dynamic=False):
@@ -53,7 +44,7 @@ def build_server(session, *, images=False):
     lock = anyio.Lock()
 
     def catalog():
-        tools = {"execute_steps": _tool("execute_steps", BATCH)}
+        tools = {"execute_steps": _tool("execute_steps", SPECS["execute_steps"])}
         for name, entry in registry.visible_entries():
             tools[name] = _tool(name, entry.contract, dynamic=entry.kind != "builtin")
         return tools

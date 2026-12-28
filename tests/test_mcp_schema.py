@@ -6,11 +6,19 @@ from dual_agent.contracts import TYPES
 from dual_agent.motion import Motion
 from dual_agent.registry import ToolRegistry
 from dual_agent.session_vision import Sensors
-from dual_agent.tool_specs import SPECS
 from robot_mcp.schema import schema_for
+from robot_mcp.tools import GROUPS, SESSION_SPECS, SPECS, TYPE_HELP, WRITES
 
 
 class TestMcpSchema(unittest.TestCase):
+    def test_catalog(self):
+        names = [name for group in GROUPS.values() for name in group]
+        self.assertCountEqual(names, SPECS.keys())
+        self.assertEqual(SPECS.keys() - SESSION_SPECS.keys(), {"execute_steps"})
+        self.assertEqual(SESSION_SPECS.keys() - SPECS.keys(), {"inspect_image"})
+        self.assertLessEqual(WRITES, SPECS.keys())
+        self.assertEqual(TYPE_HELP.keys(), TYPES)
+
     def test_all_contracts_are_serializable(self):
         for name, spec in SPECS.items():
             with self.subTest(name=name):

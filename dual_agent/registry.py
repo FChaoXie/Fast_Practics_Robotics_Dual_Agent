@@ -5,7 +5,8 @@ from dataclasses import dataclass, field
 import inspect
 import re
 
-from .tool_specs import SPECS, TYPE_HELP
+from robot_mcp.tools import SESSION_SPECS, TYPE_HELP
+
 from .config import CONFIG
 from .journal import encode
 from .toolmaking import IDENT, ToolError
@@ -52,7 +53,7 @@ class ToolRegistry:
             raise ToolError("invalid_description")
         if signature is None:
             signature = str(inspect.signature(fn))
-        contract = deepcopy(SPECS.get(name)) if kind=="builtin" else None
+        contract = deepcopy(SESSION_SPECS.get(name)) if kind=="builtin" else None
         if contract is None:
             if kind=="cached":
                 types = {"frame":"FrameID","target":"Text"}

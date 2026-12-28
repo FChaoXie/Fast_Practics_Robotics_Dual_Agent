@@ -4,8 +4,8 @@ from copy import deepcopy
 from dual_agent.artifacts import KINDS
 from dual_agent.config import CONFIG
 from dual_agent.contracts import OPS, SHAPES, TYPES
-from dual_agent.tool_specs import TYPE_HELP
 from dual_agent.toolmaking import IDENT
+from .tools import TYPE_HELP
 
 
 def _array(item, **bounds):

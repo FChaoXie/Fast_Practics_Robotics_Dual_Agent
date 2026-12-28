@@ -2,13 +2,15 @@
 from time import perf_counter
 import numpy as np
 
+from robot_mcp.tools import assembly, camera, motion, workcell
+
 from .monitor import current
 from .toolmaking import ToolError
 from .session_vision import rigid
 
-ACTIONS = ("move_j","move_l","move_relative","rotate_relative","grip","adjust_view","look_at","stop_motion")
-QUERIES = ("get_robot_state","get_joints","get_tcp","get_gripper","get_workcell","get_transform","preview_motion")
-VISION = ("evaluate_view","compare_views","capture_after_move","measure_assembly","check_ram_edges")
+ACTIONS = tuple(motion.TOOLS)
+QUERIES = tuple(workcell.TOOLS)
+VISION = (*camera.VIEW_TOOLS, *assembly.TOOLS)
 
 
 class Rejected(ToolError):
