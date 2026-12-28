@@ -1,0 +1,1 @@
+PiPER URDF and STL meshes from [AgileX piper_ros](https://github.com/agilexrobotics/piper_ros/tree/ac41fcbcdda598f01b51cf6175ed9a24d0dacadc/src/piper_description), noetic, MIT, see LICENSE. STLs kept next to piper_description.urdf for the simulator loader.

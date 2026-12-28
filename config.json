@@ -1,0 +1,144 @@
+{
+  "monitor": {
+    "_comment": "独立只读监控，按实际采集批次保存预览。可通过 --monitor 或 --no-monitor 覆盖。",
+    "enabled": {"value": false, "comment": "默认是否为普通 Agent 任务启用监控。装配台命令行默认开启。"},
+    "serve": {"value": true, "comment": "开启监控时自动启动本地网页服务。关闭后只记录，稍后可单独启动网页。"},
+    "port": {"value": 8878, "comment": "监控服务起始端口，仅绑定 127.0.0.1。"},
+    "preview_width": {"value": 800, "comment": "预览图最大宽度，单位像素，不改变机器人使用的原始数组。"},
+    "jpeg_quality": {"value": 82, "comment": "监控预览 JPEG 压缩质量，范围 1 到 95。"},
+    "refresh_ms": {"value": 500, "comment": "页面查询新事件的间隔，毫秒。刷新不会触发拍摄。"},
+    "pending_groups": {"value": 4, "comment": "最多等待传输的图像组数，队列满时跳过预览并记录缺失。"}
+  },
+  "planner_retry": {
+    "_comment": "对临时限流、部分 5xx、408、连接重置、超时、TLS 意外断开和 DNS 故障做有限重试。证书校验失败不重试。装配在线会话遇到明确计费问题或重试耗尽时等待人工处理。",
+    "retries": {"value": 3, "comment": "每轮规划最多追加的 HTTP 尝试次数。0 表示不重试。"},
+    "base_delay_s": {"value": 2.0, "comment": "服务未给出等待时间时的初始退避秒数，随后递增并加入随机抖动。"},
+    "total_wait_s": {"value": 90.0, "comment": "每轮累计退避等待上限，不含网络耗时。服务要求更久时结束自动重试，交给上层处理。"}
+  },
+  "assembly_agent": {
+    "_comment": "MuJoCo 自主装配入口预算。运动与外发图片分别由命令行显式授权。",
+    "max_requests": {"value": 30, "comment": "在线装配每份授权可用的规划轮数，包含看图和纠错。用尽后等待人工 /extend。"},
+    "max_calls": {"value": 128, "comment": "在线装配每份授权的工具分派上限，含技能内部动作、观察和本地重读。"}
+  },
+  "session": {
+    "_comment": "可选工具会话。默认在内存中处理，只有显式要求导出时才写结果文件。",
+    "memory_mb": {"value": 256, "comment": "会话数组缓存上限 MiB，优先淘汰最久未使用的数据。"},
+    "candidates": {"value": 16, "comment": "每轮提供给模型的扩展工具或技能候选上限，内置接口另列。"},
+    "max_calls": {"value": 64, "comment": "单次 run 或 execute 允许的工具调用次数，跨轮累积，包含嵌套调用。"},
+    "max_requests": {"value": 3, "comment": "每次自然语言任务的请求上限，含看图和依据反馈继续规划。"},
+    "image_side": {"value": 768, "comment": "按需发给视觉模型的图片最长边，单位像素。"},
+    "max_skew_ms": {"value": 20, "comment": "多路相机同组曝光最大时差，毫秒。"},
+    "reprojection_px": {"value": 2.0, "comment": "三角测量两视图各自允许的最大重投影误差，像素。"}
+  },
+  "mission": {
+    "_comment": "持续任务与人工建议。提问额度按同一个外层任务累计。",
+    "max_questions": {"value": 2, "comment": "最多主动向人提问多少次。0 表示不主动提问。额度用尽仍可等待条件变化或 advise。"},
+    "poll_interval_s": {"value": 0.5, "comment": "暂停时每隔多少秒检查一次建议和现场状态。"},
+    "max_advice_bytes": {"value": 384, "comment": "单条建议上限，按 UTF-8 字节数计算。"}
+  },
+  "planning": {
+    "_comment": "R 规划与混合调度。预计轮数用于提醒，不代替执行预算。",
+    "max_dynamic_choices": {"value": 12, "comment": "每次执行最多调度几次。一次组合技能计一次，包含本地自动选择。"},
+    "strict_rounds_left": {"value": 10, "comment": "预计剩余轮数小于等于此值时给 R 严格提醒。"},
+    "max_plan_bytes": {"value": 768, "comment": "初次规划时 brief 与基础候选列表组成的 JSON 字节上限。"},
+    "max_step_reply_bytes": {"value": 1536, "comment": "普通模型回复的 UTF-8 字节上限，不含工具设计。"},
+    "max_replan_bytes": {"value": 1536, "comment": "动作或恢复重选的原始反馈上限，单位字节，不含轮数提醒。"},
+    "max_enriched_replan_bytes": {"value": 2560, "comment": "追加派生计算或错误后再次决策的反馈字节上限。"}
+  },
+  "model": {
+    "_comment": "文本规划器。密钥仍由原凭据文件或环境变量提供。",
+    "name": {"value": "gpt-6.3-astra", "comment": "官方端点使用的模型名。自定义端点继续使用 DUAL_CHAT_MODEL。"},
+    "reasoning_effort": {"value": "high", "comment": "官方端点推理强度，必须是所选模型接受的值。"},
+    "max_completion_tokens": {"value": 2400, "comment": "普通请求的最大输出 token 数。"},
+    "tool_completion_tokens": {"value": 10000, "comment": "build_tool 请求的最大输出 token 数。"},
+    "https_timeout_s": {"value": 150, "comment": "HTTPS 连接和读写超时，单位秒。"},
+    "localhost_timeout_s": {"value": 25, "comment": "本机 HTTP 规划器超时，单位秒。"}
+  },
+  "recovery": {
+    "_comment": "E 异常恢复。恢复次数、向 R 重选次数和人工咨询次数各自计数。",
+    "max_recoveries": {"value": 5, "comment": "预设执行各阶段独立的额外恢复次数。工具会话按采集、视觉、几何、计算、运动、夹爪等阶段分别计数。0 关闭额外恢复。"},
+    "max_replans": {"value": 2, "comment": "预设流程达到上限后采用本地首选。工具会话每个阶段独立使用此值和 max_recoveries 的较小值，纠错仍计入任务总轮次及工具上限。"},
+    "max_read_methods": {"value": 4, "comment": "单次只读恢复最多尝试的方法数，含原方法。"},
+    "strict_after_failures": {"value": 2, "comment": "连续停滞或同阶段同类失败达到该次数时升级提醒。"},
+    "retry_delay_s": {"value": 0.05, "comment": "临时故障重读前的等待秒数。"},
+    "service_recheck_delay_s": {"value": 0.25, "comment": "复查常驻视觉服务前的等待秒数。"}
+  },
+  "recipes": {
+    "measure": {
+      "_comment": "四条仿真流程共享的测量与目标识别参数。",
+      "frame_max_age_s": {"value": 1, "comment": "帧龄必须严格小于此秒数才可复用。"},
+      "max_attempts": {"value": 3, "comment": "单次定位最多尝试几次，包含首次。可用修复方式仍由错误类型决定。"},
+      "standard_red_min": {"value": 160, "comment": "标准法要求红通道严格大于此值，范围 0–254。"},
+      "contrast_red_min": {"value": 100, "comment": "弱光备用法的红通道下界，不得高于标准法。"},
+      "red_green_min": {"value": 45, "comment": "红通道减绿通道的差必须严格大于此值。"},
+      "min_marker_pixels": {"value": 16, "comment": "红色标记最少像素数，低于此值判为未发现目标。"},
+      "max_marker_span_px": {"value": 16, "comment": "行或列坐标的最大允许跨度，单位像素。超出判为目标有歧义。"},
+      "min_valid_fraction": {"value": 0.35, "comment": "标记内有效深度的最低比例。低于此值时仅允许方向估计或报深度不足。"}
+    },
+    "inspect": {
+      "_comment": "仿真观测质检。以下两项同时满足才标为 fine，其他流程共用此精度分级。",
+      "fine_min_valid_fraction": {"value": 0.9, "comment": "精确测量的有效深度比例下限，须不低于 measure.min_valid_fraction。"},
+      "fine_max_spread_m": {"value": 0.015, "comment": "有效深度第 90 与第 10 百分位之差的上限，单位米。"}
+    },
+    "preview": {
+      "_comment": "仿真预检及其他运动流程共用的候选视角和票据参数。",
+      "max_horizontal_residual_px": {"value": 1, "comment": "候选位置与观测水平偏移的最大残差，单位像素。"},
+      "max_vertical_offset_px": {"value": 5, "comment": "三维测量允许的最大垂直偏移，单位像素。"},
+      "ticket_ttl_s": {"value": 1, "comment": "预检票据有效秒数。到期或现场状态变化时拒绝提交。"}
+    },
+    "reframe_sim": {
+      "_comment": "仿真视角调整与终态验收。",
+      "max_center_error_px": {"value": 1, "comment": "允许的最大中心误差，单位像素。动态跳过移动和最终验收共用。"},
+      "max_commands": {"value": 7, "comment": "视角调整的动作提交上限，包含搜索和分段移动。0 禁止提交。"}
+    },
+    "probe_sim": {
+      "_comment": "仿真试探和力觉验收。力响应无量纲，不适用于真实设备。",
+      "max_trials": {"value": 4, "comment": "最多试探的不同位置数，范围 1–4，与模拟器四个位置对应。"},
+      "max_commands": {"value": 12, "comment": "动作提交上限，计入换视角、试探和回退。执行前仍须保留回退额度。"},
+      "force_max_age_s": {"value": 1, "comment": "力觉样本必须比该秒数更新，适用于试探与只读力测量。"},
+      "min_normal": {"value": 0.8, "comment": "接触通过所需的最小法向响应，包含边界。"},
+      "max_abs_lateral": {"value": 0.1, "comment": "接触通过要求侧向响应绝对值严格小于此值。回退后仍要求两项归零。"}
+    }
+  },
+  "vision": {
+    "segment": {
+      "_comment": "SAM3 分割及目标词。",
+      "threshold": {"value": 0.5, "comment": "实例置信度默认下限，0 到 1 之间。命令行 --threshold 和 Python threshold 参数可覆盖。"},
+      "mask_threshold": {"value": 0.5, "comment": "像素掩码二值化阈值，0 到 1 之间。在常驻模式下改动此项须重启视觉服务。"},
+      "max_target_chars": {"value": 128, "comment": "目标词最大字符数。常驻模式下改动此项须重启视觉服务。"}
+    },
+    "depth": {
+      "_comment": "视觉深度补全和降级插值。",
+      "local_max_range_m": {"value": 0.005, "comment": "局部插值时四个有效邻居的最大深度极差，单位米。"},
+      "min_filled_pixels": {"value": 1, "comment": "有空洞时至少要补回的像素数。空洞少于该数时须全部补回。"}
+    },
+    "locate": {
+      "_comment": "三维定位验收。",
+      "min_support_points": {"value": 3, "comment": "每个实例计算相机系中位数所需的最少有效点数，两种反投影算法共用。"}
+    }
+  },
+  "service": {
+    "_comment": "常驻视觉服务客户端。",
+    "rpc_timeout_s": {"value": 120, "comment": "常规视觉请求超时，单位秒。"},
+    "ready_timeout_s": {"value": 600, "comment": "等待服务预热的超时，单位秒。"},
+    "status_timeout_s": {"value": 15, "comment": "服务状态查询超时，单位秒。"}
+  },
+  "latency": {
+    "_comment": "耗时监测与自建测量工具优化。模型推理只监测，不触发替换。",
+    "sam3_reference_ms": {"value": 2000, "comment": "SAM3 正常推理参考耗时，单位毫秒。"},
+    "lingbot_reference_ms": {"value": 1000, "comment": "LingBot-Depth 正常推理参考耗时，单位毫秒。"},
+    "formula_ms": {"value": 100, "comment": "公式单次计算达到该毫秒数时计为慢样本。"},
+    "python_min_ms": {"value": 1000, "comment": "Python 测量工具慢阈值的最低毫秒数。"},
+    "python_slowdown": {"value": 2, "comment": "同一输入大小分组的历史中位耗时乘数，与最低阈值取较大值。"},
+    "baseline_runs": {"value": 5, "comment": "Python 工具跳过首次冷启动后用于建立基线的样本数。"},
+    "slow_runs": {"value": 3, "comment": "连续慢样本达到此值才考虑优化。"},
+    "cooldown_s": {"value": 86400, "comment": "同一来源和输出字段两次优化申请的最短间隔，单位秒。"}
+  },
+  "optimization": {
+    "_comment": "替换自建测量工具前的本地对照实验。",
+    "relative_tolerance": {"value": 0.0001, "comment": "对比同一批输入的数值相对容差。"},
+    "absolute_tolerance": {"value": 0.000001, "comment": "数值绝对容差，单位与输出一致。"},
+    "benchmark_runs": {"value": 3, "comment": "原版与候选实现各运行的次数，用于比较中位耗时。"},
+    "max_time_ratio": {"value": 0.8, "comment": "候选耗时 / 原版耗时的上限。0.8 表示至少减少 20% 耗时。"}
+  }
+}

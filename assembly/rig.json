@@ -1,0 +1,193 @@
+{
+  "_note": "示例安装值，不是实测标定。长度 m，角度 rad，变换为 xyz + 固定轴 RPY，K 为校正后 RGB 的 fx fy cx cy。",
+  "arms": {
+    "operator": {
+      "operator_T_base": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "flange_T_tcp": [
+        0,
+        0,
+        0.125,
+        0,
+        0,
+        0
+      ],
+      "home": [
+        0,
+        1.2,
+        -1.2,
+        0,
+        1,
+        0
+      ]
+    },
+    "observer": {
+      "operator_T_base": [
+        0.805,
+        0,
+        0,
+        0,
+        0,
+        3.141592653589793
+      ],
+      "flange_T_tcp": [
+        0,
+        0,
+        0.125,
+        0,
+        0,
+        0
+      ],
+      "home": [
+        0,
+        1.12,
+        -1.31,
+        0,
+        1.05,
+        0
+      ]
+    }
+  },
+  "cameras": {
+    "left_wrist": {
+      "device": "Gemini305",
+      "parent": "operator",
+      "tcp_T_camera": [
+        0.084,
+        0,
+        -0.067,
+        0,
+        -0.19,
+        0
+      ]
+    },
+    "right_wrist": {
+      "device": "Gemini305",
+      "parent": "observer",
+      "tcp_T_camera": [
+        0.084,
+        0,
+        -0.067,
+        0,
+        -0.11,
+        0
+      ]
+    },
+    "main": {
+      "device": "Gemini336L",
+      "parent": null,
+      "operator_T_camera": [
+        0.34,
+        -0.575,
+        0.66,
+        -2.4,
+        0,
+        0
+      ]
+    }
+  },
+  "profiles": {
+    "Gemini305": {
+      "size": [
+        1280,
+        800
+      ],
+      "rgb_fov": [
+        94,
+        68
+      ],
+      "depth_fov": [
+        88,
+        65
+      ],
+      "range": [
+        0.04,
+        1
+      ],
+      "baseline": 0.018,
+      "fps": 30,
+      "sigma_px": 0.04,
+      "body_mm": [
+        42,
+        42,
+        23
+      ]
+    },
+    "Gemini336L": {
+      "size": [
+        1280,
+        800
+      ],
+      "rgb_fov": [
+        94,
+        68
+      ],
+      "depth_fov": [
+        90,
+        65
+      ],
+      "range": [
+        0.17,
+        20
+      ],
+      "baseline": 0.095,
+      "fps": 30,
+      "sigma_px": 0.04,
+      "body_mm": [
+        124,
+        29,
+        27.7
+      ]
+    }
+  },
+  "guard": {
+    "_note": "仅用于 Agent 驱动的仿真。观察臂最低 TCP 高度 m，预检采样间隔 rad，指爪采样 m，静止判定 rad/s，状态容差 rad 和 m，最终关节跟踪容差 rad。",
+    "observer_floor_m": 0.10,
+    "sample_rad": 0.008,
+    "sample_jaw_m": 0.001,
+    "rest_rad_s": 0.06,
+    "state_rad": 0.002,
+    "state_m": 0.001,
+    "tracking_rad": 0.012
+  },
+  "motion": {
+    "kp": [
+      1900,
+      2400,
+      1800,
+      360,
+      380,
+      190
+    ],
+    "kd": [
+      45,
+      60,
+      40,
+      6,
+      5,
+      3
+    ],
+    "torque": [
+      25,
+      28,
+      20,
+      6,
+      6,
+      5
+    ],
+    "vmax": 1.3,
+    "amax": 3,
+    "cartesian_max": 0.12,
+    "gripper_mps": 0.045,
+    "gripper_force": 9
+  },
+  "dt": 0.00025,
+  "diametral_clearance_mm": 0.1,
+  "depth_quantum_m": 0.0001
+}

@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.agent_runtime/
+.venv/
+.env
+api_key.txt
+runs/
+cache/
+weights/
+*.sqlite*
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/

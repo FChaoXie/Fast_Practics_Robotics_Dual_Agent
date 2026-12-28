@@ -1,0 +1,5 @@
+[mcp_servers.dual_robot]
+command = "bash"
+args = ["tools/ram_sim.sh", "--mcp", "--task", "ram", "--images"]
+env_vars = ["PROJECT", "STORE", "ROBOT_PREFIX"]
+startup_timeout_sec = 30
