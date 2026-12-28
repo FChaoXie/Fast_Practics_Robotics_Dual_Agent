@@ -19,6 +19,7 @@ TYPE_HELP = {
     "Boxes":"原图 [左,上,右,下] 像素框列表",
     "Vec2":"两个有限数值", "Vec3":"三个有限数值", "Vec6":"六个有限数值",
     "Arm":"operator 操作臂或 observer 主动视觉臂",
+    "JointVector":"关节角数组，长度由工位中对应臂的 dof 指定，单位 rad",
     "Int":"整数，不能为布尔值", "Number":"有限实数，不能为布尔值",
     "Text":"字符串", "Names":"字符串列表", "Any":"由工具按上下文校验",
     "Object":"JSON 对象", "Steps":"有序工具步骤列表",
@@ -37,12 +38,12 @@ F = "$views.main"
 spec("capture","camera:Text","FrameID","新拍一路 RGB-D",
      "camera 取自工位相机名。返回 f_ 帧句柄，包含同次拍摄的彩色、对齐深度与标定。不要用于跨次同步。", camera="main")
 spec("capture_multi","cameras:Names","Views","同步拍摄多路 RGB-D",
-     "省略 cameras 选择全部。相机名不可重复，超出 max_skew_ms 拒绝。返回相机名到 FrameID 的映射。",
+     "省略 cameras 选择全部。未同步的相机只能单路采集。超出 max_skew_ms 拒绝。返回相机名到 FrameID 的映射。",
      cameras=["main","left_wrist","right_wrist"])
 spec("capture_after_move","cameras:Names","Views","按运动回执重拍",
      "需已有成功运动回执和 capture_multi 权限。每路时间戳必须不早于回执，失败应检查回执或重新拍摄。")
-spec("get_camera","frame:FrameID","K,operator_T_camera,stamp,group,shape,stale,name","读取曝光时标定",
-     "K 为 3×3 像素内参，外参为相机到操作臂基座 4×4，shape=[高,宽]。stale 表示运动前旧帧。",frame=F)
+spec("get_camera","frame:FrameID","K,operator_T_camera,stamp,stamp_source,synchronized,group,shape,stale,name","读取帧标定与时间来源",
+     "K 为 3×3 像素内参，外参为相机到操作臂基座 4×4，null 时仅有相机系数据。stale 表示运动前旧帧。",frame=F)
 spec("get_rgb","frame:FrameID","ImageID","读取原帧 RGB",
      "返回 uint8 H×W×3，RGB 通道顺序。不会重新拍摄，查看图片用 inspect_image。",frame=F)
 spec("get_depth","frame:FrameID","DepthID","读取原始对齐深度",
@@ -63,7 +64,7 @@ for name, result, purpose, note in [
     ("depth","depth:DepthID","补全融合深度","忽略 target，返回米制深度句柄，缺失处不能当表面。"),
     ("locate","masks[],scores[],objects[],depth","联合分割和深度定位","复用同帧分割与融合深度。需要基座点云再调 cloud。")]:
     spec(name,"frame:FrameID target:Text threshold:Number",result,purpose,
-         note+"分割时必须给目标短语 target，阈值在 (0,1)。需要视觉服务。",frame=F,**({} if name=="depth" else {"target":"RAM module"}))
+         note+"分割时必须给目标短语 target，阈值在 (0,1)。需要视觉服务。",frame=F,**({} if name=="depth" else {"target":"object"}))
 spec("render_overlay","image:ImageID mask:MaskID boxes:Boxes points:Pixels","ImageID","绘制可视化叠图",
      "复制原图后叠加同尺寸布尔掩码、矩形列表 [x1,y1,x2,y2] 和原图像素点列表。不会改变原图。",image="$rgb",points=[[20,30]])
 spec("inspect_image","image:ImageID","id,kind,shape,dtype","下一轮让 R 看图片",
@@ -75,13 +76,19 @@ spec("artifact_source","ref:ArtifactID","kind,shape,dtype,frames,producer","追�
 spec("remember","name:Text value:Any","value","保存会话变量",
      "name 是合法标识符，value 是小型 JSON 或句柄。后续用 $名字 读取，不跨会话。",name="goal",value="$point")
 spec("get_workcell","","workcell","查询双臂工位及权限",
-     "返回 arms、cameras、mounts、joint_limits、速度上限和 motion_tools。只提供设备标定，不提供工件真值。")
+     "返回 arms、cameras、mounts 和 motion_tools。设备能力与标定以实际返回为准，null 表示不可用。")
 spec("get_robot_state","arm:Arm","q,dq,width,base_T_tcp,stamp","读取机械臂状态",
-     "arm 可取 operator 或 observer。省略返回两臂字典。关节 rad、rad/s，夹爪宽度及 TCP 平移 m。",arm="operator")
-for name, result, purpose in [("get_joints","Vec6[rad]","读取关节角"),("get_tcp","Transform","读取本臂基座下 TCP 位姿"),("get_gripper","Number[m]","读取夹爪开度")]:
+     "省略 arm 返回各臂字典。关节 rad、rad/s，宽度及平移 m。实机可含 base_T_end、status、gripper、dq_source。缺测为 null。",arm="operator")
+spec("get_end_pose","arm:Arm","Transform","读取本臂基座下的末端位姿",
+     "返回 base_T_end，平移 m。末端坐标系与夹持工具 TCP 需通过标定关联。",arm="operator")
+spec("get_joint_velocities","arm:Arm","dq,source,stamp","读取关节速度与来源",
+     "单位 rad/s，finite_difference 为根据带时间戳的关节角估计。",arm="operator")
+spec("get_gripper_feedback","arm:Arm","width_m,torque_nm,angle_rad,mode,enabled,fault_bits,stamp","读取夹爪反馈",
+     "开度 m、扭矩 N·m、角度 rad。缺测或开度模式不适用时对应值为 null。夹爪扭矩不能表示轴向插入力。",arm="operator")
+for name, result, purpose in [("get_joints","JointVector","读取关节角"),("get_tcp","Transform","读取本臂基座下 TCP 位姿"),("get_gripper","Number[m]","读取夹爪开度")]:
     spec(name,"arm:Arm",result,purpose,"查询当前设备反馈。跨臂比较位置须先变换到同一基座，夹爪开度不能证明抓取成功。",arm="operator")
 spec("get_transform","source:Text target:Text","Transform","查询当前坐标系变换",
-     "返回 target_T_source，目标默认 operator_base。输入相机名或 operator/observer 的 _tcp、_base 名称。旧帧必须用 get_camera。",source="left_wrist")
+     "返回 target_T_source，目标默认 operator_base。输入相机名或臂的 _tcp、_base、实机 _end 名称。旧帧必须用 get_camera。",source="left_wrist")
 spec("evaluate_view","frame:FrameID","valid_fraction,contrast,stale","评估视角质量",
      "返回正深度占比、RGB 标准差及是否早于运动。不保证目标可见。",frame=F)
 spec("compare_views","first:FrameID second:FrameID","first,second,valid_fraction_change","比较两帧质量",
@@ -91,9 +98,9 @@ spec("measure_assembly","views:Views part:Text","pick_xy,fixture_xy,frame","估�
 spec("check_ram_edges","views:Views fixture_xy:Vec2","status,per_view_m,left_m,right_m,difference_mm","检查内存条两端高度差",
      "fixture_xy 为插槽中心 m。至少两个新鲜同步视角可见两端才返回 measured_only 和高度，insufficient_views 需重拍。不能单凭平齐断言插入。",views="$views",fixture_xy="$measure.fixture_xy")
 spec("preview_motion","action:Text arm:Arm target:Any speed:Number","status,samples,duration_s,stamp","仅预检轨迹与碰撞",
-     "move_j 给六关节 rad，move_l 给本臂 4×4 TCP，grip 给开度 m。速度分别 rad/s 或 m/s。预检不考虑工件，不下发动作。",action="move_l",arm="operator",target="$pose")
+     "move_j 给关节数组 rad，move_l 给本臂 4×4 TCP，grip 给开度 m。速度分别 rad/s 或 m/s。预检不考虑工件，不下发动作。实机 blocked 时查看 blockers。",action="move_l",arm="operator",target="$pose")
 for name,fields,purpose,note,args in [
-    ("move_j","arm:Arm q:Vec6 speed:Number","关节运动","q 为六关节目标 rad，速度 rad/s。",dict(arm="observer",q="$joints")),
+    ("move_j","arm:Arm q:JointVector speed:Number","关节运动","q 为各关节目标 rad，速度 rad/s。",dict(arm="observer",q="$joints")),
     ("move_l","arm:Arm base_T_tcp:Transform speed:Number","直线移动 TCP","目标是本臂基座下 4×4 刚体位姿，平移 m，速度 m/s。",dict(arm="operator",base_T_tcp="$pose")),
     ("move_relative","arm:Arm delta_m:Vec3 speed:Number","相对平移 TCP","本臂基座 XYZ 增量 m，速度 m/s。禁止重放。",dict(arm="operator",delta_m="$offset")),
     ("rotate_relative","arm:Arm rotvec_rad:Vec3 speed:Number","相对旋转 TCP","基座系旋转向量 rad，左乘当前姿态，速度传给直线规划器。",dict(arm="observer",rotvec_rad="$rotation")),
@@ -102,7 +109,7 @@ for name,fields,purpose,note,args in [
     ("look_at","xyz:Vec3 speed:Number","观察臂对准目标","xyz 为 operator_base 下目标 m，保持相机位置调整光轴，速度 m/s。",dict(xyz="$point"))]:
     spec(name,fields,"status,actual,preflight,requires_observation",purpose,
          note+"需授权和显式步骤，E 重新预检。成功只表示收到回执，随后重新采集。",**args)
-spec("stop_motion","","status,restart_required","锁停机械臂","仅授权后显式调用。锁停后本会话不得恢复动作，需现场检查并重新启动。")
+spec("stop_motion","","status,restart_required","锁停机械臂","仅授权后显式调用。锁停后本会话不得恢复动作，需现场检查并重新启动。实机 confirmed 为假时未确认双臂停止。")
 spec("search_tools","query:Text limit:Int","matches[]","按能力检索获准工具",
      "中英文关键词或工具名，按相关度返回说明、参数与输出。默认 5 条，上限 16。不调用模型。",query="点云 分位数 高度")
 spec("describe_tool","name:Text","contract","查询完整工具说明",

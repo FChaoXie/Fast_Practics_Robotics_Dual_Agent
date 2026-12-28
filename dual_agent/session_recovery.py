@@ -25,13 +25,16 @@ different_capture_groups need_both_wrists invalid_depth outside_image
 integer_pixel_required_for_depth point_behind_camera behind_camera
 degenerate_baseline reprojection_error depth_size mask_size invalid_cameras
 expected_rigid_transform unsynchronized_capture too_many_images
+unsynchronized_sources_use_single_capture tcp_calibration_unavailable
+base_calibration_unavailable camera_extrinsics_unavailable gripper_width_unavailable
+joint_velocity_unavailable end_pose_unavailable gripper_feedback_unavailable
 """.split())
 
 
 def stage(name,phase="steps"):
     if phase!="steps":
         return phase
-    if name in ("grip","get_gripper"):
+    if name in ("grip","get_gripper","get_gripper_feedback"):
         return "gripper"
     if name in (*ACTIONS,*QUERIES):
         return "motion"
@@ -93,7 +96,8 @@ def transient_read(name,entry,exc):
     return (CONFIG.recovery.max_recoveries>0 and CONFIG.recovery.max_read_methods>1
             and entry.kind=="builtin" and name in {
                 "capture","capture_multi","capture_after_move","get_camera","get_depth","get_rgb",
-                "segment","locate","depth","get_robot_state","get_tcp","get_gripper","get_joints"}
+                "segment","locate","depth","get_robot_state","get_tcp","get_gripper","get_joints",
+                "get_end_pose","get_joint_velocities","get_gripper_feedback"}
             and (isinstance(exc,(ConnectionError,TimeoutError)) or
                  str(exc)=="unsynchronized_capture" or type(exc).__name__=="ServiceError"))
 
@@ -227,11 +231,15 @@ class SessionRun:
             context["global_plan"] = self.global_plan
         if self.advice:
             context["human_advice"] = self.advice
+        if s.physical:
+            context["session_kind"] = "hardware"
         if s.motion:
             if "get_workcell" in self.catalog["builtins"]:
                 context["workcell"] = s.motion.get_workcell()
             if "get_robot_state" in self.catalog["builtins"]:
                 context["robot_state"] = s.motion.get_robot_state()
+                if s.physical and s.trace:
+                    s.trace.emit("arm_sample", states=context["robot_state"])
             context["last_motion_stamp"] = s.motion.last
         self.phase = "images"
         if s._pending and not callable(getattr(s.reasoner.provider,"choose_images",None)):

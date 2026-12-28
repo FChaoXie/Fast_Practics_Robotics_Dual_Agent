@@ -1,4 +1,5 @@
 """E's guarded assembly adapter. No controller or trajectory token is exposed to R."""
+from dataclasses import asdict
 from time import perf_counter
 import numpy as np
 
@@ -7,8 +8,11 @@ from .toolmaking import ToolError
 from .session_vision import rigid
 
 ACTIONS = ("move_j","move_l","move_relative","rotate_relative","grip","adjust_view","look_at","stop_motion")
-QUERIES = ("get_robot_state","get_joints","get_tcp","get_gripper","get_workcell","get_transform","preview_motion")
-VISION = ("evaluate_view","compare_views","capture_after_move","measure_assembly","check_ram_edges")
+PHYSICAL_ACTIONS = ("move_j","move_l","grip","stop_motion")
+FEEDBACK = ("get_end_pose","get_joint_velocities","get_gripper_feedback")
+QUERIES = ("get_robot_state","get_joints","get_tcp","get_gripper","get_workcell","get_transform","preview_motion",*FEEDBACK)
+SIM_VISION = ("measure_assembly","check_ram_edges")
+VISION = ("evaluate_view","compare_views","capture_after_move",*SIM_VISION)
 
 
 class Rejected(ToolError):
@@ -23,70 +27,153 @@ def numeric(x,shape):
 
 
 def pack(s):
-    return dict(q=s.q.tolist(),dq=s.dq.tolist(),width=float(s.width),
-                base_T_tcp=s.base_T_tcp.tolist(),stamp=s.stamp)
+    result = dict(q=s.q.tolist(),dq=None if s.dq is None else s.dq.tolist(),
+                  width=s.width,base_T_tcp=None if s.base_T_tcp is None else s.base_T_tcp.tolist(),
+                  stamp=s.stamp)
+    if s.base_T_end is not None:
+        result["base_T_end"] = s.base_T_end.tolist()
+    if s.gripper is not None:
+        result["gripper"] = dict(width_m=s.width, **asdict(s.gripper))
+    if s.status is not None:
+        result["status"] = s.status
+    if s.dq_source:
+        result["dq_source"] = s.dq_source
+    return result
 
 
 class Motion:
-    def __init__(self,session,cell,enabled):
+    def __init__(self,session,cell,enabled,access):
         self.session,self.cell,self.enabled = session,cell,enabled
+        self.access = access
+        self.actions = PHYSICAL_ACTIONS if access.physical else ACTIONS
         self.last = None
         self.unconfirmed = False
         self.stopped = False
         self.description = cell.describe()
-        if self.description["backend"]!="mujoco_piper":
+        if self.description["backend"] != access.backend:
             raise ToolError("untrusted_driver")
 
     def register(self):
-        for name in (*QUERIES,*VISION):
-            if name!="capture_after_move" or self.enabled:
-                self.session.registry.add(name,getattr(self,name))
+        add = self.session.registry.add
+        for name in QUERIES:
+            if name == "preview_motion" and not self.access.guarded:
+                continue
+            if name not in FEEDBACK or self.access.physical:
+                add(name,getattr(self,name))
+        if self.access.capture:
+            add("evaluate_view",self.evaluate_view)
+            add("compare_views",self.compare_views)
+            if self.enabled and not self.access.physical:
+                add("capture_after_move",self.capture_after_move)
+            if not self.access.physical:
+                from .sim_measurements import SimMeasurements
+                helpers = SimMeasurements(self.session,self._array)
+                for name in SIM_VISION:
+                    add(name,getattr(helpers,name))
         if self.enabled:
-            for name in ACTIONS:
-                self.session.registry.add(name,getattr(self,name))
+            for name in self.actions:
+                add(name,getattr(self,name))
 
     def _state(self,arm):
-        if arm not in ("operator","observer"):
+        if arm not in self.description["arms"]:
             raise Rejected("unknown_arm")
         return self.cell.state(arm)
 
     def get_robot_state(self,arm=None):
         if arm is not None:
             return pack(self._state(arm))
+        if self.access.physical:
+            return {role:pack(state) for role,state in self.cell.states().items()}
         return {role:pack(self._state(role)) for role in self.description["arms"]}
 
     def get_joints(self,arm):
         return self._state(arm).q.tolist()
 
     def get_tcp(self,arm):
-        return self._state(arm).base_T_tcp.tolist()
+        pose = self._state(arm).base_T_tcp
+        if pose is None:
+            raise ToolError("tcp_calibration_unavailable")
+        return pose.tolist()
+
+    def get_end_pose(self,arm):
+        pose = self._state(arm).base_T_end
+        if pose is None:
+            raise ToolError("end_pose_unavailable")
+        return pose.tolist()
+
+    def get_joint_velocities(self,arm):
+        state = self._state(arm)
+        if state.dq is None:
+            raise ToolError("joint_velocity_unavailable")
+        return dict(dq=state.dq.tolist(),source=state.dq_source,stamp=state.stamp)
+
+    def get_gripper_feedback(self,arm):
+        state = self._state(arm)
+        if state.gripper is None:
+            raise ToolError("gripper_feedback_unavailable")
+        return dict(width_m=state.width, **asdict(state.gripper))
 
     def get_gripper(self,arm):
-        return float(self._state(arm).width)
+        width = self._state(arm).width
+        if width is None:
+            raise ToolError("gripper_width_unavailable")
+        return float(width)
 
     def get_workcell(self):
         info = self.cell.describe()
-        info["motion_tools"] = [a for a in ACTIONS if self.enabled and
+        info["motion_tools"] = [a for a in self.actions if self.enabled and not self.stopped and not self.unconfirmed and
             (self.session.registry.allowed is None or a in self.session.registry.allowed)]
         info["reference_frame"] = "operator_base"
         return info
 
-    def _pose(self,frame):
+    def _local_pose(self,frame,states):
+        """Return (base role, base_T_frame), even for an unregistered second base."""
         info = self.description
         if frame in info["cameras"]:
             parent = info["cameras"][frame]
-            mount = np.array(info["mounts"][frame])
-            return self._pose(parent+"_tcp") @ mount if parent else mount
-        for arm,spec in info["arms"].items():
-            base = np.array(spec["operator_T_base"])
+            mount = info["mounts"][frame]
+            if mount is None:
+                raise ToolError("camera_extrinsics_unavailable")
+            if not parent:
+                return "operator",np.array(mount)
+            anchor = parent+"_"+info.get("wrist_mount_frame","tcp")
+            role,pose = self._local_pose(anchor,states)
+            return role,pose @ np.array(mount)
+        for arm in info["arms"]:
             if frame==arm+"_base":
-                return base
-            if frame==arm+"_tcp":
-                return base @ self._state(arm).base_T_tcp
+                return arm,np.eye(4)
+            if frame in (arm+"_tcp",arm+"_end"):
+                if arm not in states:
+                    states[arm] = self._state(arm)
+                tcp = frame.endswith("_tcp")
+                t = states[arm].base_T_tcp if tcp else states[arm].base_T_end
+                if t is None:
+                    raise ToolError("tcp_calibration_unavailable" if tcp else "end_pose_unavailable")
+                return arm,t
         raise ToolError("unknown_coordinate_frame")
 
+    def _world(self,role,pose):
+        base = self.description["arms"][role]["operator_T_base"]
+        if base is None:
+            raise ToolError("base_calibration_unavailable")
+        return np.array(base) @ pose
+
+    def _pose(self,frame):
+        return self._world(*self._local_pose(frame,{}))
+
     def get_transform(self,source,target="operator_base"):
-        return np.linalg.solve(self._pose(target),self._pose(source)).tolist()
+        states = {}
+        if self.access.physical:
+            # Sample both arms together only if both endpoints are moving frames.
+            roles = {self.description["cameras"].get(f) or f.rsplit("_",1)[0]
+                     for f in (source,target) if not f.endswith("_base")}
+            if len(roles.intersection(self.description["arms"])) > 1:
+                states = self.cell.states()
+        a,x = self._local_pose(source,states)
+        b,y = self._local_pose(target,states)
+        if a != b:
+            x,y = self._world(a,x),self._world(b,y)
+        return np.linalg.solve(y,x).tolist()
 
     def _array(self,x,shape):
         if isinstance(x,str):
@@ -94,7 +181,7 @@ class Motion:
         return numeric(x,shape)
 
     def _target(self,action,arm,target,speed):
-        if arm not in ("operator","observer"):
+        if arm not in self.description["arms"]:
             raise ValueError("unknown_arm")
         if action=="grip":
             if arm!="operator":
@@ -106,7 +193,8 @@ class Motion:
             speed = .4 if action=="move_j" else .03
         speed = float(numeric(speed,()))
         if action=="move_j":
-            return self._array(target,(6,)).tolist(),speed
+            dof = self.description["arms"][arm]["dof"]
+            return self._array(target,(dof,)).tolist(),speed
         return rigid(self._array(target,(4,4))).tolist(),speed
 
     def _log(self,kind,**data):
@@ -125,10 +213,10 @@ class Motion:
         try:
             target,speed = self._target(action,arm,target,speed)
             report = self.cell.prepare(action,arm,target,speed,preview)
-        except (RuntimeError,ValueError,TypeError,OverflowError) as exc:
+        except (OSError,RuntimeError,ValueError,TypeError,OverflowError) as exc:
             self._log("preflight",name=action,arm=arm,status="rejected",error=str(exc)[:200])
             error = Rejected(str(exc)[:200])
-            if action=="move_l" and "IK solution" in str(exc):
+            if not self.access.physical and action=="move_l" and "IK solution" in str(exc):
                 error.candidates = self._reachable(arm,target,speed)
                 self._log("ik_search",name=action,arm=arm,candidates=error.candidates)
             raise error from exc
@@ -234,15 +322,19 @@ class Motion:
             raise Rejected("ambiguous_turn")
         if sine>1e-9:
             pose[:3,:3] = cv2.Rodrigues(axis*np.arctan2(sine,cosine)/sine)[0] @ pose[:3,:3]
-        goal = np.linalg.solve(self._pose("observer_base"),pose) @ np.linalg.inv(self.description["mounts"][camera])
+        tcp_T_camera = self.get_transform(camera,"observer_tcp")
+        goal = np.linalg.solve(self._pose("observer_base"),pose) @ np.linalg.inv(tcp_T_camera)
         return self.move_l("observer",goal,speed)
 
     def stop_motion(self):
         self.stopped = True
-        self.cell.stop_motion()
+        report = self.cell.stop_motion()
         trace = current.get() or self.session.trace
         if trace:
-            trace.emit("stop",name="stop_motion",status="latched")
+            trace.emit("stop",name="stop_motion",status="latched", **(
+                {"confirmed":report["confirmed"]} if self.access.physical else {}))
+        if self.access.physical:
+            return report
         return dict(status="latched",restart_required=True)
 
     def capture_after_move(self,cameras=None):
@@ -263,61 +355,3 @@ class Motion:
     def compare_views(self,first,second):
         a,b = self.evaluate_view(first),self.evaluate_view(second)
         return dict(first=a,second=b,valid_fraction_change=b["valid_fraction"]-a["valid_fraction"])
-
-    def check_ram_edges(self,views,fixture_xy):
-        """Measure two visible top edges using calibrated depth. No success oracle."""
-        for tool in ("get_camera","get_depth","get_rgb"):
-            self.session.registry.resolve(tool)
-        x,y = self._array(fixture_xy,(2,))
-        sensors = self.session.sensors
-        groups,heights = set(),{}
-        for name,ref in views.items():
-            meta = sensors.get_camera(ref)
-            if meta["name"]!=name or meta["stale"]:
-                raise ToolError("wrong_or_stale_view")
-            groups.add(meta["group"])
-            f = sensors.data(ref)
-            r,g,b = np.moveaxis(f.rgb,2,0)
-            v,u = np.where((g>1.25*b)&(g>1.5*r)&(f.depth_m>0))
-            k,t = sensors.intrinsics(ref)
-            rays = np.linalg.solve(k,np.stack([u,v,np.ones_like(u)]))
-            p = (rays*f.depth_m[v,u]).T @ t[:3,:3].T + t[:3,3]
-            ends = []
-            for sign in (-1,1):
-                dx = sign*(p[:,0]-x)
-                top = p[(dx>.038)&(dx<.064)&(abs(p[:,1]-y)<.004)&(p[:,2]>.016),2]
-                if len(top)>=30:
-                    ends.append(float(np.percentile(top,95)))
-            if len(ends)==2:
-                heights[name] = ends
-        if len(groups)!=1:
-            raise ToolError("different_capture_groups")
-        if len(heights)<2:
-            return dict(status="insufficient_views",per_view_m=heights)
-        left,right = np.median(list(heights.values()),axis=0)
-        return dict(status="measured_only",left_m=float(left),right_m=float(right),
-                    difference_mm=float(1000*abs(left-right)),per_view_m=heights)
-
-    def measure_assembly(self,views,part):
-        """Existing axis-aligned bench estimator. Use synchronized measured RGB-D only."""
-        from assembly.demo import patches
-        from assembly.ports import Frame
-        if part not in ("ram","peg","lpeg"):
-            raise ToolError("unsupported_part")
-        for tool in ("get_camera","get_depth","get_rgb"):
-            self.session.registry.resolve(tool)
-        frames,groups = {},set()
-        for name in ("left_wrist","right_wrist"):
-            if name not in views:
-                raise ToolError("need_both_wrists")
-            f = views[name]
-            meta = self.session.sensors.get_camera(f)
-            if meta["name"]!=name or meta["stale"]:
-                raise ToolError("wrong_or_stale_view")
-            groups.add(meta["group"])
-            data = self.session.sensors.data(f)
-            frames[name] = Frame(data.rgb,data.depth_m,data.K,meta["stamp"],np.array(meta["operator_T_camera"]))
-        if len(groups)!=1:
-            raise ToolError("different_capture_groups")
-        start,target = patches(frames,part)
-        return dict(pick_xy=start.tolist(),fixture_xy=target.tolist(),frame="operator_base")

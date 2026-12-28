@@ -153,7 +153,7 @@ python -m dual_agent sim --task reframe_sim --fault lost --runs runs/test-lost -
 
 | 参数 | 默认值 | 作用 |
 |---|---|---|
-| `--model-root` | 环境变量 `ROBOT_MODEL_ROOT`，否则项目上一级的 `model/` | 本地模型权重根目录，也供 `doctor` 检查 |
+| `--model-root` | 环境变量 `ROBOT_MODEL_ROOT`，否则项目根目录下的 `model/` | 本地模型权重根目录，也供 `doctor` 检查 |
 | `--backend` | `service` | `vision` 默认使用本地常驻服务，`inprocess` 在当前进程加载视觉模型 |
 | `--device` | `auto` | 视觉模型计算设备，可选 `auto`、`cuda`、`cpu`。已有服务的设备设置见 [SERVICE.md](SERVICE.md) |
 | `--sample` | 未指定 | 使用内置 LingBot 样本，编号 0～7。不能与 `--rgb`、`--depth`、`--K` 混用 |

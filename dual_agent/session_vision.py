@@ -41,6 +41,8 @@ class Sensors:
                 or not set(cameras)<=frames.keys()):
             raise ToolError("invalid_cameras")
         times = [float(frames[n].stamp) for n in cameras]
+        if len(cameras)>1 and not all(getattr(frames[n],"synchronized",True) for n in cameras):
+            raise ToolError("unsynchronized_sources_use_single_capture")
         if not np.isfinite(times).all() or 1000*(max(times)-min(times))>CONFIG.session.max_skew_ms:
             raise ToolError("unsynchronized_capture")
         group = uuid4().hex[:12]
@@ -48,8 +50,11 @@ class Sensors:
         for name in cameras:
             f = frames[name]
             RGBD(f.rgb,f.depth_m,f.K).check(True)
+            pose = f.operator_T_camera
             rows[name] = dict(name=name,stamp=float(f.stamp),group=group,K=f.K.tolist(),
-                operator_T_camera=rigid(f.operator_T_camera).tolist(),shape=list(f.depth_m.shape))
+                synchronized=getattr(f,"synchronized",True),
+                stamp_source=getattr(f,"stamp_source","exposure"),
+                operator_T_camera=None if pose is None else rigid(pose).tolist(),shape=list(f.depth_m.shape))
             d = f.depth_m
             if not np.isfinite(d).all() or np.any(d<0):
                 d = np.where(np.isfinite(d) & (d>0),d,0)
@@ -69,7 +74,7 @@ class Sensors:
         trace = current.get()
         if trace:
             stored = {cam:self.store.items[rows[cam]["rgb"]][1] for cam in cameras}
-            trace.snapshot(frames,group,ids,stored)
+            trace.snapshot({n:frames[n] for n in cameras},group,ids,stored)
         return ids
 
     def capture(self, camera):
@@ -101,6 +106,8 @@ class Sensors:
 
     def intrinsics(self, frame):
         row = self.get_camera(frame)
+        if row["operator_T_camera"] is None:
+            raise ToolError("camera_extrinsics_unavailable")
         return np.array(row['K']), np.array(row['operator_T_camera'])
 
     def ray(self, frame, uv):

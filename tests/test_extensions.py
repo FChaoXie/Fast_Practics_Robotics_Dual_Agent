@@ -114,7 +114,8 @@ class GateTests(unittest.TestCase):
                                 [{"y":2.}],150,Mock())
             self.assertEqual(winner==alt,selected)
 
-    def test_file_key_only_used_by_official_endpoint(self):
+    @patch("dual_agent.reasoning.getproxies_environment",return_value={})
+    def test_file_key_only_used_by_official_endpoint(self,_proxies):
         key=self.root/"fixture"
         key.write_text("test-placeholder")
         def response(client):

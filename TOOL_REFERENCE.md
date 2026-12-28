@@ -1,6 +1,6 @@
 # DualAgent 会话工具参考
 
-本页列出双 PiPER MuJoCo 工位的完整内置工具。运行时还会按设备、白名单、运动和图像授权过滤。用 `describe_tool` 查询当前会话的实际签名。示例里的 `$变量` 必须先绑定到当前任务的可靠结果。运动示例仅说明参数格式。
+本页列出双 PiPER MuJoCo 工位和[实机会话](PIPER_BACKEND.md)的工具。运行时还会按设备、白名单、运动和图像授权过滤。用 `describe_tool` 查询当前会话的实际签名。示例里的 `$变量` 必须先绑定到当前任务的可靠结果。专用装配测量仅用于仿真。
 
 ## 输入类型
 
@@ -23,6 +23,7 @@
 - **Vec2**　两个有限数值
 - **Vec3**　三个有限数值
 - **Vec6**　六个有限数值
+- **JointVector**　关节数组，长度取对应机械臂的 `dof`
 - **Arm**　operator 操作臂或 observer 主动视觉臂
 - **Int**　整数，不能为布尔值
 - **Number**　有限实数，不能为布尔值
@@ -62,7 +63,7 @@
 
 ### `get_camera`　读取曝光时标定
 
-返回 `K,operator_T_camera,stamp,group,shape,stale,name`。K 为 3×3 像素内参，外参为相机到操作臂基座 4×4，shape=[高,宽]。stale 表示运动前旧帧。
+返回 `K,operator_T_camera,stamp,stamp_source,synchronized,group,shape,stale,name`。K 为 3×3 像素内参，外参为相机到操作臂基座 4×4，shape=[高,宽]。stale 表示运动前旧帧。外参为 null 时无法进行基座系测量。未同步的多路设备只能单独调用 capture。
 
 | 参数 | 类型 | 必填或默认值 | 输入说明 |
 | --- | --- | --- | --- |
@@ -435,7 +436,7 @@
 
 ### `get_robot_state`　读取机械臂状态
 
-返回 `q,dq,width,base_T_tcp,stamp`。arm 可取 operator 或 observer。省略返回两臂字典。关节 rad、rad/s，夹爪宽度及 TCP 平移 m。
+返回 `q,dq,width,base_T_tcp,stamp`。arm 可取 operator 或 observer。省略返回两臂字典。关节 rad、rad/s，夹爪宽度及 TCP 平移 m。实机还可返回 `base_T_end`、`status`、`gripper` 和 `dq_source`，无法测得或缺少标定的字段为 null。
 
 | 参数 | 类型 | 必填或默认值 | 输入说明 |
 | --- | --- | --- | --- |
@@ -447,7 +448,7 @@
 
 ### `get_joints`　读取关节角
 
-返回 `Vec6[rad]`。查询当前设备反馈。跨臂比较位置须先变换到同一基座，夹爪开度不能证明抓取成功。
+返回 `JointVector`，单位 rad。
 
 | 参数 | 类型 | 必填或默认值 | 输入说明 |
 | --- | --- | --- | --- |
@@ -457,7 +458,19 @@
 {"tool": "get_joints", "args": {"arm": "operator"}}
 ```
 
+### 实机附加查询
+
+以下三个工具均需传入 `arm`，取 `operator` 或 `observer`。
+
+| 工具 | 返回值 | 含义 |
+|---|---|---|
+| `get_end_pose` | 4×4 `base_T_end` | 本臂基座下 CAN 末端位姿，平移 m，未叠加工具偏移 |
+| `get_joint_velocities` | `dq,source,stamp` | 各关节 rad/s，`finite_difference` 表示差分估计 |
+| `get_gripper_feedback` | `mode,width_m,angle_rad,torque_nm,enabled,fault_bits,stamp` | 模式、开度或角度、扭矩、使能与故障位。夹爪扭矩不代表轴向力 |
+
 ### `get_tcp`　读取本臂基座下 TCP 位姿
+
+未标定时返回错误 `tcp_calibration_unavailable`。只需本臂末端时可使用 `get_end_pose`。
 
 返回 `Transform`。查询当前设备反馈。跨臂比较位置须先变换到同一基座，夹爪开度不能证明抓取成功。
 
@@ -483,7 +496,7 @@
 
 ### `get_workcell`　查询双臂工位及权限
 
-返回 `workcell`。返回 arms、cameras、mounts、joint_limits、速度上限和 motion_tools。只提供设备标定，不提供工件真值。
+返回 `workcell`。包括 arms、cameras、mounts 和 motion_tools。实机腕部安装矩阵以 `wrist_mount_frame` 标明参考系。只提供设备标定，不提供工件真值。
 
 
 ```json
@@ -492,7 +505,7 @@
 
 ### `get_transform`　查询当前坐标系变换
 
-返回 `Transform`。返回 target_T_source，目标默认 operator_base。输入相机名或 operator/observer 的 _tcp、_base 名称。旧帧必须用 get_camera。
+返回 `Transform`。返回 target_T_source，目标默认 operator_base。输入相机名或 operator/observer 的 _tcp、_base、实机 _end 名称。旧帧必须用 get_camera。未标定双基座时，B 臂末端需指定 target 为 observer_base。
 
 | 参数 | 类型 | 必填或默认值 | 输入说明 |
 | --- | --- | --- | --- |
@@ -505,7 +518,7 @@
 
 ### `preview_motion`　仅预检轨迹与碰撞
 
-返回 `status,samples,duration_s,stamp`。move_j 给六关节 rad，move_l 给本臂 4×4 TCP，grip 给开度 m。速度分别 rad/s 或 m/s。预检不考虑工件，不下发动作。
+返回 `status,samples,duration_s,stamp`。真机 blocked 时查看 blockers，duration_s 可为空。move_j 给六关节 rad，move_l 给本臂 4×4 TCP，grip 给开度 m。速度分别 rad/s 或 m/s。预检不考虑工件，不下发动作。
 
 | 参数 | 类型 | 必填或默认值 | 输入说明 |
 | --- | --- | --- | --- |
@@ -584,6 +597,8 @@
 
 ## 受控运动
 
+实机仅在单独授权后开放 move_j、move_l、grip、stop_motion。PiPER 的 move_l 用关节小段近似 TCP 直线，速度参数表示允许上限。stop_motion 额外返回 confirmed、halt_requested 和 errors。未确认双臂停止时须立即现场检查。
+
 ### `move_j`　关节运动
 
 返回 `status,actual,preflight,requires_observation`。q 为六关节目标 rad，速度 rad/s。需授权和显式步骤，E 重新预检。成功只表示收到回执，随后重新采集。
@@ -591,7 +606,7 @@
 | 参数 | 类型 | 必填或默认值 | 输入说明 |
 | --- | --- | --- | --- |
 | arm | Arm | 必填 | operator 操作臂或 observer 主动视觉臂 |
-| q | Vec6 | 必填 | 六个有限数值 |
+| q | JointVector | 必填 | 长度与对应机械臂关节数一致 |
 | speed | Number | `0.4` | 有限实数，不能为布尔值 |
 
 ```json

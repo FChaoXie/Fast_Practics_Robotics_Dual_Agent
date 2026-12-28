@@ -11,7 +11,8 @@ from unittest.mock import patch,Mock
 
 from dual_agent.config import CONFIG
 from dual_agent.rate_limit import post_json,LimitError
-from dual_agent.reasoning import ChatPlanner
+from dual_agent.reasoning import ChatPlanner, PlanError, _planner_connection
+from urllib.parse import urlsplit
 from dual_agent.system import DualAgent
 
 
@@ -22,6 +23,45 @@ def client(status,code="",headers=None,msg="sensitive text",body=None):
     r.getheader.side_effect = (headers or {}).get
     r.read.return_value = body or json.dumps({"error":{"code":code,"message":msg}}).encode()
     return c
+
+
+class TestPlannerProxy(unittest.TestCase):
+    def test_https_tunnel_recreated_on_retry(self):
+        env = dict(HTTPS_PROXY="http://user:s%40fe@127.0.0.1:8088",
+                   DUAL_CHAT_URL="https://planner.example:9443/v1/chat/completions",
+                   DUAL_CHAT_MODEL="test", DUAL_CHAT_KEY="origin-secret")
+        first, second = client(503), client(200,body=b'{"choices":[{"message":{"content":"ok"}}]}')
+        with patch.dict(os.environ,env,clear=True), patch("dual_agent.rate_limit.sleep"), \
+                patch("dual_agent.reasoning.http.client.HTTPSConnection",side_effect=[first,second]) as make:
+            self.assertEqual(ChatPlanner().choose("{}"),"ok")
+        self.assertEqual(make.call_count,2)
+        for call in make.call_args_list:
+            self.assertEqual(call.args,("127.0.0.1",8088))
+        for conn in first,second:
+            conn.set_tunnel.assert_called_once_with("planner.example",9443,
+                headers={"Proxy-Authorization":"Basic dXNlcjpzQGZl"})
+            self.assertNotIn("origin-secret",str(conn.set_tunnel.call_args))
+            request = conn.request.call_args.args
+            self.assertEqual(request[1],"/v1/chat/completions")
+            self.assertEqual(request[3]["Authorization"],"Bearer origin-secret")
+            self.assertNotIn("Proxy-Authorization",request[3])
+
+    def test_local_bypass_and_no_proxy(self):
+        with patch.dict(os.environ,dict(https_proxy="http://proxy:3128", NO_PROXY=".example.org"),clear=True):
+            for host in ("localhost","127.0.0.1","[::1]","api.example.org"):
+                conn=_planner_connection(urlsplit("https://"+host))
+                self.assertIsNone(conn._tunnel_host)
+            self.assertEqual(_planner_connection(urlsplit("http://localhost:1234")).host,"localhost")
+            self.assertEqual(_planner_connection(urlsplit("https://api.example.net")).host,"proxy")
+
+    def test_bad_proxy_does_not_leak_or_fall_back(self):
+        for proxy in ("https://user:secret@proxy", "http://user:secret@proxy:bad"):
+            with patch.dict(os.environ,dict(HTTPS_PROXY=proxy),clear=True), \
+                    patch("dual_agent.reasoning.http.client.HTTPSConnection") as make:
+                with self.assertRaisesRegex(PlanError,"invalid_proxy") as err:
+                    _planner_connection(urlsplit("https://api.openai.com"))
+                self.assertNotIn("secret",str(err.exception))
+                make.assert_not_called()
 
 
 @patch("dual_agent.rate_limit.sleep")

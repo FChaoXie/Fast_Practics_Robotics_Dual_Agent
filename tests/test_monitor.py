@@ -58,6 +58,20 @@ class MonitorTests(unittest.TestCase):
     def agent(self,on=True):
         return DualAgent(runs=self.root,provider=self.planner,monitor=on)
 
+    def test_live_feedback_expires_and_does_not_append_events(self):
+        with self.agent().session(self.cam) as s:
+            latest = s.trace.path / "live.json"
+        first = state(self.logs)
+        self.assertNotIn("live", first)
+        latest.write_text(json.dumps({"at":"sample","states":{"operator":{}}}))
+        fresh = state(self.logs,first["run"],first["offset"])
+        self.assertEqual(fresh["live"]["at"],"sample")
+        self.assertEqual(fresh["events"],[])
+        with patch("dual_agent.monitor.server.time.time",return_value=latest.stat().st_mtime+7):
+            stale = state(self.logs)["live"]
+        self.assertIn("error",stale)
+        self.assertNotIn("states",stale)
+
     def test_read_only_no_extra_captures_or_requests(self):
         for on in (False,True):
             self.cam.reads = self.planner.count = 0

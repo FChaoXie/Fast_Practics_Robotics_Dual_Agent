@@ -1,6 +1,7 @@
 """Task routing, next-motion suggestions and recovery choices."""
 from dataclasses import dataclass,field,replace
 from pathlib import Path
+from base64 import b64encode
 import json
 import http.client
 import os
@@ -9,7 +10,8 @@ from .config import CONFIG
 from .monitor import monitored_request
 from .rate_limit import post_json, LimitError
 from .creation import Admission,BUILTIN,missing,optimize
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
+from urllib.request import getproxies_environment, proxy_bypass_environment
 from .journal import encode
 from .dynamic import first_choices, single_goals
 from .runtime import RECIPES,no_duplicates
@@ -57,6 +59,36 @@ OPENAI_URL="https://api.openai.com/v1/chat/completions"
 MODEL=CONFIG.model.name
 EFFORT=CONFIG.model.reasoning_effort
 
+def _planner_connection(cfg):
+    """Create a fresh connection per attempt. TLS and API credentials belong to the origin."""
+    host, port = cfg.hostname, cfg.port
+    local = host in ("localhost", "127.0.0.1", "::1")
+    if cfg.scheme == "http" and local:
+        return http.client.HTTPConnection(host, port, timeout=CONFIG.model.localhost_timeout_s)
+    if cfg.scheme != "https":
+        raise PlanError("https_or_localhost_required")
+    timeout = CONFIG.model.https_timeout_s
+    proxies = getproxies_environment()
+    proxy = proxies.get("https") or proxies.get("all")
+    if not proxy or local or proxy_bypass_environment(f"{host}:{port or 443}", proxies):
+        return http.client.HTTPSConnection(host, port, timeout=timeout)
+    # HTTPS_PROXY=http://... uses HTTP CONNECT, then verified TLS to the planner.
+    # Never downgrade a TLS/SOCKS proxy or silently fall back to a direct connection.
+    try:
+        endpoint = urlsplit(proxy if "://" in proxy else "http://" + proxy)
+        if (endpoint.scheme != "http" or not endpoint.hostname or endpoint.port == 0
+                or endpoint.path not in ("", "/") or endpoint.query or endpoint.fragment):
+            raise ValueError
+        client = http.client.HTTPSConnection(endpoint.hostname, endpoint.port or 80, timeout=timeout)
+    except (ValueError, http.client.InvalidURL):
+        raise PlanError("planner_connect_invalid_proxy · 请使用 http://host:port 的 CONNECT 代理") from None
+    headers = {}
+    if endpoint.username is not None:
+        login = unquote(endpoint.username) + ":" + unquote(endpoint.password or "")
+        headers["Proxy-Authorization"] = "Basic " + b64encode(login.encode()).decode("ascii")
+    client.set_tunnel(host, port or 443, headers=headers)
+    return client
+
 def planner_provider(mode="auto"):
     if mode=="local":
         return None
@@ -82,11 +114,7 @@ class ChatPlanner:
         cfg=urlsplit(OPENAI_URL if self.official else os.environ["DUAL_CHAT_URL"])
         if cfg.username or cfg.password or cfg.fragment or cfg.query or not cfg.hostname:
             raise PlanError("invalid_endpoint")
-        if cfg.scheme=="https":
-            connection,timeout=http.client.HTTPSConnection,CONFIG.model.https_timeout_s
-        elif cfg.scheme=="http" and cfg.hostname in {"localhost","127.0.0.1","::1"}:
-            connection,timeout=http.client.HTTPConnection,CONFIG.model.localhost_timeout_s
-        else:
+        if cfg.scheme!="https" and not (cfg.scheme=="http" and cfg.hostname in {"localhost","127.0.0.1","::1"}):
             raise PlanError("https_or_localhost_required")
         prompt=Path(__file__).with_name("reasoning.md").read_text(encoding="utf8")
         mode=json.loads(context_json).get("mode")
@@ -97,12 +125,16 @@ class ChatPlanner:
         elif mode in ("choose_step", "route_dynamic"):
             prompt+="\n"+Path(__file__).with_name("dynamic.md").read_text(encoding="utf8")
         elif mode=="session":
-            prompt=Path(__file__).with_name("session.md").read_text(encoding="utf8")
+            context=json.loads(context_json)
             folder = Path(__file__).with_name("prompts")
-            parts = ["decision"]
-            if json.loads(context_json).get("workcell"):
-                parts.extend(["embodiment","active_vision","motion"])
-            prompt += "\n"+"\n".join((folder/(part+".md")).read_text(encoding="utf8") for part in parts)
+            if context.get("session_kind")=="hardware":
+                prompt=(folder/"hardware.md").read_text(encoding="utf8")
+            else:
+                prompt=Path(__file__).with_name("session.md").read_text(encoding="utf8")
+                parts = ["decision"]
+                if context.get("workcell"):
+                    parts.extend(["embodiment","active_vision","motion"])
+                prompt += "\n"+"\n".join((folder/(part+".md")).read_text(encoding="utf8") for part in parts)
         content=context_json
         if images:
             if mode!="session":
@@ -129,7 +161,7 @@ class ChatPlanner:
         elif os.getenv("DUAL_CHAT_KEY"):
             headers["Authorization"]="Bearer "+os.environ["DUAL_CHAT_KEY"]
         try:
-            data=post_json(lambda:connection(cfg.hostname,cfg.port,timeout=timeout),
+            data=post_json(lambda:_planner_connection(cfg),
                            cfg.path or "/",payload.encode(),headers)
         except LimitError as exc:
             raise PlanError(str(exc)) from exc

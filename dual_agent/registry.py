@@ -160,6 +160,9 @@ class SessionState:
             if depth>3:
                 return "..."
             if isinstance(value,list):
+                # A joint vector must not silently lose axes on a seven-axis arm.
+                if len(value)<=32 and all(type(x) in (int,float) for x in value):
+                    return value.copy()
                 return [small(x,depth+1) for x in value[:6]]
             if isinstance(value,dict):
                 return {k:small(v,depth+1) for k,v in list(value.items())[:10]}

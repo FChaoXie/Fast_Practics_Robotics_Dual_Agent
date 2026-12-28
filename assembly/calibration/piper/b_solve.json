@@ -1,0 +1,7 @@
+{
+  "arm": "B",
+  "units": "mm",
+  "deployed": false,
+  "accepted": false,
+  "reason": "等待同一末端姿态 20 个板位，或 8 个末端姿态各 3 个板位"
+}

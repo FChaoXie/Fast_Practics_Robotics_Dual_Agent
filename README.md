@@ -6,6 +6,10 @@
 
 [双 PiPER 自主装配、运动预检与离线 RAM 测试](ASSEMBLY_AGENT.md)
 
+[双 PiPER 真机标定、只读预检、受控运动与其他机型接入](PIPER_BACKEND.md)
+
+本机真机入口使用本仓库的 `.venv`，无需设置 `PYTHONPATH`。运行 `./piper.sh --check` 离线检查，`./piper.sh --cameras` 只读检查三机与双臂。新环境请按[硬件安装步骤](PIPER_BACKEND.md#在新机器上创建环境)安装。
+
 [三相机快照、模型轮次与执行监控](MONITOR.md) · [本机监控页面](http://127.0.0.1:8878/)
 
 [工具会话、技能复用、视觉数据与性能验证](SESSION.md) · [会话规划提示词](dual_agent/session.md)
@@ -120,8 +124,8 @@ flowchart TD
 1. 指定任务、图像来源与 `--target floor`。目标词作为 SAM3 输入，R 不为目标生成坐标。系统检查可用输入。只有 RGB 时只允许分割。
 2. R 选择 `locate` 时执行 `segment → refine → project`。自建工具复用需要的前置步骤，Python 计算运行在单独的 Linux 隔离进程。
 3. E 验证帧、单位、相机内参，记录输入指纹和 job。真实视觉仅可访问给定的本地文件或调用方传入的数组。
-4. SAM3 从 `../model/sam3/` 加载 Transformers 版 `model.safetensors`、分词器和配置。输出每个实例的掩码及分数，保留实例分离。目录中的 `sam3.pt` 为另一种权重格式，本后端不需要同时加载。
-5. LingBot-Depth 从 `../model/lingbot-depth/model.pt` 加载官方 MDM。RGB 转为 0–1 张量，原始深度统一为米，缺失处送入 0，K 按图像宽高归一化。保留完整预测，另生成仅填原始空洞的融合结果。
+4. SAM3 从 `model/sam3/` 加载 Transformers 版 `model.safetensors`、分词器和配置。输出每个实例的掩码及分数，保留实例分离。目录中的 `sam3.pt` 为另一种权重格式，本后端不需要同时加载。
+5. LingBot-Depth 从 `model/lingbot-depth/model.pt` 加载官方 MDM。RGB 转为 0–1 张量，原始深度统一为米，缺失处送入 0，K 按图像宽高归一化。保留完整预测，另生成仅填原始空洞的融合结果。
 6. 对每个实例分别使用原始和融合深度反投影，取有效三维点的逐轴中位数。无匹配或证据不足返回 REVIEW_PENDING，不合并多个目标的中心。
 7. 写入 `runs/vision.sqlite`、`runs/<job>/report.json` 和 `evidence.npz`。正常结果为 OBSERVED，代表产生观测，不能解释为物理任务成功。
 

@@ -1,0 +1,7 @@
+Local PiPER RGB-D acquisition and registration
+
+The stream adapter and registration algorithm in assembly/piper_streams.py and
+dual_agent/rgbd_registration.py adapt portions of Fast-RUA (Copyright 2026
+RobotEra Team, Apache License 2.0, see LICENSE). Changes include standalone
+camera bindings, frame validation, in-project calibration storage, and reusable
+registration maps. No external project checkout is required at runtime.

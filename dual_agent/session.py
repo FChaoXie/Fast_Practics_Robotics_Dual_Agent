@@ -29,7 +29,8 @@ from .toolmaking import ToolError, validate_python, visual_inputs, scalar
 class ToolSession:
     def __init__(self, executor, cell=None, *, lock=None, allowed=None, station=None,
                  allow_images=False, memory_mb=None, monitor=None, title="DualAgent 会话",
-                 allow_motion=False, max_requests=None, max_calls=None, on_pause="auto"):
+                 allow_motion=False, max_requests=None, max_calls=None, on_pause="auto",
+                 monitor_root=None):
         self.on_pause = on_pause
         self._run_state = None
         if station is not None and (type(station) is not VirtualStation or cell is not None):
@@ -55,7 +56,9 @@ class ToolSession:
         self._reusable = set()
         self._reads = {"capture","capture_multi","get_camera","get_rgb","get_depth","cloud",
                        "to_world","to_pixel","triangulate","transform_points","render_overlay",*VISUAL}
-        from assembly.client import Sim
+        from assembly.bindings import session_access
+        self.access = session_access(cell)
+        self.physical = bool(self.access and self.access.physical)
         self.max_calls = CONFIG.session.max_calls if max_calls is None else max_calls
         self.max_requests = CONFIG.session.max_requests if max_requests is None else max_requests
         if any(type(n) is not int or n<1 for n in (self.max_requests,self.max_calls)):
@@ -64,21 +67,30 @@ class ToolSession:
         self.motion = None
         if type(allow_motion) is not bool:
             raise ToolError("invalid_motion_permission")
-        if type(cell) is Sim and hasattr(cell,"_port"):
-            self.motion = Motion(self,cell,allow_motion)
+        if allow_motion and not (self.access and self.access.guarded):
+            raise ToolError("motion_requires_guarded_backend")
+        if allow_motion and self.physical and not cell.writable:
+            raise ToolError("physical_motion_not_authorized")
+        if self.access:
+            self.motion = Motion(self,cell,allow_motion,self.access)
             self.motion.register()
-        elif allow_motion:
-            raise ToolError("motion_requires_mujoco_sim")
-        self._register(cell)
+        self._register(cell if not self.access or self.access.capture else None)
         self._reads.update(GEOMETRY)
-        self.library.restore()
+        if not self.physical:
+            self.library.restore()
         self.state.calls = 0
         self._reads.intersection_update(self.registry.entries)
-        self.trace = open_trace(executor.root,title,monitor)
+        # Hardware tasks share the viewer with --watch, never its tools or working data.
+        self.trace = open_trace(monitor_root if monitor_root is not None else executor.root,title,monitor)
         if self.trace and hasattr(cell,"watch_motion"):
             cell.watch_motion(self.trace)
         if self.trace and self.motion:
-            self.trace.emit("arms",states=self.motion.get_robot_state(),workcell=self.motion.get_workcell())
+            try:
+                self.trace.emit("arms",states=self.motion.get_robot_state(),workcell=self.motion.get_workcell(),
+                                max_requests=self.max_requests,max_calls=self.max_calls)
+            except BaseException:
+                self.close("failed")
+                raise
 
     def stop_motion(self):
         """Out-of-band host stop, including while another thread waits on a trajectory."""
@@ -109,7 +121,8 @@ class ToolSession:
         add("artifact_source",self.contracts.artifact_source)
         add("describe_tool",self.registry.describe_tool)
         add("search_tools",self.registry.search_tools)
-        add("publish_tool",self.library.publish_tool)
+        if not self.physical:
+            add("publish_tool",self.library.publish_tool)
         if cell is not None:
             for name in ("capture","capture_multi","get_camera","get_rgb","get_depth",
                          "to_world","to_pixel","triangulate","cloud"):
@@ -117,7 +130,8 @@ class ToolSession:
             for name in VISUAL:
                 add(name,partial(self.sensors.visual,name))
             sources = ("rgb","segment","locate","depth","raw_depth")
-            for tool in self.executor.reasoner.store.library(sources,limit=None).values():
+            legacy = {} if self.physical else self.executor.reasoner.store.library(sources,limit=None)
+            for tool in legacy.values():
                 name = tool.name
                 if name in self.registry.entries or name in SPECS or name in (
                     "call_tool","args","create_skill","create_tool","inspect_image","transform_points",

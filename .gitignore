@@ -38,6 +38,7 @@ checkpoints/
 .coverage*
 htmlcov/
 *.log
+/Log/OrbbecSDK*.txt
 *.jsonl
 *.npy
 *.db
@@ -56,3 +57,4 @@ htmlcov/
 *.ggml
 *.ckpt.*
 /api_key*.txt
+/apikey*.txt

@@ -1,0 +1,33 @@
+{
+  "reviewed": true,
+  "adapters": {
+    "operator": "0023001F4648570B20303731",
+    "observer": "003300285246571220393733"
+  },
+  "firmware": "S-V1.9-1",
+  "tcp_source": "AgileX PiPER agx_gripper, nominal fingertip midpoint, link6 +Z",
+  "end_T_tcp_m": {
+    "operator": [
+      [1, 0, 0, 0],
+      [0, 1, 0, 0],
+      [0, 0, 1, 0.1425],
+      [0, 0, 0, 1]
+    ],
+    "observer": [
+      [1, 0, 0, 0],
+      [0, 1, 0, 0],
+      [0, 0, 1, 0.1425],
+      [0, 0, 0, 1]
+    ]
+  },
+  "joint_rate_percent": 1,
+  "speed_basis": "measured",
+  "joint_speed_limit_rad_s": 0.10,
+  "tcp_speed_limit_m_s": 0.010,
+  "max_width_m": {"operator": 0.070, "observer": 0.070},
+  "grip_min_width_m": 0.0,
+  "grip_effort_source": "AgileX piper_sdk V3 piper_ctrl_gripper.py example",
+  "grip_effort_mNm": 1000,
+  "grip_max_feedback_basis": "measured",
+  "grip_max_feedback_Nm": 1.0
+}

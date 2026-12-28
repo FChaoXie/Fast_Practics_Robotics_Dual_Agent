@@ -9,6 +9,7 @@ import re
 import select
 import subprocess
 import sys
+import time
 from urllib.parse import urlsplit,parse_qs
 
 PROJECT = Path(__file__).resolve().parents[2]
@@ -58,7 +59,19 @@ def state(root,run="",offset=0):
                     continue
             else:
                 more = offset<size
-    return dict(runs=names,run=run,offset=offset,events=events,more=more,reset=reset)
+    result = dict(runs=names,run=run,offset=offset,events=events,more=more,reset=reset)
+    # The read-only hardware watcher atomically replaces this bounded sample.
+    live = root/run/"live.json"
+    if live.is_file() and not live.is_symlink():
+        try:
+            with live.open("rb") as f:
+                data = json.loads(f.read(65536))
+            if not isinstance(data,dict) or not 0 <= time.time()-live.stat().st_mtime < 6:
+                raise ValueError
+            result["live"] = data
+        except (OSError,ValueError):
+            result["live"] = dict(error="现场反馈已中断，请检查只读采集进程")
+    return result
 
 
 class Handler(BaseHTTPRequestHandler):

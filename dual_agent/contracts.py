@@ -12,7 +12,7 @@ IDS = {k.title()+"ID":k for k in KINDS}
 SHAPES = dict(Pixel=(2,),Vec2=(2,),Vec3=(3,),Vec6=(6,),Transform=(4,4),Matrix3=(3,3))
 TYPES = set(IDS)|set(SHAPES)|set("""
 FrameID ArtifactID Points Views Clouds Arm Text Number Int Any Matrix
-Pixels Boxes Names Object Steps Params Cases
+Pixels Boxes Names Object Steps Params Cases JointVector
 """.split())
 OPS = dict(eq=operator.eq,ne=operator.ne,lt=operator.lt,le=operator.le,
            gt=operator.gt,ge=operator.ge)
@@ -66,7 +66,7 @@ def parameter_types(registry,params,definition):
                         continue
                     if old=="Any" or (old=="ArtifactID" and t in IDS):
                         types[v[6:]] = t
-                    elif (old,t) not in (("Int","Number"),("CloudID","Points"),("MatrixID","Transform")):
+                    elif (old,t) not in (("Int","Number"),("CloudID","Points"),("MatrixID","Transform"),("Vec6","JointVector")):
                         raise ToolError("conflicting_parameter_types_"+v[6:])
             for obj in value.values():
                 visit(obj)
@@ -85,6 +85,8 @@ def check_array(t,x,store):
         return False
     if t=="Matrix":
         return a.ndim==2 and a.size>0
+    if t=="JointVector":
+        return a.ndim==1 and a.size>0
     if t in ("Points","Boxes","Pixels"):
         return a.ndim==2 and a.shape[1]==dict(Points=3,Boxes=4,Pixels=2)[t] and len(a)>0
     if a.shape!=SHAPES[t]:
@@ -165,7 +167,7 @@ class Contracts:
             return x
         if t=="Clouds" and isinstance(x,list) and 2<=len(x)<=16:
             return [self.check("CloudID",v) for v in x]
-        if t in SHAPES or t in ("Points","Matrix","Pixels","Boxes"):
+        if t in SHAPES or t in ("Points","Matrix","Pixels","Boxes","JointVector"):
             if t in ("Boxes","Pixels") and isinstance(x,list) and not x:
                 return x
             if check_array(t,x,self.store):

@@ -132,6 +132,6 @@ s.call_tool("publish_tool", name="double_value",
 
 仅支持无额外包的隔离计算和由内置几何工具组成的纯计算技能。不能发布相机采集、运动、历史帧或依赖会话变量的流程。加载验证耗用本地计算时间，不访问 R。相同结构的定义复用现有函数，其余按中英文关键词提示相近能力，不保证判断任意算法是否等价。
 
-MuJoCo 会话默认只读。显式设置 allow_motion=True 后可调用受控运动工具，权限和预检见 [装配指南](ASSEMBLY_AGENT.md)。传入 station=VirtualStation() 的虚拟站使用已有 ExecuteAgent 流程。本功能没有接入真实机器人。
+MuJoCo 会话默认只读。显式设置 allow_motion=True 后可调用受控仿真运动工具，权限和预检见 [装配指南](ASSEMBLY_AGENT.md)。传入 station=VirtualStation() 的虚拟站使用已有 ExecuteAgent 流程。[实机会话](PIPER_BACKEND.md)默认只读。独立预览模式可调用 preview_motion。真机写入另需宿主创建可写的 GuardedCell、会话显式授权和双臂预检通过。
 
 参数及中文注释见 [config.json](config.json) 的 session。外部 DUAL_AGENT_CONFIG 也需包含该组。测试见 [test_session.py](tests/test_session.py) 和 [verify_session.py](tools/verify_session.py)。

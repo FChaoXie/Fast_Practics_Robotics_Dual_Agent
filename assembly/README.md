@@ -1,6 +1,6 @@
 # 双 PiPER 主动视觉装配台
 
-此模块独立于 dual_agent 的固定任务表，限 MuJoCo 仿真。没有 CAN、机械臂 SDK 写操作或实机后端。请勿把示例动作序列接到实机。它没有做双臂避碰规划、实机限力、硬件急停及控制器认证。
+本页的装配动作限 MuJoCo 仿真。[真机独立入口](../PIPER_BACKEND.md)支持只读反馈、预检和受控运动驱动。当前真机配置禁止写入。软件锁停无法代替硬件急停。请勿把示例动作序列接到实机。
 
 ## 搭建与复现
 
@@ -49,6 +49,8 @@ if __name__ == "__main__":
 ports.Workcell 是接口边界，调用者依赖 state、capture、move_j、move_l、grip、close。运动目标用各臂自身基座系，Frame.point 返回操作臂基座系。state.q 单位 rad，width 是夹爪总开度 m。move_l 使用 4x4 齐次矩阵，旋转部分为 TCP 到基座的旋转。调用观察臂 MoveL 前须左乘观察臂基座变换的逆。后续 UR3 或 Isaac 后端实现同一接口，各自提供机型、关节、TCP、工具、传感器及控制适配。不要直接把 PiPER 的关节号、夹爪或增益复制给其他型号。
 
 ## 相机、标定与控制
+
+[双 PiPER 实测标定与快照读取](calibration/piper/README.md) 使用独立的离线入口 `python -m assembly.piper_calibration`。根目录 result.json 中的 8 个手眼和基座矩阵直接用于双臂坐标计算，6 个参考姿态矩阵用于闭环核对。以下 rig.json 用于仿真。
 
 rig.json 全部位移用 m，角度用 rad。A_T_B 将 B 中的列向量转换到 A。布置值仅为示例。当前世界系选择执行臂基座系，其 operator_T_base 必须保持单位阵。更换标定请按以下顺序进行。
 

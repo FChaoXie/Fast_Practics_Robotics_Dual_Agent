@@ -50,7 +50,7 @@ class MotionGuard:
                     mounts={n:transform(c["tcp_T_camera" if c["parent"] else "operator_T_camera"]).tolist()
                             for n,c in e.cfg["cameras"].items()},arms={
             name:dict(role="manipulation" if name=="operator" else "active_vision",
-                      model="PiPER",operator_T_base=transform(s["operator_T_base"]).tolist())
+                      model="PiPER",dof=len(LIMITS),operator_T_base=transform(s["operator_T_base"]).tolist())
             for name,s in e.arms.items()},joint_limits=LIMITS.tolist(),
             max_rad_s=e.motion["vmax"],max_m_s=e.motion["cartesian_max"],
             observer_floor_m=self.limits["observer_floor_m"],fault=self.fault or self.stopped())

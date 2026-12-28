@@ -106,13 +106,12 @@ git submodule update --init --recursive -- vendor/lingbot-depth
 test -f vendor/lingbot-depth/mdm/model/v2.py
 ```
 
-**准备权重**。根目录为仓库同级的 `model/`，也可以用 `ROBOT_MODEL_ROOT` 指向现有的绝对路径。以下两种方法选一种。保留 SAM3 的配置、处理器与分词器文件。这个接口加载 `model.safetensors`，不需要额外复制 `sam3.pt`。
+**准备权重**。根目录为仓库内的 `model/`，也可以用 `ROBOT_MODEL_ROOT` 指向现有的绝对路径。以下两种方法选一种。保留 SAM3 的配置、处理器与分词器文件。这个接口加载 `model.safetensors`，不需要额外复制 `sam3.pt`。
 
 ```text
-Fast_Practics_Agent_System/
-├── DualRobotAgent/
-│   ├── config.json
-│   └── vendor/lingbot-depth/mdm/
+DualRobotAgent/
+├── config.json
+├── vendor/lingbot-depth/mdm/
 └── model/
     ├── sam3/
     │   ├── model.safetensors
@@ -128,7 +127,7 @@ Fast_Practics_Agent_System/
 **方法 B**　重新下载时，先用自己的账户在 [SAM3 模型页](https://huggingface.co/facebook/sam3) 申请访问，确认获准后按 [Hugging Face CLI 指南](https://huggingface.co/docs/huggingface_hub/en/guides/cli) 登录。深度模型使用 [LingBot-Depth 预训练版](https://huggingface.co/robbyant/lingbot-depth-pretrain-vitl-14)。以下为本环境对应的固定版本。
 
 ```bash
-export ROBOT_MODEL_ROOT="$(dirname "$PWD")/model"
+export ROBOT_MODEL_ROOT="$PWD/model"
 mkdir -p "$ROBOT_MODEL_ROOT"/{sam3,lingbot-depth}
 hf auth login
 hf download facebook/sam3 --revision 3c879f39826c281e95690f02c7821c4de09afae7 \
@@ -142,7 +141,7 @@ hf download robbyant/lingbot-depth-pretrain-vitl-14 model.pt \
 
 ```bash
 (
-  cd "${ROBOT_MODEL_ROOT:-$(dirname "$PWD")/model}" || exit 1
+  cd "${ROBOT_MODEL_ROOT:-$PWD/model}" || exit 1
   sha256sum --check - <<'SHA256'
 6d06f0a5f84e435071fe6603e61d0b4cc7b40e0d39d487cfd4d67d8cc11cc14a  sam3/model.safetensors
 6ab1da5822e4fea712202616d1f3b683ce4b2f7f82ea58fb3f5ebd7cfae9c0e0  lingbot-depth/model.pt
@@ -169,7 +168,7 @@ python - <<'PY'
 from pathlib import Path
 import os, re, sys
 repo = Path.cwd()
-models = Path(os.environ.get("ROBOT_MODEL_ROOT", repo.parent / "model")).resolve()
+models = Path(os.environ.get("ROBOT_MODEL_ROOT", repo / "model")).resolve()
 unit = Path.home() / ".config/systemd/user/dualrobot-vision.service"
 unit.parent.mkdir(parents=True, exist_ok=True)
 for p in (repo, sys.executable, models):

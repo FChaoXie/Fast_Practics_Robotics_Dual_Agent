@@ -22,7 +22,11 @@ const roles = {observer:"观察臂",operator:"执行臂"};
 const kind = {local_check:"本地检查",pause:"暂停",resume:"恢复",local_retry:"本地重试",replan:"重规划",retry_wait:"请求等待",retry_sent:"重试",preflight:"预检",stop:"锁停",call:"工具",motion:"运动",moving:"运动开始",snapshot:"快照",image:"图像",task:"任务",
   journal:"执行",error:"异常",reuse:"技能复用",result:"结果",end:"记录结束",warning:"提示"};
 let run="", offset=0, events=[], shots=[], index=-1, mode="all", follow=true, returns=new Map();
-let timer, active, currentPhoto="";
+let timer, active, currentPhoto="", liveArms=null;
+const requestedRun=new URLSearchParams(location.search).get("run");
+if(requestedRun && /^\d{8}-\d{6}-\d{6}-[0-9a-f]{8}$/.test(requestedRun)){
+  $("runs").add(new Option(requestedRun,requestedRun,true,true));
+}
 function openDetail(title,sections,pic="") {
   set("dialogTitle",title);
   const box = $("body");
@@ -220,27 +224,41 @@ function renderRounds(requests,replies){
 }
 function renderArms(){
   const initial=events.find(e=>e.kind==="arms");
+  const sample=last(events.filter(e=>e.kind==="arm_sample"))||initial;
   const moves=events.filter(e=>["motion","moving","preflight"].includes(e.kind));
   $("armPanel").hidden=!initial&&!moves.length;
   const area=$("arms");
   area.replaceChildren();
   for(const [name,label] of Object.entries(roles)){
     const history=moves.filter(e=>e.arm===name);
-    const s=last(history.filter(e=>e.q))||initial?.states?.[name];
-    const event=last(history),check=last(history.filter(e=>e.kind==="preflight"));
-    const state=events.some(e=>e.kind==="stop")?"锁停":event?.error?"异常":
-      event?.kind==="moving"?"运动中":event?.kind==="motion"?"已返回":"待命";
+    const receipt=last(history.filter(e=>e.q && e.id>(sample?.id||0)));
+    const s=liveArms?liveArms.states?.[name]:receipt||sample?.states?.[name];
+    const event=last(history),check=liveArms?liveArms.checks?.[name]:last(history.filter(e=>e.kind==="preflight"));
+    const stop=last(events.filter(e=>e.kind==="stop"));
+    const state=liveArms?(s?"现场采样":"反馈中断"):
+      stop?.confirmed===false?"锁定 · 停止未确认":stop?"锁停":event?.error?"异常":
+      event?.kind==="moving"?"运动中":event?.kind==="motion"?"已返回":"状态采样";
     const panel=el("div","","arm"), row=el("div","","line");
-    row.append(el("b",label+" · "+name),el("small",state,event?.error?"bad":"ok"));
+    row.append(el("b",label+" · "+name),el("small",state,event?.error||stop?.confirmed===false?"bad":"ok"));
     panel.append(row);
     if(s){
+      if(s.status){
+        const {enabled,ctrl_mode:ctrl,mode_feedback:mode,error_code:code}=s.status;
+        const control=({0:"待机",1:"CAN",2:"示教"})[ctrl]??("控制模式 "+ctrl);
+        const motion=({0:"MOVE_P",1:"MOVE_J",2:"MOVE_L",3:"MOVE_C"})[mode]??("模式 "+mode);
+        panel.append(el("div",[control,ctrl===1?motion:"",enabled?"已使能":"未使能","故障码 "+code].filter(Boolean).join(" · "),code?"bad":""));
+      }
       const mm=x=>(x*1000).toFixed(2);
       if(s.base_T_tcp)panel.append(el("div","TCP   "+s.base_T_tcp.slice(0,3).map(x=>mm(x[3])).join("   ")+" mm"));
-      panel.append(el("div","夹爪  "+mm(s.width)+" mm"),
-        el("div","J1–6  "+s.q.map(x=>(x*180/Math.PI).toFixed(1)+"°").join("  ")));
+      if(s.base_T_end)panel.append(el("div","末端  "+s.base_T_end.slice(0,3).map(x=>mm(x[3])).join("   ")+" mm"));
+      panel.append(el("div",s.width==null?"夹爪开度不可用":"夹爪  "+mm(s.width)+" mm"),
+        el("div","J1–"+s.q.length+"  "+s.q.map(x=>(x*180/Math.PI).toFixed(1)+"°").join("  ")));
+      if(s.gripper?.torque_nm!=null)panel.append(el("div","夹爪扭矩  "+s.gripper.torque_nm.toFixed(3)+" N·m"));
     }
     if(check){
-      const p=el("small",check.name+" · "+(check.error?"预检拒绝  "+check.error:"预检通过  "+check.samples+" 个采样点"),check.error?"bad":"ok");
+      const blocked=check.error||["blocked","rejected"].includes(check.status);
+      const reason=check.error||check.blockers?.join(", ")||check.status;
+      const p=el("small",(liveArms?"监控进程 · 当前姿态预检 · ":"")+(check.name||check.action||"move_j")+" · "+(blocked?"预检拒绝  "+reason:"预检通过  "+check.samples+" 个采样点"),blocked?"bad":"ok");
       panel.append(p);
     }
     area.append(panel);
@@ -256,18 +274,25 @@ function render(){
     tail?.kind==="pause"?(tail.locked?"保护锁定":"等待人工建议"):tail?.kind==="resume"?"核对状态":
     tail?.kind==="retry_wait"?"等待重试":tail?.kind==="retry_sent"?"正在重试":
     tail?.kind==="done"?"等待下一任务":tail?.kind==="request"?"模型推理中":start?"记录中":"等待任务";
-  set("state",status);
+  const initial=events.find(e=>e.kind==="arms");
+  const device=initial?.workcell;
+  const hardware=["hardware_feedback","guarded_hardware"].includes(device?.backend);
+  const access=device?.motion_tools?.length?"运动已授权":device?.backend==="guarded_hardware"?"仅预检":"只读";
+  const task=hardware&&!liveArms;
+  set("state",liveArms?(liveArms.error?"反馈中断":"独立只读监控"):
+    task && tail?.kind!=="end" ? access+" · "+status : status);
   $("state").className="pill "+(tail?.kind==="end"?"":"live");
   set("title",start?.title||"等待任务");
-  set("date",start?.started?.replace("T"," ")||"EXECUTION MONITOR");
+  set("date",liveArms?.at?"采样时间 "+liveArms.at.replace("T"," "):start?.started?.replace("T"," ")||"EXECUTION MONITOR");
   set("time",tail?.t>0 && tail.t<60 ? tail.t.toFixed(2)+" s" : duration(tail?.t||0));
-  set("turns",requests.length);
-  set("calls",events.filter(e=>e.kind==="call"||!e.parent&&["motion","snapshot"].includes(e.kind)).length);
+  set("turns",requests.length+(task&&initial.max_requests?" / "+initial.max_requests:""));
+  const calls=events.filter(e=>e.kind==="call"||!e.parent&&["motion","snapshot"].includes(e.kind)).length;
+  set("calls",calls+(task&&initial.max_calls?" / "+initial.max_calls:""));
   set("wait",replies.size?latency([...replies.values()].reduce((a,b)=>a+b.ms,0)):"0 s");
-  const warning=tail?.kind==="pause"?{warning:tail.message}:last(events.filter(e=>e.skipped||e.warning||e.kind==="error"));
+  const warning=liveArms?.error?liveArms:tail?.kind==="pause"?{warning:tail.message}:last(events.filter(e=>e.skipped||e.warning||e.kind==="error"));
   $("notice").hidden=!warning;
   set("notice",warning?.warning||warning?.error||(warning?"部分记录缺失":""));
-  set("foot",run?"只读 · "+run:"本机只读监控");
+  set("foot",run?"页面仅供查看 · "+run:"本机只读监控");
   selectShot(follow?shots.length-1:index,follow);
   renderArms();
   renderRounds(requests,replies);
@@ -283,7 +308,8 @@ async function poll(){
     const selected=$("runs").value;
     const query=new URLSearchParams({run:selected||run,offset:!selected||selected===run?offset:0});
     const res=await fetch("/api/state?"+query,{signal:controller.signal});
-    if(res.status===404&&run){$("runs").value="";run="";offset=0;delay=0;return;}
+    if(res.status===404&&selected){set("state","找不到该任务");$("state").className="pill bad";return;}
+    if(res.status===404&&run){run="";offset=0;delay=0;return;}
     if(!res.ok)throw Error();
     const data=await res.json();
     if(controller!==active)return;
@@ -298,7 +324,9 @@ async function poll(){
     run=data.run;
     offset=data.offset;
     events.push(...data.events);
-    if(changed||data.events.length||$("state").textContent==="连接中断")render();
+    const newFeedback=liveArms?.at!==data.live?.at||liveArms?.error!==data.live?.error;
+    liveArms=data.live||null;
+    if(changed||newFeedback||data.events.length||$("state").textContent==="连接中断")render();
     delay=data.more?0:data.refresh;
   }catch(err){
     if(controller===active){set("state","连接中断");$("state").className="pill bad";}
@@ -307,6 +335,10 @@ async function poll(){
     if(controller===active)timer=setTimeout(poll,delay);
   }
 }
-$("runs").onchange=poll;
+$("runs").onchange=()=>{
+  const selected=$("runs").value;
+  history.replaceState(null,"",location.pathname+(selected?"?run="+encodeURIComponent(selected):""));
+  poll();
+};
 render();
 poll();

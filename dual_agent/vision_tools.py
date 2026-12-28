@@ -13,7 +13,7 @@ from .dynamic import StepRejected
 
 ROOT = Path(__file__).resolve().parents[1]
 VENDOR = ROOT / "vendor" / "lingbot-depth"
-DEFAULT_MODELS = ROOT.parent / "model"
+DEFAULT_MODELS = ROOT / "model"
 
 @dataclass(frozen=True)
 class RGBD:
