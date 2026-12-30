@@ -1,0 +1,10 @@
+{
+  "goal":"开度命令完成后独立读取夹爪反馈",
+  "steps":[
+    {"tool":"set_gripper_width","as":"command","roles":{"hand":{"kind":"arm","gripper":true}},
+     "args":{"arm":"$roles.hand","width_m":0.018}},
+    {"tool":"get_gripper_feedback","as":"observed","roles":{"hand":{"kind":"arm","gripper":true}},
+     "args":{"arm":"$roles.hand"}}
+  ],
+  "verification":{"id":"near","value":"$observed.width_m","target":0.018,"atol":0.001}
+}

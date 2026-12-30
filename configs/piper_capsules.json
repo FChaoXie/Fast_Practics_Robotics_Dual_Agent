@@ -1,0 +1,25 @@
+{
+  "model": "PiPER",
+  "dh_is_offset": 1,
+  "geometry_source": "https://github.com/agilexrobotics/piper_ros/tree/ac41fcbcdda598f01b51cf6175ed9a24d0dacadc/src/piper_description",
+  "source_credit": "AgileX piper_ros, MIT, Copyright (c) 2024 RosenYin. Numeric envelopes derived from piper_description.urdf and its collision meshes.",
+  "frames": "base and link1..link6 use this project's PiPER modified DH. wrist is the calibrated Gemini 305 color optical frame. All lengths are metres.",
+  "coverage": "One enclosing capsule per mesh. Each finger uses the union of its closed and fully open mesh vertices in link6. Radii include at least 1 mm beyond the nominal mesh plus a bound on URDF-to-MDH differences. This is not a measured stopping or calibration allowance.",
+  "gripper_width_m": [0.0, 0.07],
+  "camera_source": "https://www.orbbec.com/gemini-305/",
+  "camera_assumption": "Gemini 305 housing 42 x 42 x 23 mm. Assuming the calibrated optical center lies inside the body, the radius covers its full diagonal regardless of camera axis alignment.",
+  "excluded": ["mounting brackets", "cables", "carried objects", "custom attachments"],
+  "capsules": [
+    {"name": "base_link", "frame": "base",  "a_m": [-0.008, 0, 0.020], "b_m": [-0.008, 0, 0.043], "radius_m": 0.065},
+    {"name": "link1", "frame": "link1", "a_m": [0.001, -0.007, -0.006], "b_m": [0.001, 0.008, -0.006], "radius_m": 0.048},
+    {"name": "link2", "frame": "link2", "a_m": [0.004, -0.007, 0], "b_m": [0.282, -0.007, 0], "radius_m": 0.061},
+    {"name": "link3", "frame": "link3", "a_m": [-0.006, -0.190, 0], "b_m": [-0.006, -0.001, 0], "radius_m": 0.053},
+    {"name": "link4", "frame": "link4", "a_m": [0, 0.003, -0.012], "b_m": [0, 0.003, -0.001], "radius_m": 0.041},
+    {"name": "link5", "frame": "link5", "a_m": [0, -0.078, -0.007], "b_m": [0, -0.005, -0.007], "radius_m": 0.039},
+    {"name": "link6", "frame": "link6", "a_m": [0, 0, -0.004], "b_m": [0, 0, 0], "radius_m": 0.019},
+    {"name": "gripper_base", "frame": "link6", "a_m": [0, -0.042, 0.033], "b_m": [0, 0.042, 0.033], "radius_m": 0.045},
+    {"name": "link7", "frame": "link6", "a_m": [0, -0.029, 0.076], "b_m": [0, -0.029, 0.110], "radius_m": 0.042},
+    {"name": "link8", "frame": "link6", "a_m": [0, 0.029, 0.076], "b_m": [0, 0.029, 0.110], "radius_m": 0.042},
+    {"name": "wrist_camera", "frame": "wrist", "a_m": [0, 0, -0.001], "b_m": [0, 0, 0.001], "radius_m": 0.065}
+  ]
+}

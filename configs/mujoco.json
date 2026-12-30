@@ -1,0 +1,11 @@
+{
+  "workcell_id": "mj_demo",
+  "platform": "mujoco",
+  "gl": "egl",
+  "reference_frame": "left_base",
+  "aliases": {"operator": "left"},
+  "devices": [
+    {"id": "left", "kind": "arm", "model": "demo6", "dof": 6, "gripper": true},
+    {"id": "fixed", "kind": "camera", "model": "pinhole", "size": [320, 240]}
+  ]
+}

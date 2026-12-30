@@ -1,0 +1,8 @@
+{
+  "goal":"同时为操作和观察分配不同的臂，串行读取它们的 TCP",
+  "steps":[
+    {"tool":"get_end_pose","as":"first","roles":{"worker":{"kind":"arm","gripper":true},"observer":{"kind":"arm"}},"args":{"arm":"$roles.worker"}},
+    {"tool":"get_end_pose","as":"second","roles":{"worker":{"kind":"arm","gripper":true},"observer":{"kind":"arm"}},"args":{"arm":"$roles.observer"}}
+  ],
+  "verification":{"id":"all","rules":[{"id":"present","value":"$first.T_base_tcp"},{"id":"present","value":"$second.T_base_tcp"}]}
+}

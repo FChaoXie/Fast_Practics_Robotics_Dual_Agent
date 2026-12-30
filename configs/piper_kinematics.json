@@ -1,0 +1,4 @@
+{
+  "left": {"model": "piper", "firmware": "S-V1.9-1", "dh_is_offset": 1},
+  "rear": {"model": "piper", "firmware": "S-V1.9-1", "dh_is_offset": 1}
+}

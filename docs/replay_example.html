@@ -1,0 +1,971 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>作业回看 · 检查红色工件的有效深度比例与分布</title><style>
+*{box-sizing:border-box}
+body{margin:0;background:#f1f5f7;color:#143345;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif;
+  overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+main{max-width:1100px;margin:auto;padding:28px 18px 56px}
+header,section{border:1px solid #dbe4e7;border-radius:14px;padding:22px 26px;background:white}
+header{background:#103244;color:white;border:0}
+small,.note{font-size:13px;color:#557080}
+header small{color:#b7d5df}
+h1,h2,h3,p{margin:0 0 10px}
+h1{font-size:clamp(21px,3vw,30px);line-height:1.4;margin:14px 0}
+h2{font-size:19px}
+h3{font-size:16px;color:#007264}
+section{margin-top:16px}
+.row{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.tag{display:inline-block;border-radius:5px;padding:2px 9px;background:#e5f4f1;color:#006657;font-size:13px}
+.warn{background:#fff0da;color:#904300}
+header .devices{margin:12px 0}
+.device{display:inline-block;margin:3px 5px 3px 0;padding:2px 8px;border:1px solid #537487;border-radius:5px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(102px,1fr));gap:10px;
+  padding-top:15px;border-top:1px solid #446272}
+.stats b{display:block;font-size:23px;font-weight:600}
+article+article{padding-top:16px;margin-top:12px;border-top:1px dashed #dbe4e7}
+ol{margin:10px 0;padding-left:22px}
+li::marker{color:#057665}
+details{border-top:1px solid #e1e9eb;padding:8px 0}
+summary{cursor:pointer}
+summary:hover{color:#006657}
+pre{font:13px/1.5 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;
+  background:#f1f6f7;padding:14px;margin:8px 0;border-radius:6px}
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse;text-align:left;font-size:14px}
+th,td{padding:9px 10px;border-bottom:1px solid #e1e9eb;vertical-align:top}
+th{color:#4c6676;background:#f1f6f7;white-space:nowrap}
+td{min-width:75px}
+td small{display:block;max-width:280px}
+.stats small,.tag{white-space:nowrap}
+.track{background:#e2f3f0;height:5px;margin:5px 0}
+.track div{background:#008875;height:100%}
+details small{margin-right:10px}
+@media(max-width:600px){main{padding:12px 9px}section,header{padding:15px}.stats{grid-template-columns:repeat(2,1fr)}}
+@media print{body{background:white;font-size:11pt}main{padding:0}header{background:white;color:#143345;
+  border:1px solid #dbe4e7}header small{color:#557080}section{break-inside:avoid}tr,details{break-inside:avoid}}
+</style></head>
+<body><main>
+<header>
+<div class="row"><small>作业回看　/　recorded-bench　/　2026-12-28 23:22:19 UTC+8</small>
+<span class="tag">SUCCEEDED</span></div>
+<h1>检查红色工件的有效深度比例与分布</h1><p>验收条件已满足</p>
+<small>任务 ID　16e39338521e47ad88cbb4e5f3b0e46c　 ·　 标定版本　44136fa355b3678a</small>
+<div class="devices">工位设备　<span class="device">fixed</span><span class="device">alternate</span></div>
+<div class="stats"><div><small>记录跨度</small><b>0.048 s</b></div><div><small>规划轮数</small><b>1</b></div><div><small>工具与技能调用</small><b>10</b></div><div><small>采集次数</small><b>2</b></div><div><small>恢复次数</small><b>1</b></div><div><small>动作记录</small><b>0</b></div></div></header>
+<section><h2>规划与修订</h2><article><h3>首轮大纲 · v1</h3><p></p><ol><li>inspect</li></ol><div class="scroll"><table><thead><tr><th>顺序</th><th>工具或技能</th><th>输出变量</th><th>调用定义</th></tr></thead><tbody><tr><td>1</td><td>inspect</td><td>step1</td><td><details><summary>参数和角色</summary><pre>{
+  &quot;tool&quot;: &quot;inspect&quot;,
+  &quot;args&quot;: {
+    &quot;selector&quot;: {
+      &quot;lower&quot;: [
+        150,
+        0,
+        0
+      ],
+      &quot;upper&quot;: [
+        255,
+        100,
+        100
+      ]
+    },
+    &quot;criteria&quot;: {
+      &quot;min_pixels&quot;: 8,
+      &quot;min_valid_fraction&quot;: 0.85,
+      &quot;max_spread_m&quot;: 0.005
+    }
+  },
+  &quot;as&quot;: &quot;step1&quot;
+}</pre></details></td></tr></tbody></table></div></article></section>
+<section><h2>测量证据与验收</h2><div class="scroll"><table><thead><tr><th>相机与帧 ID</th><th>像素数</th><th>有效比例</th><th>深度中位数 (m)</th><th>分位差 (m)</th><th>证据缺口</th></tr></thead><tbody><tr><td>fixed<small>5f3c3fbcf6204131b40a6c93524c9ab6</small></td><td>48</td><td>0.0%</td><td>—</td><td>—</td><td>missing_depth, min_valid_fraction, max_spread_m</td></tr><tr><td>alternate<small>2d2621aa67ec4d1988b829b1f7f4448e</small></td><td>48</td><td>100.0%</td><td>0.40000</td><td>0.00000</td><td>—</td></tr></tbody></table></div>
+<details><summary>任务目标与验收规则</summary><pre>{
+  &quot;id&quot;: &quot;check_part_depth&quot;,
+  &quot;goal&quot;: &quot;检查红色工件的有效深度比例与分布&quot;,
+  &quot;required_effects&quot;: [
+    &quot;region_quality&quot;
+  ],
+  &quot;args&quot;: {
+    &quot;selector&quot;: {
+      &quot;lower&quot;: [
+        150,
+        0,
+        0
+      ],
+      &quot;upper&quot;: [
+        255,
+        100,
+        100
+      ]
+    },
+    &quot;criteria&quot;: {
+      &quot;min_pixels&quot;: 8,
+      &quot;min_valid_fraction&quot;: 0.85,
+      &quot;max_spread_m&quot;: 0.005
+    }
+  },
+  &quot;verification&quot;: {
+    &quot;id&quot;: &quot;region_quality_v1&quot;,
+    &quot;criteria&quot;: {
+      &quot;min_pixels&quot;: 8,
+      &quot;min_valid_fraction&quot;: 0.85,
+      &quot;max_spread_m&quot;: 0.005
+    }
+  },
+  &quot;advice&quot;: {
+    &quot;prefer&quot;: [
+      &quot;inspect&quot;
+    ],
+    &quot;note&quot;: &quot;颜色能区分目标时，优先用单幅 RGB-D 的区域统计。&quot;
+  }
+}</pre></details><details><summary>已保存的观测和步骤结果</summary><pre>{
+  &quot;step1&quot;: {
+    &quot;measurement&quot;: {
+      &quot;camera&quot;: &quot;alternate&quot;,
+      &quot;frame_id&quot;: &quot;2d2621aa67ec4d1988b829b1f7f4448e&quot;,
+      &quot;time_s&quot;: 1798471339.8611853,
+      &quot;clock&quot;: &quot;host&quot;,
+      &quot;sync&quot;: &quot;synthetic&quot;,
+      &quot;calibration_version&quot;: &quot;44136fa355b3678a&quot;,
+      &quot;pixels&quot;: 48,
+      &quot;centroid_px&quot;: [
+        5.5,
+        4.5
+      ],
+      &quot;bbox_px&quot;: [
+        2,
+        2,
+        8,
+        6
+      ],
+      &quot;valid_pixels&quot;: 48,
+      &quot;valid_fraction&quot;: 1.0,
+      &quot;median_m&quot;: 0.4000000059604645,
+      &quot;spread_m&quot;: 0.0,
+      &quot;components&quot;: 1,
+      &quot;point_camera_m&quot;: [
+        -0.13000000193715097,
+        -0.03000000044703484,
+        0.4000000059604645
+      ],
+      &quot;gaps&quot;: [],
+      &quot;point_world_m&quot;: [
+        -0.13000000193715097,
+        -0.03000000044703484,
+        0.4000000059604645
+      ]
+    },
+    &quot;quality&quot;: {
+      &quot;ok&quot;: true,
+      &quot;gaps&quot;: []
+    },
+    &quot;gaps&quot;: []
+  }
+}</pre></details></section>
+<section><h2>动作回执</h2><p class="note">本次没有相关记录。</p></section>
+<section><h2>工具与技能调用</h2><div class="scroll"><table><thead><tr><th>名称</th><th>版本</th><th>调用次数</th><th>占全部调用</th></tr></thead><tbody><tr><td>capture</td><td>1.0.0</td><td>2</td><td>20.0%<div class="track"><div style="width:20.00%"></div></div></td></tr><tr><td>measure_region</td><td>1.0.0</td><td>2</td><td>20.0%<div class="track"><div style="width:20.00%"></div></div></td></tr><tr><td>measure</td><td>1.0.0</td><td>2</td><td>20.0%<div class="track"><div style="width:20.00%"></div></div></td></tr><tr><td>check_quality</td><td>1.0.0</td><td>2</td><td>20.0%<div class="track"><div style="width:20.00%"></div></div></td></tr><tr><td>inspect</td><td>1.0.0</td><td>2</td><td>20.0%<div class="track"><div style="width:20.00%"></div></div></td></tr></tbody></table></div></section>
+<section><h2>执行时间线</h2><p class="note">按事件写入顺序排列，展开查看异常、恢复及原始记录。嵌套调用的耗时包含在外层调用中。</p>
+<details><summary><small>+0.000 s</small><span class="tag">开始</span> <small></small></summary><pre>{
+  &quot;time&quot;: 1798471339.8396232,
+  &quot;kind&quot;: &quot;start&quot;,
+  &quot;goal&quot;: &quot;检查红色工件的有效深度比例与分布&quot;,
+  &quot;cell&quot;: &quot;recorded-bench&quot;,
+  &quot;devices&quot;: [
+    &quot;fixed&quot;,
+    &quot;alternate&quot;
+  ],
+  &quot;calibration&quot;: &quot;44136fa355b3678a&quot;
+}</pre></details><details><summary><small>+0.005 s</small><span class="tag">规划</span> <small></small></summary><pre>{
+  &quot;time&quot;: 1798471339.8442247,
+  &quot;kind&quot;: &quot;plan&quot;,
+  &quot;version&quot;: 1,
+  &quot;plan&quot;: {
+    &quot;outline&quot;: [
+      &quot;inspect&quot;
+    ],
+    &quot;steps&quot;: [
+      {
+        &quot;tool&quot;: &quot;inspect&quot;,
+        &quot;args&quot;: {
+          &quot;selector&quot;: {
+            &quot;lower&quot;: [
+              150,
+              0,
+              0
+            ],
+            &quot;upper&quot;: [
+              255,
+              100,
+              100
+            ]
+          },
+          &quot;criteria&quot;: {
+            &quot;min_pixels&quot;: 8,
+            &quot;min_valid_fraction&quot;: 0.85,
+            &quot;max_spread_m&quot;: 0.005
+          }
+        },
+        &quot;as&quot;: &quot;step1&quot;
+      }
+    ]
+  },
+  &quot;reason&quot;: &quot;&quot;,
+  &quot;reused_steps&quot;: 0,
+  &quot;usage&quot;: null
+}</pre></details><details><summary><small>+0.008 s</small><span class="tag">调用</span> capture<small> · 0.05 ms</small></summary><pre>{
+  &quot;time&quot;: 1798471339.8480349,
+  &quot;kind&quot;: &quot;tool&quot;,
+  &quot;elapsed_ms&quot;: 0.04928999987896532,
+  &quot;name&quot;: &quot;capture&quot;,
+  &quot;version&quot;: &quot;1.0.0&quot;,
+  &quot;path&quot;: &quot;v1/0.1.1&quot;,
+  &quot;args&quot;: {
+    &quot;camera&quot;: &quot;fixed&quot;
+  },
+  &quot;output&quot;: {
+    &quot;K&quot;: [
+      [
+        20,
+        0,
+        12
+      ],
+      [
+        0,
+        20,
+        6
+      ],
+      [
+        0,
+        0,
+        1
+      ]
+    ],
+    &quot;D&quot;: [],
+    &quot;T_world_camera&quot;: [
+      [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        1.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        1.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    &quot;time_s&quot;: 1798471339.8480186,
+    &quot;clock&quot;: &quot;host&quot;,
+    &quot;sync&quot;: &quot;synthetic&quot;,
+    &quot;frame_id&quot;: &quot;5f3c3fbcf6204131b40a6c93524c9ab6&quot;,
+    &quot;camera&quot;: &quot;fixed&quot;,
+    &quot;source&quot;: &quot;synthetic&quot;,
+    &quot;calibration_version&quot;: &quot;44136fa355b3678a&quot;
+  }
+}</pre></details><details><summary><small>+0.011 s</small><span class="tag">调用</span> measure_region<small> · 0.54 ms</small></summary><pre>{
+  &quot;time&quot;: 1798471339.8503096,
+  &quot;kind&quot;: &quot;tool&quot;,
+  &quot;elapsed_ms&quot;: 0.5401050002546981,
+  &quot;name&quot;: &quot;measure_region&quot;,
+  &quot;version&quot;: &quot;1.0.0&quot;,
+  &quot;path&quot;: &quot;v1/0.1.2&quot;,
+  &quot;args&quot;: {
+    &quot;frame&quot;: {
+      &quot;K&quot;: [
+        [
+          20,
+          0,
+          12
+        ],
+        [
+          0,
+          20,
+          6
+        ],
+        [
+          0,
+          0,
+          1
+        ]
+      ],
+      &quot;D&quot;: [],
+      &quot;T_world_camera&quot;: [
+        [
+          1.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      &quot;time_s&quot;: 1798471339.8480186,
+      &quot;clock&quot;: &quot;host&quot;,
+      &quot;sync&quot;: &quot;synthetic&quot;,
+      &quot;frame_id&quot;: &quot;5f3c3fbcf6204131b40a6c93524c9ab6&quot;,
+      &quot;camera&quot;: &quot;fixed&quot;,
+      &quot;source&quot;: &quot;synthetic&quot;,
+      &quot;calibration_version&quot;: &quot;44136fa355b3678a&quot;
+    },
+    &quot;lower&quot;: [
+      150,
+      0,
+      0
+    ],
+    &quot;upper&quot;: [
+      255,
+      100,
+      100
+    ]
+  },
+  &quot;output&quot;: {
+    &quot;camera&quot;: &quot;fixed&quot;,
+    &quot;frame_id&quot;: &quot;5f3c3fbcf6204131b40a6c93524c9ab6&quot;,
+    &quot;time_s&quot;: 1798471339.8480186,
+    &quot;clock&quot;: &quot;host&quot;,
+    &quot;sync&quot;: &quot;synthetic&quot;,
+    &quot;calibration_version&quot;: &quot;44136fa355b3678a&quot;,
+    &quot;pixels&quot;: 48,
+    &quot;centroid_px&quot;: [
+      5.5,
+      4.5
+    ],
+    &quot;bbox_px&quot;: [
+      2,
+      2,
+      8,
+      6
+    ],
+    &quot;valid_pixels&quot;: 0,
+    &quot;valid_fraction&quot;: 0.0,
+    &quot;median_m&quot;: null,
+    &quot;spread_m&quot;: null,
+    &quot;components&quot;: 1,
+    &quot;point_camera_m&quot;: null,
+    &quot;gaps&quot;: [
+      &quot;missing_depth&quot;
+    ]
+  }
+}</pre></details><details><summary><small>+0.013 s</small><span class="tag">调用</span> measure<small> · 4.54 ms</small></summary><pre>{
+  &quot;time&quot;: 1798471339.8525264,
+  &quot;kind&quot;: &quot;tool&quot;,
+  &quot;elapsed_ms&quot;: 4.542490001767874,
+  &quot;name&quot;: &quot;measure&quot;,
+  &quot;version&quot;: &quot;1.0.0&quot;,
+  &quot;path&quot;: &quot;v1/0.1&quot;,
+  &quot;args&quot;: {
+    &quot;camera&quot;: &quot;fixed&quot;,
+    &quot;selector&quot;: {
+      &quot;lower&quot;: [
+        150,
+        0,
+        0
+      ],
+      &quot;upper&quot;: [
+        255,
+        100,
+        100
+      ]
+    }
+  },
+  &quot;output&quot;: {
+    &quot;camera&quot;: &quot;fixed&quot;,
+    &quot;frame_id&quot;: &quot;5f3c3fbcf6204131b40a6c93524c9ab6&quot;,
+    &quot;time_s&quot;: 1798471339.8480186,
+    &quot;clock&quot;: &quot;host&quot;,
+    &quot;sync&quot;: &quot;synthetic&quot;,
+    &quot;calibration_version&quot;: &quot;44136fa355b3678a&quot;,
+    &quot;pixels&quot;: 48,
+    &quot;centroid_px&quot;: [
+      5.5,
+      4.5
+    ],
+    &quot;bbox_px&quot;: [
+      2,
+      2,
+      8,
+      6
+    ],
+    &quot;valid_pixels&quot;: 0,
+    &quot;valid_fraction&quot;: 0.0,
+    &quot;median_m&quot;: null,
+    &quot;spread_m&quot;: null,
+    &quot;components&quot;: 1,
+    &quot;point_camera_m&quot;: null,
+    &quot;gaps&quot;: [
+      &quot;missing_depth&quot;
+    ]
+  },
+  &quot;skill&quot;: {
+    &quot;job_id&quot;: &quot;16e39338521e47ad88cbb4e5f3b0e46c&quot;,
+    &quot;path&quot;: &quot;v1/0.1&quot;,
+    &quot;name&quot;: &quot;measure&quot;,
+    &quot;version&quot;: &quot;1.0.0&quot;,
+    &quot;status&quot;: &quot;NEED_EVIDENCE&quot;,
+    &quot;gaps&quot;: [
+      &quot;missing_depth&quot;
+    ],
+    &quot;evidence&quot;: [
+      &quot;5f3c3fbcf6204131b40a6c93524c9ab6&quot;
+    ]
+  }
+}</pre></details><details><summary><small>+0.015 s</small><span class="tag">调用</span> check_quality<small> · 0.02 ms</small></summary><pre>{
+  &quot;time&quot;: 1798471339.854855,
+  &quot;kind&quot;: &quot;tool&quot;,
+  &quot;elapsed_ms&quot;: 0.01716599945211783,
+  &quot;name&quot;: &quot;check_quality&quot;,
+  &quot;version&quot;: &quot;1.0.0&quot;,
+  &quot;path&quot;: &quot;v1/0.2&quot;,
+  &quot;args&quot;: {
+    &quot;measurement&quot;: {
+      &quot;camera&quot;: &quot;fixed&quot;,
+      &quot;frame_id&quot;: &quot;5f3c3fbcf6204131b40a6c93524c9ab6&quot;,
+      &quot;time_s&quot;: 1798471339.8480186,
+      &quot;clock&quot;: &quot;host&quot;,
+      &quot;sync&quot;: &quot;synthetic&quot;,
+      &quot;calibration_version&quot;: &quot;44136fa355b3678a&quot;,
+      &quot;pixels&quot;: 48,
+      &quot;centroid_px&quot;: [
+        5.5,
+        4.5
+      ],
+      &quot;bbox_px&quot;: [
+        2,
+        2,
+        8,
+        6
+      ],
+      &quot;valid_pixels&quot;: 0,
+      &quot;valid_fraction&quot;: 0.0,
+      &quot;median_m&quot;: null,
+      &quot;spread_m&quot;: null,
+      &quot;components&quot;: 1,
+      &quot;point_camera_m&quot;: null,
+      &quot;gaps&quot;: [
+        &quot;missing_depth&quot;
+      ]
+    },
+    &quot;criteria&quot;: {
+      &quot;min_pixels&quot;: 8,
+      &quot;min_valid_fraction&quot;: 0.85,
+      &quot;max_spread_m&quot;: 0.005
+    }
+  },
+  &quot;output&quot;: {
+    &quot;ok&quot;: false,
+    &quot;gaps&quot;: [
+      &quot;missing_depth&quot;,
+      &quot;min_valid_fraction&quot;,
+      &quot;max_spread_m&quot;
+    ]
+  }
+}</pre></details><details><summary><small>+0.017 s</small><span class="tag">调用</span> inspect<small> · 9.04 ms</small></summary><pre>{
+  &quot;time&quot;: 1798471339.857021,
+  &quot;kind&quot;: &quot;tool&quot;,
+  &quot;elapsed_ms&quot;: 9.038679003424477,
+  &quot;name&quot;: &quot;inspect&quot;,
+  &quot;version&quot;: &quot;1.0.0&quot;,
+  &quot;path&quot;: &quot;v1/0&quot;,
+  &quot;args&quot;: {
+    &quot;selector&quot;: {
+      &quot;lower&quot;: [
+        150,
+        0,
+        0
+      ],
+      &quot;upper&quot;: [
+        255,
+        100,
+        100
+      ]
+    },
+    &quot;criteria&quot;: {
+      &quot;min_pixels&quot;: 8,
+      &quot;min_valid_fraction&quot;: 0.85,
+      &quot;max_spread_m&quot;: 0.005
+    },
+    &quot;camera&quot;: &quot;fixed&quot;
+  },
+  &quot;output&quot;: {
+    &quot;measurement&quot;: {
+      &quot;camera&quot;: &quot;fixed&quot;,
+      &quot;frame_id&quot;: &quot;5f3c3fbcf6204131b40a6c93524c9ab6&quot;,
+      &quot;time_s&quot;: 1798471339.8480186,
+      &quot;clock&quot;: &quot;host&quot;,
+      &quot;sync&quot;: &quot;synthetic&quot;,
+      &quot;calibration_version&quot;: &quot;44136fa355b3678a&quot;,
+      &quot;pixels&quot;: 48,
+      &quot;centroid_px&quot;: [
+        5.5,
+        4.5
+      ],
+      &quot;bbox_px&quot;: [
+        2,
+        2,
+        8,
+        6
+      ],
+      &quot;valid_pixels&quot;: 0,
+      &quot;valid_fraction&quot;: 0.0,
+      &quot;median_m&quot;: null,
+      &quot;spread_m&quot;: null,
+      &quot;components&quot;: 1,
+      &quot;point_camera_m&quot;: null,
+      &quot;gaps&quot;: [
+        &quot;missing_depth&quot;
+      ]
+    },
+    &quot;quality&quot;: {
+      &quot;ok&quot;: false,
+      &quot;gaps&quot;: [
+        &quot;missing_depth&quot;,
+        &quot;min_valid_fraction&quot;,
+        &quot;max_spread_m&quot;
+      ]
+    },
+    &quot;gaps&quot;: [
+      &quot;missing_depth&quot;,
+      &quot;min_valid_fraction&quot;,
+      &quot;max_spread_m&quot;
+    ]
+  },
+  &quot;skill&quot;: {
+    &quot;job_id&quot;: &quot;16e39338521e47ad88cbb4e5f3b0e46c&quot;,
+    &quot;path&quot;: &quot;v1/0&quot;,
+    &quot;name&quot;: &quot;inspect&quot;,
+    &quot;version&quot;: &quot;1.0.0&quot;,
+    &quot;status&quot;: &quot;NEED_EVIDENCE&quot;,
+    &quot;gaps&quot;: [
+      &quot;missing_depth&quot;,
+      &quot;min_valid_fraction&quot;,
+      &quot;max_spread_m&quot;
+    ],
+    &quot;evidence&quot;: [
+      &quot;5f3c3fbcf6204131b40a6c93524c9ab6&quot;
+    ]
+  }
+}</pre></details><details><summary><small>+0.020 s</small><span class="tag warn">恢复</span> missing_depth, min_valid_fraction, max_spread_m → alternate<small></small></summary><pre>{
+  &quot;time&quot;: 1798471339.8591988,
+  &quot;kind&quot;: &quot;recovery&quot;,
+  &quot;reason&quot;: &quot;missing_depth, min_valid_fraction, max_spread_m&quot;,
+  &quot;camera&quot;: &quot;alternate&quot;,
+  &quot;path&quot;: &quot;v1/0&quot;,
+  &quot;strategy&quot;: &quot;next_observation&quot;,
+  &quot;method&quot;: &quot;inspect&quot;
+}</pre></details><details><summary><small>+0.022 s</small><span class="tag">调用</span> capture<small> · 0.11 ms</small></summary><pre>{
+  &quot;time&quot;: 1798471339.8612247,
+  &quot;kind&quot;: &quot;tool&quot;,
+  &quot;elapsed_ms&quot;: 0.11155800166307017,
+  &quot;name&quot;: &quot;capture&quot;,
+  &quot;version&quot;: &quot;1.0.0&quot;,
+  &quot;path&quot;: &quot;v1/0.1.1&quot;,
+  &quot;args&quot;: {
+    &quot;camera&quot;: &quot;alternate&quot;
+  },
+  &quot;output&quot;: {
+    &quot;K&quot;: [
+      [
+        20,
+        0,
+        12
+      ],
+      [
+        0,
+        20,
+        6
+      ],
+      [
+        0,
+        0,
+        1
+      ]
+    ],
+    &quot;D&quot;: [],
+    &quot;T_world_camera&quot;: [
+      [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        1.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        1.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    &quot;time_s&quot;: 1798471339.8611853,
+    &quot;clock&quot;: &quot;host&quot;,
+    &quot;sync&quot;: &quot;synthetic&quot;,
+    &quot;frame_id&quot;: &quot;2d2621aa67ec4d1988b829b1f7f4448e&quot;,
+    &quot;camera&quot;: &quot;alternate&quot;,
+    &quot;source&quot;: &quot;synthetic&quot;,
+    &quot;calibration_version&quot;: &quot;44136fa355b3678a&quot;
+  }
+}</pre></details><details><summary><small>+0.025 s</small><span class="tag">调用</span> measure_region<small> · 1.08 ms</small></summary><pre>{
+  &quot;time&quot;: 1798471339.8647969,
+  &quot;kind&quot;: &quot;tool&quot;,
+  &quot;elapsed_ms&quot;: 1.079308996850159,
+  &quot;name&quot;: &quot;measure_region&quot;,
+  &quot;version&quot;: &quot;1.0.0&quot;,
+  &quot;path&quot;: &quot;v1/0.1.2&quot;,
+  &quot;args&quot;: {
+    &quot;frame&quot;: {
+      &quot;K&quot;: [
+        [
+          20,
+          0,
+          12
+        ],
+        [
+          0,
+          20,
+          6
+        ],
+        [
+          0,
+          0,
+          1
+        ]
+      ],
+      &quot;D&quot;: [],
+      &quot;T_world_camera&quot;: [
+        [
+          1.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      &quot;time_s&quot;: 1798471339.8611853,
+      &quot;clock&quot;: &quot;host&quot;,
+      &quot;sync&quot;: &quot;synthetic&quot;,
+      &quot;frame_id&quot;: &quot;2d2621aa67ec4d1988b829b1f7f4448e&quot;,
+      &quot;camera&quot;: &quot;alternate&quot;,
+      &quot;source&quot;: &quot;synthetic&quot;,
+      &quot;calibration_version&quot;: &quot;44136fa355b3678a&quot;
+    },
+    &quot;lower&quot;: [
+      150,
+      0,
+      0
+    ],
+    &quot;upper&quot;: [
+      255,
+      100,
+      100
+    ]
+  },
+  &quot;output&quot;: {
+    &quot;camera&quot;: &quot;alternate&quot;,
+    &quot;frame_id&quot;: &quot;2d2621aa67ec4d1988b829b1f7f4448e&quot;,
+    &quot;time_s&quot;: 1798471339.8611853,
+    &quot;clock&quot;: &quot;host&quot;,
+    &quot;sync&quot;: &quot;synthetic&quot;,
+    &quot;calibration_version&quot;: &quot;44136fa355b3678a&quot;,
+    &quot;pixels&quot;: 48,
+    &quot;centroid_px&quot;: [
+      5.5,
+      4.5
+    ],
+    &quot;bbox_px&quot;: [
+      2,
+      2,
+      8,
+      6
+    ],
+    &quot;valid_pixels&quot;: 48,
+    &quot;valid_fraction&quot;: 1.0,
+    &quot;median_m&quot;: 0.4000000059604645,
+    &quot;spread_m&quot;: 0.0,
+    &quot;components&quot;: 1,
+    &quot;point_camera_m&quot;: [
+      -0.13000000193715097,
+      -0.03000000044703484,
+      0.4000000059604645
+    ],
+    &quot;gaps&quot;: [],
+    &quot;point_world_m&quot;: [
+      -0.13000000193715097,
+      -0.03000000044703484,
+      0.4000000059604645
+    ]
+  }
+}</pre></details><details><summary><small>+0.028 s</small><span class="tag">调用</span> measure<small> · 6.56 ms</small></summary><pre>{
+  &quot;time&quot;: 1798471339.8676682,
+  &quot;kind&quot;: &quot;tool&quot;,
+  &quot;elapsed_ms&quot;: 6.557918000908103,
+  &quot;name&quot;: &quot;measure&quot;,
+  &quot;version&quot;: &quot;1.0.0&quot;,
+  &quot;path&quot;: &quot;v1/0.1&quot;,
+  &quot;args&quot;: {
+    &quot;camera&quot;: &quot;alternate&quot;,
+    &quot;selector&quot;: {
+      &quot;lower&quot;: [
+        150,
+        0,
+        0
+      ],
+      &quot;upper&quot;: [
+        255,
+        100,
+        100
+      ]
+    }
+  },
+  &quot;output&quot;: {
+    &quot;camera&quot;: &quot;alternate&quot;,
+    &quot;frame_id&quot;: &quot;2d2621aa67ec4d1988b829b1f7f4448e&quot;,
+    &quot;time_s&quot;: 1798471339.8611853,
+    &quot;clock&quot;: &quot;host&quot;,
+    &quot;sync&quot;: &quot;synthetic&quot;,
+    &quot;calibration_version&quot;: &quot;44136fa355b3678a&quot;,
+    &quot;pixels&quot;: 48,
+    &quot;centroid_px&quot;: [
+      5.5,
+      4.5
+    ],
+    &quot;bbox_px&quot;: [
+      2,
+      2,
+      8,
+      6
+    ],
+    &quot;valid_pixels&quot;: 48,
+    &quot;valid_fraction&quot;: 1.0,
+    &quot;median_m&quot;: 0.4000000059604645,
+    &quot;spread_m&quot;: 0.0,
+    &quot;components&quot;: 1,
+    &quot;point_camera_m&quot;: [
+      -0.13000000193715097,
+      -0.03000000044703484,
+      0.4000000059604645
+    ],
+    &quot;gaps&quot;: [],
+    &quot;point_world_m&quot;: [
+      -0.13000000193715097,
+      -0.03000000044703484,
+      0.4000000059604645
+    ]
+  },
+  &quot;skill&quot;: {
+    &quot;job_id&quot;: &quot;16e39338521e47ad88cbb4e5f3b0e46c&quot;,
+    &quot;path&quot;: &quot;v1/0.1&quot;,
+    &quot;name&quot;: &quot;measure&quot;,
+    &quot;version&quot;: &quot;1.0.0&quot;,
+    &quot;status&quot;: &quot;VERIFIED&quot;,
+    &quot;gaps&quot;: [],
+    &quot;evidence&quot;: [
+      &quot;2d2621aa67ec4d1988b829b1f7f4448e&quot;
+    ]
+  }
+}</pre></details><details><summary><small>+0.031 s</small><span class="tag">调用</span> check_quality<small> · 0.02 ms</small></summary><pre>{
+  &quot;time&quot;: 1798471339.8702948,
+  &quot;kind&quot;: &quot;tool&quot;,
+  &quot;elapsed_ms&quot;: 0.018852995708584785,
+  &quot;name&quot;: &quot;check_quality&quot;,
+  &quot;version&quot;: &quot;1.0.0&quot;,
+  &quot;path&quot;: &quot;v1/0.2&quot;,
+  &quot;args&quot;: {
+    &quot;measurement&quot;: {
+      &quot;camera&quot;: &quot;alternate&quot;,
+      &quot;frame_id&quot;: &quot;2d2621aa67ec4d1988b829b1f7f4448e&quot;,
+      &quot;time_s&quot;: 1798471339.8611853,
+      &quot;clock&quot;: &quot;host&quot;,
+      &quot;sync&quot;: &quot;synthetic&quot;,
+      &quot;calibration_version&quot;: &quot;44136fa355b3678a&quot;,
+      &quot;pixels&quot;: 48,
+      &quot;centroid_px&quot;: [
+        5.5,
+        4.5
+      ],
+      &quot;bbox_px&quot;: [
+        2,
+        2,
+        8,
+        6
+      ],
+      &quot;valid_pixels&quot;: 48,
+      &quot;valid_fraction&quot;: 1.0,
+      &quot;median_m&quot;: 0.4000000059604645,
+      &quot;spread_m&quot;: 0.0,
+      &quot;components&quot;: 1,
+      &quot;point_camera_m&quot;: [
+        -0.13000000193715097,
+        -0.03000000044703484,
+        0.4000000059604645
+      ],
+      &quot;gaps&quot;: [],
+      &quot;point_world_m&quot;: [
+        -0.13000000193715097,
+        -0.03000000044703484,
+        0.4000000059604645
+      ]
+    },
+    &quot;criteria&quot;: {
+      &quot;min_pixels&quot;: 8,
+      &quot;min_valid_fraction&quot;: 0.85,
+      &quot;max_spread_m&quot;: 0.005
+    }
+  },
+  &quot;output&quot;: {
+    &quot;ok&quot;: true,
+    &quot;gaps&quot;: []
+  }
+}</pre></details><details><summary><small>+0.034 s</small><span class="tag">调用</span> inspect<small> · 12.59 ms</small></summary><pre>{
+  &quot;time&quot;: 1798471339.8736985,
+  &quot;kind&quot;: &quot;tool&quot;,
+  &quot;elapsed_ms&quot;: 12.593908999406267,
+  &quot;name&quot;: &quot;inspect&quot;,
+  &quot;version&quot;: &quot;1.0.0&quot;,
+  &quot;path&quot;: &quot;v1/0&quot;,
+  &quot;args&quot;: {
+    &quot;selector&quot;: {
+      &quot;lower&quot;: [
+        150,
+        0,
+        0
+      ],
+      &quot;upper&quot;: [
+        255,
+        100,
+        100
+      ]
+    },
+    &quot;criteria&quot;: {
+      &quot;min_pixels&quot;: 8,
+      &quot;min_valid_fraction&quot;: 0.85,
+      &quot;max_spread_m&quot;: 0.005
+    },
+    &quot;camera&quot;: &quot;alternate&quot;
+  },
+  &quot;output&quot;: {
+    &quot;measurement&quot;: {
+      &quot;camera&quot;: &quot;alternate&quot;,
+      &quot;frame_id&quot;: &quot;2d2621aa67ec4d1988b829b1f7f4448e&quot;,
+      &quot;time_s&quot;: 1798471339.8611853,
+      &quot;clock&quot;: &quot;host&quot;,
+      &quot;sync&quot;: &quot;synthetic&quot;,
+      &quot;calibration_version&quot;: &quot;44136fa355b3678a&quot;,
+      &quot;pixels&quot;: 48,
+      &quot;centroid_px&quot;: [
+        5.5,
+        4.5
+      ],
+      &quot;bbox_px&quot;: [
+        2,
+        2,
+        8,
+        6
+      ],
+      &quot;valid_pixels&quot;: 48,
+      &quot;valid_fraction&quot;: 1.0,
+      &quot;median_m&quot;: 0.4000000059604645,
+      &quot;spread_m&quot;: 0.0,
+      &quot;components&quot;: 1,
+      &quot;point_camera_m&quot;: [
+        -0.13000000193715097,
+        -0.03000000044703484,
+        0.4000000059604645
+      ],
+      &quot;gaps&quot;: [],
+      &quot;point_world_m&quot;: [
+        -0.13000000193715097,
+        -0.03000000044703484,
+        0.4000000059604645
+      ]
+    },
+    &quot;quality&quot;: {
+      &quot;ok&quot;: true,
+      &quot;gaps&quot;: []
+    },
+    &quot;gaps&quot;: []
+  },
+  &quot;skill&quot;: {
+    &quot;job_id&quot;: &quot;16e39338521e47ad88cbb4e5f3b0e46c&quot;,
+    &quot;path&quot;: &quot;v1/0&quot;,
+    &quot;name&quot;: &quot;inspect&quot;,
+    &quot;version&quot;: &quot;1.0.0&quot;,
+    &quot;status&quot;: &quot;VERIFIED&quot;,
+    &quot;gaps&quot;: [],
+    &quot;evidence&quot;: [
+      &quot;2d2621aa67ec4d1988b829b1f7f4448e&quot;
+    ]
+  }
+}</pre></details><details><summary><small>+0.042 s</small><span class="tag">验收</span> <small></small></summary><pre>{
+  &quot;time&quot;: 1798471339.8815613,
+  &quot;kind&quot;: &quot;verification&quot;,
+  &quot;rule&quot;: {
+    &quot;id&quot;: &quot;region_quality_v1&quot;,
+    &quot;criteria&quot;: {
+      &quot;min_pixels&quot;: 8,
+      &quot;min_valid_fraction&quot;: 0.85,
+      &quot;max_spread_m&quot;: 0.005
+    }
+  },
+  &quot;gaps&quot;: []
+}</pre></details><details><summary><small>+0.048 s</small><span class="tag">任务状态</span> SUCCEEDED<small></small></summary><pre>{
+  &quot;time&quot;: 1798471339.887505,
+  &quot;kind&quot;: &quot;result&quot;,
+  &quot;status&quot;: &quot;SUCCEEDED&quot;,
+  &quot;reason&quot;: &quot;验收条件已满足&quot;
+}</pre></details></section>
+</main></body></html>

@@ -1,0 +1,46 @@
+{
+  "workcell_id": "casia-piper-bench",
+  "platform": "piper",
+  "calibration": "calibration_results.json",
+  "kinematics_file": "piper_kinematics.json",
+  "motion_checks": {"enabled": true},
+  "feedback_monitor": {
+    "enabled": true,
+    "stable_samples": 3,
+    "max_age_s": 0.3,
+    "max_speed_rad_s": 0.02,
+    "joint_tol_rad": 0.008726646259971648,
+    "position_tol_m": 0.002,
+    "rotation_tol_rad": 0.017453292519943295,
+    "width_tol_m": 0.001,
+    "timeout_s": 10.0,
+    "poll_s": 0.01
+  },
+  "reference_frame": "left_base",
+  "devices": [
+    {
+      "id": "left",
+      "kind": "arm",
+      "driver": "piper",
+      "dof": 6,
+      "gripper": true,
+      "speed_percent": 30,
+      "effort_nm": 1.0
+    },
+    {
+      "id": "fixed",
+      "kind": "camera",
+      "driver": "realsense"
+    },
+    {
+      "id": "left_wrist",
+      "kind": "camera",
+      "driver": "orbbec",
+      "mounted_on": "left"
+    }
+  ],
+  "aliases": {
+    "operator": "left",
+    "gemini305": "left_wrist"
+  }
+}

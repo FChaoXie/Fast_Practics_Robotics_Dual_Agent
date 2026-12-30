@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="fpma-token" content="__TOKEN__">
+<meta name="fpma-instance" content="__INSTANCE__">
+<title>FPMA · 工位监控</title>
+<link rel="stylesheet" href="/app.css">
+<script defer src="/app.js"></script>
+</head>
+<body>
+<header><div class="bar wrap">
+  <div class="brand"><svg viewBox="0 0 32 32" width="32" height="32" aria-hidden="true"><path d="M4 4h25l-5 7H11v5h11l-5 7h-6v6H4Z" fill="#5ae0c0"/><path d="M25 17h5v12H16Z" fill="#dff7fa"/></svg> FPMA</div>
+  <h1>工位监控</h1>
+  <span id="station"></span>
+  <div class="spacer"></div>
+  <span id="connection" class="led">正在连接</span>
+  <time id="clock">--:--:--</time>
+  <button class="icon" id="fullscreen" title="切换全屏" aria-label="切换全屏"><svg viewBox="0 0 24 24"><path d="M8 4H4v4m12-4h4v4M4 16v4h4m8 0h4v-4"/></svg></button>
+</div></header>
+<main class="wrap">
+  <div id="error" role="alert" hidden></div>
+  <div class="jobbar">
+    <div class="brief">
+      <div class="eyebrow"><b id="status" class="tag">等待连接</b><span id="mode"></span><span id="job-id" class="mono"></span></div>
+      <h2 id="goal">正在读取任务记录</h2>
+      <button id="more" hidden>展开目标</button>
+    </div>
+    <div class="operations">
+      <select id="history" aria-label="选择任务"></select>
+      <button class="btn" id="pause" hidden>暂停调度</button>
+      <button class="btn primary" id="resume" hidden>继续执行</button>
+      <button class="btn danger" id="cancel" hidden>取消任务</button>
+    </div>
+  </div>
+  <div id="warning" role="status" hidden></div>
+  <div class="layout">
+    <div class="col">
+      <section class="card cameras">
+        <div class="head">
+          <h3><svg viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="m16 10 5-3v10l-5-3"/></svg>现场画面</h3>
+          <span id="cam-count" class="small"></span>
+          <span class="spacer"></span>
+          <span class="privacy"><svg viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg>仅本机预览 · 不发送给 R</span>
+        </div>
+        <div id="feeds"></div>
+      </section>
+      <section class="card">
+        <div class="head">
+          <h3><svg viewBox="0 0 24 24"><path d="M2 12h4l3-8 5 16 3-8h5"/></svg>机械臂反馈</h3>
+          <span class="spacer"></span><span class="small">基座系 · TCP 位置 / mm</span>
+        </div>
+        <div id="arms"></div>
+      </section>
+      <section class="card timeline">
+        <div class="head">
+          <h3><svg viewBox="0 0 24 24"><path d="M4 5h16M9 12h11M9 19h11M4 12h.1M4 19h.1"/></svg>执行记录</h3>
+          <span class="spacer"></span>
+          <div class="tabs" id="filters"><button data-id="events" class="active">全部</button><button data-id="tools">工具</button><button data-id="actions">动作回执</button><button data-id="issues">异常</button></div>
+        </div>
+        <div id="events" class="scroll"></div>
+      </section>
+    </div>
+    <aside class="col">
+      <section class="card" id="operator" hidden>
+        <div class="head"><h3>等待人工协助</h3></div>
+        <form id="reply"><p id="question"></p><textarea id="advice" maxlength="2000" rows="2" aria-label="人工建议" placeholder="输入现场信息或处理建议"></textarea>
+          <div class="row"><button type="button" id="retry">重新尝试</button><button type="button" id="extend">追加额度</button>
+          <span class="spacer"></span><button class="btn primary">提交建议</button></div>
+        </form>
+      </section>
+      <section class="card" id="progress">
+        <div class="head"><h3>任务进度</h3><span class="spacer"></span><span class="small" id="revision"></span></div>
+        <div class="stage"><div class="row"><span>当前步骤</span><b id="stepNo" class="mono"></b></div><strong id="current">—</strong><div id="taskNote"></div></div>
+        <div id="metrics"></div>
+        <div id="reminder" hidden><div class="row"><b>E 进度提醒</b><span class="spacer"></span><span id="severity"></span></div><p id="pace"></p><details><summary>查看完整提醒</summary><div id="instruction"></div></details></div>
+      </section>
+      <section class="card" id="plan">
+        <div class="head"><div class="tabs" id="views"><button class="active" data-id="steps">执行步骤</button><button data-id="outline">全局大纲</button><button data-id="criteria">验收条件</button></div></div>
+        <div id="steps" class="scroll"></div>
+      </section>
+    </aside>
+  </div>
+  <footer>暂停和取消在调度边界生效，无法中断已下发的运动。紧急情况请使用现场硬件急停。</footer>
+</main>
+<template id="cam-template">
+  <button type="button" class="feed">
+    <img alt="" hidden>
+    <span class="cam-label"><i></i><b></b></span>
+    <span class="expand"><svg viewBox="0 0 24 24"><path d="M5 10V5h5m4 0h5v5m0 4v5h-5m-4 0H5v-5"/></svg></span>
+    <span class="cam-empty"><svg viewBox="0 0 24 24"><path d="M9 5h6l2 3h3a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h3Z"/><circle cx="12" cy="14" r="3"/></svg><span></span></span>
+    <small></small>
+  </button>
+</template>
+<dialog id="zoom"><div class="row"><b></b><span class="spacer"></span><button class="icon" title="关闭" aria-label="关闭">×</button></div><img alt="放大画面"><p></p></dialog>
+<dialog id="confirm"><h3></h3><p></p><form method="dialog"><button class="btn" value="back">返回</button><button class="btn primary" value="ok">确认</button></form></dialog>
+<div id="notice" role="status" hidden></div>
+</body>
+</html>

@@ -1,0 +1,6 @@
+{
+  "goal":"测量一个红色区域的深度，单位为米",
+  "required_effects":["region_depth_statistics"],
+  "args":{"selector":{"lower":[150,0,0],"upper":[255,100,100]}},
+  "verification":{"id":"measured"}
+}

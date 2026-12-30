@@ -1,0 +1,12 @@
+{
+  "workcell_id":"sim-bench",
+  "platform":"sim",
+  "reference_frame":"left_base",
+  "devices":[
+    {"id":"left","kind":"arm","dof":6,"gripper":true},
+    {"id":"rear","kind":"arm","dof":7,"gripper":true},
+    {"id":"fixed","kind":"camera"},
+    {"id":"left_wrist","kind":"camera","mounted_on":"left"}
+  ],
+  "aliases":{"operator":"left","observer":"rear"}
+}

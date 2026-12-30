@@ -1,0 +1,11 @@
+{
+  "goal":"读取当前执行臂的关节位置及其末端在基座系下的姿态",
+  "steps":[
+    {"tool":"get_joints","as":"joints","roles":{"worker":{"kind":"arm"}},"args":{"arm":"$roles.worker"}},
+    {"tool":"get_end_pose","as":"pose","args":{"arm":"$joints.arm"}}
+  ],
+  "verification":{"id":"all","rules":[
+    {"id":"present","value":"$joints.q_rad"},
+    {"id":"present","value":"$pose.T_base_tcp"}
+  ]}
+}

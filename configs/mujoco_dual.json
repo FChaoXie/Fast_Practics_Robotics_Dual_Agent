@@ -1,0 +1,14 @@
+{
+  "workcell_id": "mj_dual",
+  "platform": "mujoco",
+  "gl": "egl",
+  "reference_frame": "left_base",
+  "aliases": {"operator":"left", "observer":"rear"},
+  "devices": [
+    {"id":"left","kind":"arm","model":"demo6","dof":6,"gripper":true},
+    {"id":"rear","kind":"arm","model":"demo7","dof":7,"gripper":true,"pos":[0,0.38,0]},
+    {"id":"fixed","kind":"camera","size":[320,240]},
+    {"id":"left_wrist","kind":"camera","mounted_on":"left","size":[320,240]},
+    {"id":"rear_wrist","kind":"camera","mounted_on":"rear","size":[320,240]}
+  ]
+}

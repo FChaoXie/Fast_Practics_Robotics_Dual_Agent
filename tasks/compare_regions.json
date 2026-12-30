@@ -1,0 +1,10 @@
+{
+  "goal":"在同一张图中计算由红色工件指向蓝色夹具的空间向量",
+  "steps":[
+    {"tool":"capture","as":"image","roles":{"eye":{"kind":"camera"}},"args":{"camera":"$roles.eye"}},
+    {"tool":"measure_assembly","as":"offset","args":{
+      "frame":"$image","part":{"lower":[150,0,0],"upper":[255,100,100]},
+      "target":{"lower":[0,0,150],"upper":[100,100,255]},"reference":"world"}}
+  ],
+  "verification":{"id":"present","value":"$offset.delta_m"}
+}

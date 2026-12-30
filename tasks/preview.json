@@ -1,0 +1,6 @@
+{
+  "goal":"给出面向红色区域的候选观察位姿",
+  "required_effects":["view_candidate"],
+  "args":{"selector":{"lower":[150,0,0],"upper":[255,100,100]}},
+  "verification":{"id":"view_candidate"}
+}

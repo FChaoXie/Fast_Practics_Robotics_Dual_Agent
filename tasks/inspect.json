@@ -1,0 +1,6 @@
+{
+  "goal":"采集一帧并统计画面深度",
+  "required_effects":["region_quality"],
+  "args":{"selector":{}},
+  "verification":{"id":"region_quality_v1"}
+}

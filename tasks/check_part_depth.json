@@ -1,0 +1,10 @@
+{
+  "id": "check_part_depth",
+  "goal": "检查红色工件的有效深度比例与分布",
+  "required_effects": ["region_quality"],
+  "args": {
+    "selector": {"lower": [150,0,0], "upper": [255,100,100]},
+    "criteria": {"min_pixels": 8, "min_valid_fraction": 0.85, "max_spread_m": 0.005}
+  },
+  "verification": {"id": "region_quality_v1", "criteria": {"min_pixels": 8, "min_valid_fraction": 0.85, "max_spread_m": 0.005}}
+}

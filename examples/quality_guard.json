@@ -1,0 +1,21 @@
+{
+  "goal": "仿真中先核实红色参考面的深度，满足要求后调节夹爪并复核开度",
+  "constraints": {
+    "quality_before_motion": {
+      "camera": "fixed",
+      "selector": {"lower": [150,0,0], "upper": [255,100,100]},
+      "criteria": {
+        "min_valid_pixels": 40,
+        "min_valid_fraction": 0.9,
+        "max_spread_m": 0.005,
+        "reference_m": 0.400,
+        "max_error_m": 0.001
+      }
+    }
+  },
+  "steps": [
+    {"tool": "set_gripper_width", "args": {"arm": "left", "width_m": 0.02}},
+    {"tool": "get_gripper_feedback", "as": "jaw", "args": {"arm":"left"}}
+  ],
+  "verification": {"id": "near", "value": "$jaw.width_m", "target": 0.02, "atol": 0.0005}
+}

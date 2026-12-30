@@ -1,0 +1,8 @@
+{
+  "workcell_id":"recorded-bench",
+  "platform":"replay",
+  "devices":[
+    {"id":"fixed","kind":"camera","samples":["missing_depth","normal"]},
+    {"id":"alternate","kind":"camera","samples":["normal"]}
+  ]
+}

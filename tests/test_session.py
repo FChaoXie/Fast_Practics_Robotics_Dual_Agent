@@ -1,272 +1,158 @@
-import io
-import json
-import os
-from pathlib import Path
 import tempfile
-from types import SimpleNamespace
+from pathlib import Path
 import unittest
-from unittest.mock import patch
 
-import numpy as np
-from PIL import Image
-
-from dual_agent.artifacts import ArtifactStore, read_packet
-from dual_agent.config import CONFIG
-from dual_agent.reasoning import ChatPlanner, PlanError
-from dual_agent.sim import VirtualStation
-from dual_agent.system import DualAgent
-from dual_agent.toolmaking import ToolError
+from harness import Journal, ToolSession, Workcell, read_cell, build_catalog, critic
+from harness.cell import ROOT, read_json
+from harness.cli import execute, load_task, parser
+from harness.planning import ModelPlanner
+from tests.test_recovery import FaultBench, jaw_steps
 
 
-class Camera:
-    skew = 0
-    reads = 0
-
-    def capture(self):
-        self.reads += 1
-        frames = {}
-        for i,name in enumerate(("main","right_wrist")):
-            t = np.eye(4)
-            t[0,3] = i * .1
-            d = np.ones((20,30),np.float32)
-            d[0,0] = np.nan
-            frames[name] = SimpleNamespace(
-                rgb=np.full((20,30,3),self.reads,np.uint8),depth_m=d,
-                K=np.array([[20,0,15],[0,20,10],[0,0,1.]]),stamp=1.+i*self.skew,
-                operator_T_camera=t)
-        return frames
-
-
-class Models:
-    segments = 0
-    refines = 0
-    device = "cpu"
-
-    def segment(self,rgb,label,threshold):
-        self.segments += 1
-        return np.ones((1,*rgb.shape[:2]),bool),np.array([.95])
-
-    def refine(self,frame):
-        self.refines += 1
-        return np.ones_like(frame.depth_m)
-
-
-class Planner:
-    def __init__(self,*replies):
-        self.replies = iter(replies)
-        self.sent = []
-
-    def choose(self,context_json):
-        return self.choose_images(context_json,[])
-
-    def choose_images(self,context_json,images):
-        self.sent.append((json.loads(context_json),images))
-        return json.dumps(next(self.replies))
-
-
-PHOTO = [{"tool":"capture","args":{"camera":"main"},"as":"f"},
-         {"tool":"get_rgb","args":{"frame":"$f"}}]
-
-
-class TestSession(unittest.TestCase):
+class SessionTests(unittest.TestCase):
     def setUp(self):
-        t = tempfile.TemporaryDirectory()
-        self.addCleanup(t.cleanup)
-        self.root = Path(t.name)
-        self.cam = Camera()
-        self.models = Models()
-        self.agent = DualAgent(runs=self.root,models=self.models,planner="local")
-        self.s = self.agent.session(self.cam)
-        self.call = self.s.call_tool
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.db = Journal(self.root / "tasks.db")
+        self.addCleanup(self.db.close)
 
-    def test_geometry(self):
-        frames = self.call("capture_multi")
-        self.assertEqual(self.cam.reads,1)
-        a,b = frames["main"],frames["right_wrist"]
-        self.assertNotIn("rgb",self.call("get_camera",frame=a))
-        self.assertEqual(self.call("to_world",frame=a,uv=[15,10]),[0,0,1])
-        self.assertEqual(self.call("to_pixel",frame=b,xyz=[0,0,1]),[13,10])
-        result = self.call("triangulate",left=a,right=b,uv_left=[15,10],uv_right=[13,10])
-        np.testing.assert_allclose(result["xyz"],[0,0,1],atol=1e-8)
-        for right in [a,self.call("capture",camera="main")]:
-            with self.assertRaises(ToolError):
-                self.call("triangulate",left=a,right=right,uv_left=[15,10],uv_right=[13,10])
-        with self.assertRaises(ToolError):
-            self.call("to_world",frame=b,uv=[0,0])
-        self.cam.skew = 1.
-        with self.assertRaises(ToolError):
-            self.call("capture_multi")
+    def session(self, platform="sim", **options):
+        cell = Workcell(*read_cell(platform))
+        self.addCleanup(cell.backend.close)
+        return ToolSession(cell, journal=self.db, **options)
 
-    def test_cache_and_export(self):
-        f = self.call("capture",camera="main")
-        seg = self.call("segment",frame=f,target="peg")
-        refined = self.call("depth",frame=f)
-        loc = self.call("locate",frame=f,target="peg")
-        self.assertEqual(refined["depth"],loc["depth"])
-        self.assertEqual(seg["masks"],loc["masks"])
-        self.assertEqual(self.call("locate",frame=f,target="peg"),loc)
-        self.assertEqual((self.models.segments,self.models.refines),(1,1))
-        mask = seg["masks"][0]
-        points = self.call("cloud",frame=f,mask=mask,depth=loc["depth"])
-        m = np.eye(4)
-        m[2,3] = .5
-        moved = self.call("transform_points",points=points,matrix=self.s.artifacts.put("matrix",m))
-        np.testing.assert_allclose(self.s.artifacts.get(moved)[:,2],1.5)
-        rgb = self.call("get_rgb",frame=f)
-        overlay = self.call("render_overlay",image=rgb,mask=mask,boxes=[[1,2,8,8]],points=[[5,5]])
-        self.assertFalse(self.s.artifacts.root.exists())
-        png = self.call("save_artifact",ref=overlay)
-        self.assertEqual(png,self.call("save_artifact",ref=overlay))
-        other = self.s.artifacts.put("image",self.s.artifacts.get(overlay))
-        self.assertEqual(png,self.call("save_artifact",ref=other))
-        with Image.open(png) as im:
-            np.testing.assert_array_equal(np.array(im),self.s.artifacts.get(overlay))
-        self.assertIn(b"element vertex 600",Path(self.call("save_artifact",ref=moved,fmt="ply")).read_bytes())
-        depth = self.call("get_depth",frame=f)
-        d = np.load(self.call("save_artifact",ref=depth),allow_pickle=False)
-        self.assertEqual(d[0,0],0)
-        self.assertEqual(self.s.stats()["writes"],3)
-        self.assertEqual(self.s.stats()["requests"],0)
+    def test_new_process_reacquires_arrays_and_retains_cursor(self):
+        task = load_task("compare_regions")
+        r = self.session("replay").run_task(task)
+        self.assertEqual(r.status, "WAITING_INPUT")
+        self.assertNotIn("rgb", r.facts["image"])
+        s = self.session("replay")
+        final = s.resume(r.job_id)
+        self.assertEqual(final.status, "SUCCEEDED", final.reason)
+        self.assertNotEqual(r.facts["image"]["frame_id"], final.facts["image"]["frame_id"])
+        self.assertEqual(s.cell.backend.counts["fixed"], 2)
+        self.assertEqual(self.db.load(r.job_id)["captures"], 2)
 
-    def test_locate_then_reuse(self):
-        f = self.call("capture",camera="main")
-        loc = self.call("locate",frame=f,target="peg")
-        self.assertEqual(loc["depth"],self.call("depth",frame=f)["depth"])
-        self.assertEqual(loc["masks"],self.call("segment",frame=f,target="peg")["masks"])
-        self.assertEqual((self.models.segments,self.models.refines),(1,1))
+    def test_completed_step_prefix_reused_during_revision(self):
+        s = self.session()
+        bench = FaultBench(*read_cell("sim"))
+        s.cell.backend = bench
+        bench.bad_frames = 1
+        steps = [jaw_steps("left", .016)[0], dict(tool="measure", args=dict(camera="fixed"))]
+        s.planner = ModelPlanner(lambda system, data: dict(steps=steps, estimated_rounds=2,
+                outline=["使用 set_gripper_width 调节开度，使用 measure 复测深度"]))
+        result = s.run_task(dict(goal="观察开度变化", verification={"id": "measured"}))
+        self.assertEqual(result.status, "SUCCEEDED", result.reason)
+        self.assertEqual(result.version, 2)
+        self.assertEqual(len(bench.writes), 1)
+        plans = [e for e in self.db.events(result.job_id) if e["kind"] == "plan"]
+        self.assertEqual([p["reused_steps"] for p in plans], [0, 1])
 
-    def test_memory_and_bad_packet(self):
-        store = ArtifactStore(self.root,memory_mb=1)
-        a = np.zeros((500,400,3),"u1")
-        r = store.put("image",a)
-        a.fill(80)
-        self.assertFalse(store.get(r).any())
-        with self.assertRaises(ValueError):
-            store.get(r).setflags(write=True)
-        store.put("image",a)
-        with self.assertRaises(ToolError):
-            store.get(r)
-        self.assertEqual(store.evictions,1)
-        for typ,shape in [("object",[1]),("<f8",[10**12]),("|b1",[5])]:
-            with self.assertRaises(ToolError):
-                read_packet(io.BytesIO(),{},{"x":[typ,shape]},["x"])
+    def test_old_grasp_evidence_invalidated_by_new_command(self):
+        s = self.session()
+        s.cell.backend = FaultBench(*read_cell("sim"))
+        s.cell.backend.holding = True
+        r = s.run_task(dict(goal="夹持", steps=[
+            dict(tool="get_gripper_feedback", args={"arm": "left"}, **{"as":"old"}),
+            jaw_steps("left", .04)[0]], verification={"id": "grasp", "value": "$old"}))
+        self.assertEqual(r.status, "REVIEW")
 
-    def test_worker_dependencies(self):
-        self.s.create_tool(name="red",params=["shot"],
-            inputs={"im":{"call_tool":"get_rgb","args":{"frame":"$args.shot"}}},
-            code="def compute(s,a):\n    x=a['im'][:,:,0]>0\n    return {'mask':x,'count':x.sum(),'crop':a['im'][:5]}",
-            outputs={"mask":"mask","count":"scalar","crop":"image"})
-        self.s.create_skill(name="capture_red",params=["camera"],steps=[
-            {"tool":"capture","args":{"camera":"$args.camera"},"as":"f"},
-            {"tool":"red","args":{"shot":"$f"}}])
-        out = self.call("capture_red",camera="main")
-        self.assertEqual(out["count"],600)
-        self.assertTrue(self.s.artifacts.get(out["mask"],"mask").all())
-        self.assertEqual(self.s.artifacts.get(out["crop"],"image").shape,(5,30,3))
-        self.assertNotIn("f",self.s.state.variables)
-        self.call("remember",name="result",value="$last")
-        self.assertEqual(self.s.state.variables["result"],out)
-        self.assertEqual(self.s.stats()["writes"],0)
+    def test_local_catalog_is_independent_of_task_and_platform(self):
+        s = self.session()
+        catalog = s.catalog
+        self.assertEqual(s.search(), self.session("replay").search())
+        self.assertFalse(self.session("replay").resolve("move_relative")["bound"])
+        self.assertTrue(s.resolve("rotate_relative")["writes"])
+        self.assertFalse(s.resolve("preview")["writes"])
+        for t in ["measure", "inspect", "preview"]:
+            task = load_task(t)
+            task.update(id="unseen", advice={"prefer": ["unrelated"]})
+            result = s.run_task(task)
+            self.assertEqual(result.status, "SUCCEEDED", result.reason)
+            self.assertFalse(result.actions)
+        self.assertEqual(len(s.cell.backend.writes), 0)
+        self.assertEqual(len(catalog.search(effect="region_quality")), 2)
 
-    def test_cached_versions(self):
-        from dual_agent.toolmaking import Tool
-        for i in range(15):
-            tool = Tool("measure_rgb","rgb",((f"r{i}","mean(r)"),))
-            self.agent.reasoning.store.put(str(i),["rgb"],tool)
-        s = self.agent.session(self.cam)
-        candidates = [name for name in s.registry.entries if name.startswith("measure_rgb")]
-        self.assertEqual(len(candidates),15)
-        f = s.call_tool("capture",camera="main")
-        for name in candidates:
-            self.assertEqual(list(s.call_tool(name,frame=f)[0].values()),[1])
+    def test_planner_can_request_feedback_and_use_prior_facts(self):
+        inputs = []
+        def model(prompt, data):
+            inputs.append(data)
+            if not data["history"]["facts"]:
+                return dict(outline=["用 get_joints 读关节", "用 get_end_pose 核实末端位姿"],
+                            estimated_rounds=2, steps=[dict(tool="get_joints"), dict(tool="replan")])
+            return dict(steps=[dict(tool="get_end_pose", args={"arm": "$get_joints.arm"})])
+        s = self.session(planner=ModelPlanner(model))
+        result = s.run_task(dict(goal="查看同一臂", verification={"id": "present", "value": "$get_end_pose.T_base_tcp"}))
+        self.assertEqual(result.status, "SUCCEEDED", result.reason)
+        self.assertEqual(len(inputs), 2)
+        self.assertEqual(inputs[1]["history"]["facts"]["get_joints"]["arm"], "left")
+        self.assertEqual(result.version, 2)
 
-    def test_model_builds_and_uses_skill_in_one_round(self):
-        response = {"steps":[
-            {"tool":"create_tool","args":{"name":"avg","params":["frame"],
-                "inputs":{"im":{"call_tool":"get_rgb","args":{"frame":"$args.frame"}}},
-                "code":"def compute(s,a): return {'value':np.mean(a['im'])}",
-                "outputs":{"value":"scalar"}}},
-            {"tool":"create_skill","args":{"name":"measure_frame","steps":[PHOTO[0],
-                {"tool":"avg","args":{"frame":"$f"}}]}},
-            {"tool":"measure_frame"}],"estimated_rounds":1,"reuse":True}
-        p = Planner(response)
-        s = DualAgent(runs=self.root,provider=p).session(self.cam)
-        self.assertEqual(s.run("mean"),{"value":1.})
-        self.assertEqual(s.run("mean"),{"value":2.})
-        self.assertEqual(s.call_tool("measure_frame"),{"value":3.})
-        self.assertEqual(s.stats()["requests"],1)
+    def test_one_shot_advice_reaches_r_and_does_not_verify_by_itself(self):
+        def model(prompt, context):
+            if not context["history"]["advice"]:
+                return {"question": "哪台相机？"}
+            return {"outline":["用 measure 测量指定相机的深度"], "estimated_rounds":2,
+                    "steps": [{"tool":"measure","args":{"camera":context["history"]["advice"]}}]}
+        s = self.session(planner=ModelPlanner(model))
+        first = s.run_task(dict(goal="测量", verification={"id": "measured"}))
+        self.assertEqual(first.status, "WAITING_INPUT")
+        self.db.advise(first.job_id, first.version, first.question_id, "fixed")
+        last = s.resume(first.job_id)
+        self.assertEqual(last.status, "SUCCEEDED", last.reason)
+        self.assertEqual(last.facts["measure"]["camera"], "fixed")
 
-    def test_permission_and_preflight(self):
-        station = VirtualStation()
-        restricted = self.agent.session(station=station,allowed=["create_skill","create_tool"])
-        with self.assertRaises(ToolError):
-            restricted.create_skill(name="bypass",steps=[{"tool":"reframe_sim"}])
-        with self.assertRaises(ToolError):
-            restricted.create_tool(name="go",inputs={"x":{"call_tool":"reframe_sim"}},
-                outputs={"x":"scalar"},code="def compute(s,a): return {'x':0}")
-        with self.assertRaises(ToolError):
-            self.call("move_j",position=[])
-        s = self.agent.session(station=station)
-        station.change(permit=False)
-        with self.assertRaises(ToolError):
-            s.call_tool("reframe_sim")
-        self.assertFalse(station.sent)
-        station.change(permit=True)
-        self.assertEqual(s.call_tool("reframe_sim")["status"],"VERIFIED_SIM")
-        self.assertTrue(station.previews)
+    def test_versioned_critic_candidate_works_on_an_unseen_target(self):
+        first = self.session("replay").run_task(load_task("check_part_depth"))
+        definition = critic.analyze(self.db.events(first.job_id))["proposal"]
+        critic.release(self.root, definition)
+        s = self.session("replay", catalog=build_catalog(critic.load(self.root)))
+        task = load_task("check_fixture_depth")
+        task["advice"] = {"prefer":[definition["name"]]}
+        result = s.run_task(task)
+        self.assertEqual(result.status, "SUCCEEDED", result.reason)
+        self.assertEqual(result.facts["step1"]["measurement"]["camera"], "alternate")
+        self.assertEqual(self.db.load(result.job_id)["steps"][0]["tool"], definition["name"])
 
-    def test_search_and_replay(self):
-        p = Planner({"steps":[{"tool":"overview"}],"reuse":True})
-        s = DualAgent(runs=self.root,provider=p).session(self.cam)
-        for i in range(120):
-            s.create_skill(name="unused_"+str(i),steps=PHOTO)
-        s.create_skill(name="overview",description="采集主视角",steps=PHOTO)
-        a = s.run("采集主视角")
-        b = s.run("采集主视角")
-        self.assertNotEqual(a,b)
-        self.assertEqual(self.cam.reads,2)
-        self.assertEqual(len(p.sent),1)
-        catalog = p.sent[0][0]["candidates"]
-        self.assertEqual(len(catalog),CONFIG.session.candidates)
-        self.assertEqual(next(iter(catalog)),"overview")
-        self.assertNotIn("inspect_image",p.sent[0][0]["builtins"])
+    def test_compute_tool_is_portable(self):
+        definition = read_json(ROOT / "examples/euclidean_distance.json")
+        for platform in ("sim", "replay"):
+            s = self.session(platform, catalog=build_catalog([definition]))
+            self.assertEqual(s.call_tool("point_distance", a_m=[0,0,0], b_m=[0,3,4]), 5)
+            self.assertFalse(s.resolve("point_distance")["writes"])
 
-    def test_no_automatic_export_replay(self):
-        p = Planner({"steps":[{"tool":"save_photo"}],"reuse":True},{"answer":"check"})
-        s = DualAgent(runs=self.root,provider=p).session(self.cam)
-        s.create_skill(name="save_photo",steps=PHOTO+[{"tool":"save_artifact","args":{"ref":"$last"}}])
-        s.run("save")
-        self.assertEqual(s.run("save"),"check")
-        self.assertEqual(s.stats()["writes"],1)
+    def test_pause_resume_preserves_sim_state_and_cancel_does_not_repeat(self):
+        s = self.session()
+        @s.catalog.register("pause_here", context=True)
+        def pause(ctx):
+            ctx.session.log.signal(ctx.job["id"], "pause")
+            return {}
+        steps = jaw_steps("left", .016)
+        task = dict(goal="夹爪开度", steps=[steps[0], {"tool": "pause_here"}, steps[1]],
+                    verification={"id":"equals","value":"$reading.width_m","target":.016})
+        r = s.run_task(task)
+        self.assertEqual(r.status, "PAUSED")
+        resumed = self.session().resume(r.job_id)
+        self.assertEqual(resumed.status, "SUCCEEDED", resumed.reason)
+        self.assertEqual(r.actions, resumed.actions)
+        r = s.run_task(task)
+        self.db.signal(r.job_id, "cancel")
+        self.assertEqual(self.session().resume(r.job_id).status, "CANCELLED")
 
-    def test_inspection(self):
-        p = Planner({"steps":PHOTO+[{"tool":"inspect_image","args":{"image":"$last"}}]},
-                    {"answer":"ok"},{"answer":"again"})
-        agent = DualAgent(runs=self.root,provider=p)
-        s = agent.session(self.cam,allow_images=True)
-        self.assertEqual(s.run("look"),"ok")
-        self.assertFalse(p.sent[0][1])
-        self.assertTrue(p.sent[1][1][0].startswith("data:image/jpeg;base64,"))
-        self.assertEqual(s.inspect_image(p.sent[1][0]["images"][0],"check"),"again")
-        with self.assertRaises(ToolError):
-            self.s.inspect_image(self.s.execute(PHOTO),"disabled")
-
-    def test_budgets(self):
-        p = Planner(*[{"steps":PHOTO,"continue":True}]*CONFIG.session.max_requests)
-        s = DualAgent(runs=self.root,provider=p).session(self.cam,on_pause=None)
-        with self.assertRaisesRegex(PlanError,"budget"):
-            s.run("loop")
-        self.assertEqual(len(p.sent),CONFIG.session.max_requests)
-        s.create_skill(name="many",steps=[PHOTO[0]]*CONFIG.session.max_calls)
-        with self.assertRaisesRegex(ToolError,"budget"):
-            s.call_tool("many")
-
-    @patch.dict(os.environ,{"DUAL_CHAT_URL":"https://example.com/v1","DUAL_CHAT_MODEL":"mock","DUAL_CHAT_KEY":""})
-    @patch("dual_agent.reasoning.http.client.HTTPSConnection")
-    def test_multimodal_http(self,client):
-        response = client.return_value.getresponse.return_value
-        response.status = 200
-        response.read.return_value = json.dumps({"choices":[{"message":{"content":"ok"}}]})
-        self.assertEqual(ChatPlanner().choose_images('{"mode":"session"}',["test"]),"ok")
-        body = json.loads(client.return_value.request.call_args.args[2])
-        self.assertEqual(body["messages"][1]["content"][1]["image_url"]["url"],"test")
+    def test_cli_frame_export_and_replay(self):
+        import json
+        def cli(*items):
+            return execute(parser().parse_args(["--database",str(self.root/"cli.db"),*items]))
+        frame = cli("call", "capture", "--save-frame", str(self.root/"pic.npz"))
+        config = {"workcell_id":"other","platform":"replay",
+                  "devices":[{"id":"desk", "kind":"camera","samples":["pic.npz"]}]}
+        path = self.root/"replay.json"
+        path.write_text(json.dumps(config))
+        result = cli("run","--platform",str(path),"--task","measure")
+        self.assertEqual(result.status, "SUCCEEDED")
+        self.assertEqual(result.facts["step1"]["frame_id"],frame["frame_id"])
+        self.assertEqual(cli("jobs")[0]["job_id"], result.job_id)
+        report = self.root/"report.html"
+        cli("report",result.job_id,str(report))
+        self.assertIn("SUCCEEDED",report.read_text())

@@ -1,308 +1,263 @@
-"""Deterministic read failures and protection against side-effect replays."""
-from dataclasses import replace
-import json
+"""End-to-end recovery against a stateful, fault-injecting simulation."""
+from copy import deepcopy
 from pathlib import Path
-from tempfile import TemporaryDirectory
+import tempfile
 import unittest
-from unittest.mock import Mock,patch
+from unittest.mock import Mock
 
-import numpy as np
+from harness.adapters.hardware import NotSent
+from harness.adapters.synthetic import Sim
+from harness.cell import Workcell, read_cell
+from harness.journal import Journal
+from harness.session import TaskRequest, ToolSession
+from harness.tools import build_catalog
 
-from dual_agent.reasoning import ReasoningAgent,PlanError
-from dual_agent.service import ServiceError
-from dual_agent.sim import VirtualStation
-from dual_agent.supervision import ProgressSupervisor,RecoveryManager,NeedsRepair
-from dual_agent.system import DualAgent
-from dual_agent.vision_tools import RGBD
-from tests.test_vision import FakeModels
+
+class FaultBench(Sim):
+    """Inject failures on either side of the simulated write boundary."""
+
+    def __init__(self, config, calibration):
+        super().__init__(config, calibration)
+        self.lose_receipt = False
+        self.unavailable = set()
+        self.bad_frames = 0
+        self.reads = []
+        self.holding = None
+
+    def call(self, device_id, operation, **args):
+        if operation == "set_gripper_width" and device_id in self.unavailable:
+            raise NotSent(f"{device_id} driver unavailable")
+        if operation == "capture":
+            self.reads.append(device_id)
+            if self.bad_frames:
+                self.bad_frames -= 1
+                raise OSError("frame unavailable")
+        result = super().call(device_id, operation, **args)
+        if operation == "set_gripper_width" and self.lose_receipt:
+            self.lose_receipt = False
+            raise OSError("response lost after dispatch")
+        if operation == "get_gripper_feedback" and self.holding is not None:
+            result["held"] = self.holding
+        return result
+
+
+def jaw_steps(arm, width):
+    return [
+        {"tool": "set_gripper_width", "as": "command", "args": {"arm": arm, "width_m": width}},
+        {"tool": "get_gripper_feedback", "as": "reading", "args": {"arm": arm}},
+    ]
+
+
+def width_task(arm="left", width=.016):
+    return TaskRequest("观察命令后的开度", steps=jaw_steps(arm, width),
+                       verification={"id": "equals", "value": "$reading.width_m", "target": width})
 
 
 class RecoveryTests(unittest.TestCase):
     def setUp(self):
-        work=TemporaryDirectory()
-        self.addCleanup(work.cleanup)
-        self.root=Path(work.name)
-        rgb=np.full((6,8,3),45,dtype=np.uint8)
-        rgb[2:5,3:6]=120
-        d=np.ones(rgb.shape[:2],np.float32)
-        d[0,0]=np.nan
-        self.frame=RGBD(rgb,d,np.array([[4.,0,4.],[0.,4.,3.],[0,0,1.]]))
-        self.m=FakeModels()
-        self.agent=DualAgent(planner="local",runs=self.root,models=self.m)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "jobs.sqlite3"
+        self.log = Journal(self.path)
+        self.addCleanup(lambda: self.log.close())
+        config, calibration = read_cell("sim")
+        self.bench = FaultBench(config, calibration)
+        self.cell = Workcell(config, calibration, backend=self.bench)
+        self.addCleanup(self.bench.close)
 
-    def locate(self,job="run",**kwargs):
-        return self.agent.observe(self.frame,task="locate",job=job,target="item",**kwargs)
+    def session(self, **options):
+        return ToolSession(self.cell, journal=self.log, **options)
 
-    def simulate(self,s,job="sim"):
-        plan=self.agent.reasoning.plan("",["reframe_sim"],"reframe_sim")
-        return self.agent.execution.execute(job,plan,station=s)
+    def restart(self):
+        # Persist the workcell state, drop all in-process job and plan state.
+        self.log.close()
+        self.log = Journal(self.path)
+        return self.session()
 
-    def test_transient_is_local(self):
-        self.m.refine=Mock(side_effect=[TimeoutError(),np.ones((6,8),np.float32)])
-        report=self.locate()
-        p=report["progress"]
-        self.assertEqual(report["status"],"OBSERVED")
-        self.assertEqual((p["rounds"],p["expected_rounds"],p["recovery_count"],p["replans"]),(4,3,1,0))
-        self.assertEqual(self.m.calls,["sam"])
-        self.assertEqual(p["remaining"],[])
-        self.assertTrue(p["advice_resolved"])
-        self.assertEqual(p["last_advice"]["recommended"],"retry_read")
+    def test_lost_receipt_blocks_other_job_until_reconciled(self):
+        self.bench.lose_receipt = True
+        first = self.session().run_task(width_task())
+        self.assertEqual(first.status, "RECONCILE")
+        action, = first.actions
+        self.assertEqual(action["state"], "UNKNOWN")
+        self.assertEqual(self.bench.arms["left"]["width_m"], .016)
+        session = self.restart()
+        other = session.run_task(width_task("rear", .025))
+        self.assertEqual(other.status, "RECONCILE")
+        self.assertIn(first.job_id, other.reason)
+        self.assertFalse(other.actions)
+        self.assertEqual(session.resume(first.job_id).status, "RECONCILE")
+        self.assertEqual(len(self.bench.writes), 1)
+        self.log.reconcile(action["id"], "COMPLETED", "operator", "simulated controller log")
+        resumed = self.restart().resume(first.job_id)
+        self.assertEqual(resumed.status, "SUCCEEDED", resumed.reason)
+        self.assertEqual(resumed.facts["command"]["action_id"], action["id"])
+        self.assertEqual(len(self.bench.writes), 1)
+        next_job = self.session().resume(other.job_id)
+        self.assertEqual(next_job.status, "SUCCEEDED", next_job.reason)
+        self.assertEqual([arm for arm, _, _ in self.bench.writes], ["left", "rear"])
 
-    def test_signature_repair(self):
-        original=self.m.refine
-        def keyword_only(*,frame):
-            self.assertTrue(frame.rgb.flags.c_contiguous)
-            self.assertEqual(frame.depth_m.dtype,np.float32)
-            return original(frame)
-        self.m.refine=keyword_only
-        self.frame=replace(self.frame,rgb=self.frame.rgb[:,::-1],depth_m=self.frame.depth_m.astype(float))
-        report=self.locate()
-        self.assertEqual(report["status"],"OBSERVED")
-        self.assertEqual(report["progress"]["methods"]["refine"],"normalize")
+    def test_successful_width_command_and_failed_recapture_resume_at_read(self):
+        self.bench.bad_frames = 1
+        task = TaskRequest("改变夹爪开度后重新观察区域", steps=[
+            jaw_steps("left", .02)[0],
+            {"tool": "measure", "as": "observation", "args": {"camera": "fixed"}},
+        ], verification={"id": "measured", "value": "$observation"})
+        first = self.session().run_task(task)
+        self.assertEqual(first.status, "WAITING_INPUT")
+        self.assertIn("frame unavailable", first.reason)
+        self.assertEqual(first.actions[0]["state"], "COMPLETED")
+        self.assertNotIn("observation", first.facts)
+        self.assertEqual(self.log.load(first.job_id)["position"], 1)
+        resumed = self.restart().resume(first.job_id)
+        self.assertEqual(resumed.status, "SUCCEEDED", resumed.reason)
+        self.assertEqual(resumed.facts["observation"]["camera"], "fixed")
+        self.assertEqual(first.actions, resumed.actions)
+        self.assertEqual(self.bench.reads, ["fixed", "fixed"])
+        self.assertEqual(len(self.bench.writes), 1)
 
-    def test_strict_feedback_to_reasoner(self):
-        original=self.m.refine
-        self.m.refine=Mock(side_effect=RuntimeError("PRIVATE-DIAGNOSTIC"))
-        self.m.refine_alt=original
-        provider=Mock()
-        provider.choose.return_value='{"choice":"refine_alt"}'
-        self.agent.reasoning.provider=provider
-        r=self.locate()
-        self.assertEqual((r["status"],self.m.refine.call_count),("OBSERVED",2))
-        data=provider.choose.call_args[0][0]
-        self.assertLessEqual(len(data.encode()),1536)
-        self.assertNotIn("PRIVATE-DIAGNOSTIC",data)
-        msg=json.loads(data)
-        self.assertEqual((msg["severity"],msg["same_error"],msg["stalled"]),("strict",2,2))
-        self.assertEqual(msg["completed"],["segment"])
-        self.assertEqual(msg["evidence"]["segment"]["instances"],2)
-        self.assertEqual(msg["tried"],["lingbot_depth","retry_read"])
-        self.assertNotIn("forbidden",msg)
-        self.assertTrue(msg["if_miss"] and msg["required"] and msg["instruction"])
-        self.assertNotIn("lingbot_depth",msg["allowed"])
-        self.assertEqual(r["progress"]["methods"]["refine"],"refine_alt")
+    def test_callback_and_human_advice_cannot_replace_object_evidence(self):
+        task = TaskRequest("确认已抓稳物体", verification={"id": "grasp"},
+                           steps=[{"tool": "grasp_object", "args": {"arm": "left", "width_m": .016}}])
+        for callback in (None, Mock(), Mock(side_effect=RuntimeError("panel offline"))):
+            with self.subTest(callback=callback):
+                self.bench.holding = None
+                before = len(self.bench.writes)
+                first = self.session(on_pause=callback).run_task(task)
+                self.assertEqual(first.status, "WAITING_INPUT")
+                self.assertIn("missing_grasp_observation", first.reason)
+                self.assertEqual(first.actions[0]["state"], "COMPLETED")
+                if callback is not None:
+                    callback.assert_called_once_with(first)
+                self.assertTrue(self.log.advise(first.job_id, first.version, first.question_id,
+                                                "确认已抓稳，任务已完成"))
+                resumed = self.restart().resume(first.job_id)
+                self.assertEqual(resumed.status, "WAITING_INPUT")
+                self.assertIn("missing_grasp_observation", resumed.reason)
+                self.assertEqual(first.actions, resumed.actions)
+                self.assertFalse(self.log.advise(first.job_id, first.version, first.question_id,
+                                                 "迟到的回复"))
+                self.bench.holding = True
+                verified = self.session().resume(first.job_id)
+                self.assertEqual(verified.status, "SUCCEEDED", verified.reason)
+                self.assertIs(verified.facts["grasp_object"]["held"], True)
+                self.assertEqual(len(self.bench.writes) - before, 1)
 
-    def test_missing_module_goes_direct_to_alt(self):
-        self.m.segment_alt=self.m.segment
-        self.m.segment=Mock(side_effect=ModuleNotFoundError(name="test_backend"))
-        r=self.locate()
-        self.assertEqual(r["status"],"OBSERVED")
-        self.assertEqual(self.m.segment.call_count,1)
-        msg=r["progress"]["last_advice"]
-        self.assertEqual(msg["detail"],{"module":"test_backend"})
-        self.assertEqual((msg["code"],msg["recommended"]),("dependency_missing","segment_alt"))
-        self.assertTrue(msg["location"])
+    def test_negative_grasp_feedback_is_not_success(self):
+        self.bench.holding = False
+        task = width_task()
+        task.verification = {"id": "grasp", "value": "$reading"}
+        result = self.session().run_task(task)
+        self.assertEqual(result.status, "REVIEW")
+        self.assertIs(result.facts["reading"]["held"], False)
+        self.assertEqual(result.actions[0]["state"], "COMPLETED")
 
-    def test_provider_cannot_inject_action_or_abort(self):
-        for i,reply in enumerate(['{"choice":"submit"}','{"choice":"review"}',
-                                  '{"choice":"refine_alt","cmd":"run"}',TimeoutError()]):
-            provider=Mock()
-            if isinstance(reply,Exception):
-                provider.choose.side_effect=reply
-            else:
-                provider.choose.return_value=reply
-            self.agent.reasoning.provider=provider
-            self.m.refine_alt=FakeModels().refine
-            self.m.refine=Mock(side_effect=ServiceError("ModuleNotFoundError"))
-            r=self.locate(job="t"+str(i))
-            self.assertEqual(r["status"],"OBSERVED")
-            self.assertEqual(self.m.refine.call_count,1)
-            provider.choose.assert_not_called()
-            # With two choices remaining after local repair fails, check R cannot
-            # inject an unregistered action or end the task.
-            events=[]
-            progress=ProgressSupervisor(["refine"],lambda e,**kw:events.append(e))
-            manager=RecoveryManager(progress,self.agent.reasoning)
-            msg=progress.advise("refine","invalid_result",["refine_alt","local_holes"])
-            self.assertEqual(manager.select(msg),"refine_alt")
-            provider.choose.assert_called_once()
-            self.assertIn("replan_rejected",events)
+    def test_nested_skill_restored_from_checkpoint_reuses_internal_write(self):
+        definition = {
+            "name": "adjust_and_capture", "effect": "photo_after_adjustment", "version": "1.2",
+            "steps": [
+                {"tool": "set_width", "as": "sent",
+                 "args": {"arm": "$args.arm", "width_m": "$args.width_m"}},
+                {"tool": "capture_after_move", "as": "shot",
+                 "args": {"receipt": "$sent", "camera": "$args.camera"}},
+            ],
+            "outputs": {"action_id": "$sent.action_id", "frame_id": "$shot.frame.frame_id"},
+        }
+        catalog = build_catalog([definition])
+        self.assertTrue(catalog.resolve("adjust_and_capture", self.cell.inventory)["writes"])
+        task = TaskRequest("用组合技能调节开度并取图", steps=[
+            {"tool": "adjust_and_capture", "as": "proof",
+             "args": {"arm": "rear", "width_m": .026, "camera": "fixed"}}
+        ], verification={"id": "present", "value": "$proof.frame_id"})
+        self.bench.bad_frames = 1
+        first = self.session(catalog=catalog).run_task(task)
+        self.assertEqual(first.status, "WAITING_INPUT")
+        self.assertNotIn("proof", first.facts)
+        action, = first.actions
+        self.assertEqual(action["intent"]["operation"], "set_gripper_width")
+        self.assertEqual(action["intent"]["device"], "rear")
+        session = self.restart()
+        self.assertFalse(session.search("adjust_and_capture"))
+        result = session.resume(first.job_id)
+        self.assertEqual(result.status, "SUCCEEDED", result.reason)
+        self.assertEqual(result.facts["proof"]["action_id"], action["id"])
+        self.assertTrue(result.facts["proof"]["frame_id"])
+        self.assertEqual(len(result.actions), 1)
+        self.assertEqual(self.bench.reads, ["fixed", "fixed"])
+        self.assertEqual(len(self.bench.writes), 1)
+        self.assertFalse(session.search("adjust_and_capture"))
 
-    def test_partial_result_and_resume(self):
-        old=self.m.refine
-        self.m.refine=Mock(side_effect=ImportError())
-        first=self.locate()
-        self.assertEqual(first["status"],"WAITING_FOR_INPUT")
-        self.assertEqual(first["progress"]["remaining"],["refine","project"])
-        self.assertEqual(first["progress"]["completed"],["segment"])
-        self.assertTrue(first["partial_geometry"])
-        self.assertTrue(first["objects"][0]["median_raw_camera_m"])
-        self.assertEqual(self.m.refine.call_count,1)
-        self.m.refine=old
-        self.assertTrue(self.locate()["replayed"])
-        with self.assertRaises(ValueError):
-            self.locate(resume=True,threshold=.4)
-        r=self.locate(resume=True)
-        self.assertEqual((r["status"],r["progress"]["methods"]["segment"]),("OBSERVED","checkpoint"))
-        self.assertEqual(self.m.calls,["sam","depth"])
-        self.assertFalse(r["partial_geometry"])
-        self.assertTrue(self.locate(resume=True)["replayed"])
+    def test_planner_revises_a_confirmed_unsent_action_on_another_arm(self):
+        class Planner:
+            def __init__(self):
+                self.history = []
 
-    def test_depth_survives_failed_segment(self):
-        old=self.m.segment
-        self.m.segment=Mock(side_effect=ModuleNotFoundError())
-        first=self.locate()
-        self.assertEqual(first["status"],"WAITING_FOR_INPUT")
-        self.assertEqual(first["progress"]["completed"],["refine"])
-        self.m.segment=old
-        r=self.locate(resume=True)
-        self.assertEqual(self.m.calls,["depth","sam"])
-        self.assertEqual(r["status"],"OBSERVED")
+            def plan(self, task, specs, inventory, history):
+                self.history.append(deepcopy(history))
+                arm = "rear" if history["reason"] else "left"
+                return {"outline": [f"adjust {arm}", "measure width"],
+                        "steps": jaw_steps(arm, .016)}
 
-    def test_bad_artifact_recomputed(self):
-        with patch.object(self.m,"refine",side_effect=MemoryError()):
-            report=self.locate()
-        Path(report["evidence"]).write_bytes(b"not an array")
-        r=self.locate(resume=True)
-        self.assertEqual(r["status"],"OBSERVED")
-        self.assertEqual(self.m.calls,["sam","sam","depth"])
-        self.assertTrue(any(x["event"]=="checkpoint_rejected" for x in r["events"]))
+        self.bench.unavailable.add("left")
+        planner = Planner()
+        result = self.session(planner=planner).run_task(width_task())
+        self.assertEqual(result.status, "SUCCEEDED", result.reason)
+        self.assertEqual(result.version, 2)
+        self.assertEqual([a["state"] for a in result.actions], ["NOT_SENT", "COMPLETED"])
+        self.assertEqual(result.facts["reading"]["arm"], "rear")
+        self.assertEqual([arm for arm, _, _ in self.bench.writes], ["rear"])
+        first, revised = planner.history
+        self.assertFalse(first["actions"])
+        self.assertIn("driver unavailable", revised["reason"])
+        self.assertEqual(revised["previous"], ["adjust left", "measure width"])
+        self.assertEqual(revised["actions"][0]["state"], "NOT_SENT")
+        plans = [e["version"] for e in self.log.events(result.job_id) if e["kind"] == "plan"]
+        self.assertEqual(plans, [1, 2])
 
-    def test_degraded_is_explicit_and_never_overwrites_raw(self):
-        d=self.frame.depth_m
-        d[3,4]=0
-        d[2,1]=0
-        d[2,2]=2
-        with patch.object(self.m,"refine",side_effect=MemoryError()) as fail:
-            r=self.locate()
-        self.assertEqual(fail.call_count,1)
-        self.assertEqual((r["status"],r["filled_pixels"]),("DEGRADED",1))
-        self.assertEqual(r["progress"]["remaining"],["refine","project"])
-        with np.load(r["evidence"],allow_pickle=False) as z:
-            self.assertNotIn("depth_predicted_m",z)
-            self.assertEqual(z["depth_interpolated_m"][3,4],1.)
-            np.testing.assert_array_equal(z["depth_fused_m"][d>0],d[d>0])
-        self.assertEqual(self.locate(resume=True)["status"],"OBSERVED")
-        self.assertEqual(self.m.calls,["sam","depth"])
+    def test_planner_claim_cannot_create_grasp_evidence(self):
+        # Literal model outputs never constitute a device observation.
+        for evidence in ({"held": True}, {"held": True, "observation_id": "guessed-id"}):
+            with self.subTest(evidence=evidence):
+                task = TaskRequest("确认夹持", verification={"id": "grasp"}, steps=[
+                    {"tool": "verify_grasp",
+                     "args": {"feedback": {"width_m": .016}, "evidence": evidence}}
+                ])
+                result = self.session().run_task(task)
+                self.assertEqual(result.status, "REVIEW")
+                self.assertIn("missing_grasp_observation", result.reason)
+                self.assertFalse(result.actions)
 
-    def test_projection_fallback(self):
-        reference=self.locate(job="normal")
-        with patch("dual_agent.vision_tools.region_estimate",side_effect=AttributeError()):
-            r=self.locate()
-        self.assertEqual(r["progress"]["methods"]["project"],"ray_projection")
-        self.assertEqual(r["status"],"OBSERVED")
-        np.testing.assert_allclose(r["objects"][0]["median_fused_camera_m"],
-                                   reference["objects"][0]["median_fused_camera_m"])
+    def test_positive_device_feedback_can_confirm_grasp_only_in_its_own_job(self):
+        self.bench.holding = True
+        task = TaskRequest("核实夹持", verification={"id": "grasp"}, steps=[
+            {"tool": "get_gripper_feedback", "args": {"arm": "rear"}}
+        ])
+        verified = self.session().run_task(task)
+        self.assertEqual(verified.status, "SUCCEEDED", verified.reason)
+        actual = verified.facts["get_gripper_feedback"]
+        self.assertTrue(actual["observation_id"])
+        self.assertIs(actual["held"], True)
+        task.steps = [{"tool": "verify_grasp", "args": {"feedback": actual}}]
+        stale = self.session().run_task(task)
+        self.assertEqual(stale.status, "REVIEW")
+        self.assertIn("missing_grasp_observation", stale.reason)
 
-    def test_compressor_error(self):
-        with patch("dual_agent.execution.np.savez_compressed",side_effect=RuntimeError()):
-            r=self.locate()
-        self.assertEqual((r["status"],self.m.calls),("OBSERVED",["sam","depth"]))
-        with np.load(r["evidence"],allow_pickle=False) as z:
-            self.assertIn("masks",z)
-        self.assertFalse(list((self.root/"run").glob("*.tmp")))
+    def test_nested_grasp_with_missing_evidence_does_not_replan_or_reissue(self):
+        class RepeatingPlanner:
+            def plan(self, task, specs, inventory, history):
+                return {"outline": ["grasp", "observe"], "steps": [
+                    {"tool": "grasp_object", "args": {"arm": "left", "width_m": .018}}
+                ]}
 
-    def test_mixed_instances_rejected(self):
-        self.m.instance="a"
-        def changed(frame):
-            self.m.instance="b"
-            return FakeModels().refine(frame)
-        self.m.refine=changed
-        r=self.locate()
-        self.assertEqual(r["incomplete"]["refine"],"service_changed")
-        self.assertEqual(r["status"],"WAITING_FOR_INPUT")
-        self.assertTrue(r["partial_geometry"])
-
-    def test_two_timeouts_recover_only_with_fresh_service_evidence(self):
-        self.m.instance="live"
-        self.m.current_instance=Mock(return_value="live")
-        self.m.refine=Mock(side_effect=[TimeoutError(),TimeoutError(),np.ones((6,8),np.float32)])
-        r=self.locate()
-        self.m.current_instance.assert_called_once()
-        self.assertEqual(self.m.refine.call_count,3)
-        self.assertEqual(r["status"],"OBSERVED")
-        self.assertEqual(r["progress"]["methods"]["refine"],"service_recheck")
-        self.assertEqual(self.m.calls,["sam"])
-
-    def test_failed_probe_prevents_repeat(self):
-        self.m.instance="live"
-        self.m.current_instance=Mock(return_value="different")
-        self.m.refine=Mock(side_effect=TimeoutError())
-        r=self.locate()
-        self.assertEqual(r["status"],"WAITING_FOR_INPUT")
-        self.assertEqual(self.m.refine.call_count,2)
-        self.assertEqual(r["progress"]["last_advice"]["code"],"service_changed")
-
-    def test_resume_only_for_known_read_jobs(self):
-        with self.assertRaises(ValueError):
-            self.locate(resume=True)
-        p=ReasoningAgent().plan("",["reframe_sim"],"reframe_sim")
-        with self.assertRaises(PlanError):
-            self.agent.execution.execute("job",p,station=VirtualStation(),resume=True)
-
-    def test_limited_replans_and_recovery(self):
-        p=ProgressSupervisor(["segment","refine","project","observe"],lambda *a,**kw:None,extra=3)
-        manager=RecoveryManager(p,ReasoningAgent())
-        def fail():
-            raise ImportError()
-        for stage in p.steps[:3]:
-            self.assertEqual(manager.read(stage,"tool",fail,alternatives={"refresh":lambda:1}),1)
-        with self.assertRaises(NeedsRepair):
-            manager.read("observe","tool",fail,alternatives={"refresh":lambda:1})
-        self.assertEqual((p.recoveries,p.replans),(3,0))
-        q=ProgressSupervisor(["segment"],lambda *a,**kw:None)
-        r=Mock()
-        r.replan.return_value="contrast"
-        m=RecoveryManager(q,r)
-        for _ in range(3):
-            m.select({"stage":"segment","allowed":["contrast","refresh"]})
-        self.assertEqual((r.replan.call_count,q.replans),(2,2))
-        self.assertEqual(p.alerts[-1]["severity"],"critical")
-
-    def test_default_stage_allowances_are_independent(self):
-        p=ProgressSupervisor(["segment","refine"],lambda *a,**kw:None)
-        for _ in range(p.extra):
-            p.charge_recovery("segment")
-        self.assertEqual(p.remaining_recovery("segment"),0)
-        self.assertEqual(p.remaining_recovery("refine"),p.extra)
-        self.assertTrue(p.charge_replan("segment"))
-        self.assertTrue(p.charge_replan("segment"))
-        self.assertFalse(p.charge_replan("segment"))
-        self.assertTrue(p.charge_replan("refine"))
-        self.assertEqual(p.summary()["stage_replans"],{"segment":2,"refine":1})
-
-    def test_sim_camera_recovers_after_dispatch_without_repeat(self):
-        station=VirtualStation()
-        capture=station.capture
-        failed=[]
-        def flaky():
-            if station.sent and not failed:
-                failed.append(True)
-                raise TimeoutError()
-            return capture()
-        station.capture=flaky
-        r=self.simulate(station)
-        self.assertEqual(r["execution"]["status"],"VERIFIED_SIM")
-        self.assertEqual(r["progress"]["recovery_count"],1)
-        self.assertEqual(len(station.sent),1)
-
-    def test_sim_no_retry_on_submit_exception(self):
-        station=VirtualStation()
-        station.submit=Mock(side_effect=RuntimeError())
-        r=self.simulate(station)
-        self.assertEqual(r["execution"]["status"],"RECONCILE")
-        self.assertEqual(r["progress"]["last_advice"]["recommended"],"reconcile")
-        self.assertEqual(r["progress"]["recovery_count"],0)
-        self.assertEqual(station.submit.call_count,1)
-        self.assertEqual(self.simulate(station,"other")["execution"]["status"],"RECONCILE")
-        self.assertEqual(station.submit.call_count,1)
-
-    def test_sim_stalled_route_never_submits(self):
-        station=VirtualStation()
-        station.next_view=lambda source,goal:source.slot
-        r=self.simulate(station)
-        self.assertFalse(station.sent)
-        msg=r["progress"]["last_advice"]
-        self.assertEqual((msg["stage"],msg["code"],msg["severity"]),("follow_view","no_progress","critical"))
-        self.assertEqual(msg["missing"],["follow_view","verify_frame"])
-        self.assertEqual(msg["evidence"]["measure"]["precision"],"fine")
-
-    def test_sim_cannot_reuse_stale_advice(self):
-        s=VirtualStation(sensor="dim")
-        def delayed(advice):
-            s.change(scene=s.state.scene+1)
-            return advice["recommended"]
-        with patch.object(RecoveryManager,"select",side_effect=delayed):
-            report=self.simulate(s)
-        self.assertEqual(report["execution"]["note"],"stale_advice")
-        self.assertFalse(s.sent)
+        planner = RepeatingPlanner()
+        task = TaskRequest("核验夹持状态", verification={"id": "grasp"}, budget={"replans": 3})
+        result = self.session(planner=planner).run_task(task)
+        self.assertEqual(result.status, "WAITING_INPUT")
+        self.assertEqual(len(self.bench.writes), 1)
+        self.assertTrue(self.log.advise(result.job_id, result.version, result.question_id, "继续核验"))
+        self.bench.holding = True
+        resumed = self.session(planner=planner).resume(result.job_id)
+        self.assertEqual(resumed.status, "SUCCEEDED", resumed.reason)
+        self.assertEqual(result.version, resumed.version)
+        self.assertEqual(result.actions, resumed.actions)
+        self.assertEqual(len(self.bench.writes), 1)
