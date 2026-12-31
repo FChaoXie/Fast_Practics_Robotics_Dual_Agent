@@ -21,7 +21,7 @@ def frozen_target(ctx, kind, request, compute):
     request = action_values(dict(kind=kind, **request))
     if previous is not None and ctx.session.log.has_dispatched_child(ctx.job["id"], ctx.path):
         if not same_action_value(previous["request"], request):
-            raise ValueError("相对动作参数已变化，不能复用旧回执，请规划新的动作步骤")
+            raise ValueError("The relative motion parameters changed. You cannot reuse the prior receipt. Plan a new action step.")
         # Skipping observation calls must not shift the child receipt path.
         ctx.child = previous["child"]
         return deepcopy(previous["target"])
@@ -72,13 +72,17 @@ def _names(catalog, name, aliases):
     catalog.specs[name] = replace(spec, description=f"{spec.description} Aliases: {alt}.")
 
     def invoke(ctx, **options):
+        if name in ("move_j", "move_l"):
+            # A provider may return a target object rather than the raw matrix/vector.
+            for field in dict.fromkeys((*aliases, *aliases.values())):
+                if isinstance(options.get(field), dict):
+                    options[field] = options[field][aliases.get(field, field)]
         for old, new in aliases.items():
             if old in options:
-                options.setdefault(new, options.pop(old))
-        if name == "move_j" and isinstance(options.get("q_rad"), dict):
-            options["q_rad"] = options["q_rad"]["q_rad"]
-        if name == "move_l" and isinstance(options.get("T_base_tcp"), dict):
-            options["T_base_tcp"] = options["T_base_tcp"]["T_base_tcp"]
+                value = options.pop(old)
+                if new in options and not same_action_value(action_values(options[new]), action_values(value)):
+                    raise ValueError(f"Conflicting {name} parameters: {old} and {new}")
+                options.setdefault(new, value)
         return previous(ctx, **options)
 
     catalog.handlers[name] = invoke
@@ -119,14 +123,24 @@ def _view_arm(inv, arm):
     return choices.pop()
 
 
-def _point_camera(ctx, xyz, arm, camera, up, reference, options):
-    inv = ctx.cell.inventory
+def _wrist_owner(inv, arm, camera):
+    """For a camera motion, both selectors must identify the same moving arm."""
     if camera is None:
         key = _view_arm(inv, arm)
-        camera = inv.choose("camera", mounted_on=key)
-    else:
-        camera = inv.choose("camera", camera)
-        key = inv.devices[camera]["mounted_on"]
+        return key, inv.choose("camera", mounted_on=key)
+    camera = inv.choose("camera", camera)
+    if camera not in inv.candidates("camera"):
+        raise LookupError(f"Not a configured camera: {camera}")
+    key = inv.devices[camera].get("mounted_on")
+    if key not in inv.candidates("arm"):
+        raise ValueError(f"Camera {camera} is not mounted on a configured arm")
+    if arm is not None and inv.choose("arm", arm) != key:
+        raise ValueError(f"Conflicting camera motion: {camera} is mounted on {key}, not {arm}")
+    return key, camera
+
+
+def _point_camera(ctx, xyz, arm, camera, up, reference, options):
+    key, camera = _wrist_owner(ctx.cell.inventory, arm, camera)
     request = dict(arm=key, camera=camera, xyz=xyz, up=up, reference=reference)
     desired, target = frozen_target(ctx, "look_at", request,
                                     lambda: _aim_target(ctx, key, camera, xyz, up, reference))
@@ -201,6 +215,7 @@ def _preview(ctx, action, arm, target, speed, samples, trajectory_steps, settle_
     else:
         raise KeyError(action)
     result = {"status": "geometry_only", "samples": count, "path": path, "stamp": time(),
+              "phase": "preview", "dispatch_ready": None, "completion_confirmed": None,
               "distance": distance, "unit": unit, "rotation_rad": angle,
               "duration_s": distance / speed if speed and (distance or not angle) else None}
     if arm in candidates:
@@ -255,16 +270,17 @@ def register(catalog):
     @catalog.register("adjust_view", context=True, kind="skill", requires=("wrist_camera",),
                       dependencies=("get_joints", "move_j", "get_transform", "move_l"))
     def adjust(ctx, camera=None, T_base_camera=None, delta_rad=None, arm=None, **options):
-        """Send a wrist camera pose, or add delta_rad to the arm's first joint. PiPER uses speed_percent."""
-        inv = ctx.cell.inventory
-        if delta_rad is None:
-            if camera is None:
-                camera = inv.choose("camera", mounted_on=_view_arm(inv, arm))
-            return absolute_view(ctx, camera, T_base_camera, options)
-        if camera is not None:
-            arm = inv.devices[inv.choose("camera", camera)]["mounted_on"]
+        """Move a wrist camera using either T_base_camera or delta_rad. arm must own camera."""
+        if (T_base_camera is None) == (delta_rad is None):
+            raise ValueError("Specify exactly one of T_base_camera or delta_rad")
+        if delta_rad is not None and camera is None:
+            # Legacy joint-only request, no optical transform is involved.
+            arm = _view_arm(ctx.cell.inventory, arm)
         else:
-            arm = _view_arm(inv, arm)
+            arm, camera = _wrist_owner(ctx.cell.inventory, arm, camera)
+        if delta_rad is None:
+            return absolute_view(ctx, camera, T_base_camera, options)
+
         def compute():
             q = list(ctx.call("get_joints", arm=arm)["q_rad"])
             q[0] += delta_rad
@@ -273,15 +289,31 @@ def register(catalog):
         q = frozen_target(ctx, "adjust_view", dict(arm=arm, delta_rad=delta_rad), compute)
         return ctx.call("move_j", arm=arm, q_rad=q, **options)
 
-    catalog.register("propose_view", "look_at")(geometry.look_at)
+    # Keep legacy effect requests read-only. Only an explicit compatibility
+    # call may use the old overloaded tool, and new writes use aim_camera.
+    catalog.register("propose_view", "look_at", effect_aliases=("propose_view",))(geometry.look_at)
 
-    @catalog.register("look_at", context=True, kind="skill",
+    @catalog.register("aim_camera", context=True, kind="skill",
                       dependencies=("get_end_pose", "propose_view", "adjust_view"))
+    def aim_camera(ctx, xyz, arm=None, camera=None, up=None, reference="operator_base", **options):
+        """Move a wrist camera to face xyz in reference. If specified, arm must own camera."""
+        if xyz is None or {"eye_m", "target_m"}.intersection(options):
+            raise ValueError("aim_camera requires xyz. Use propose_view for eye_m and target_m.")
+        return _point_camera(ctx, xyz, arm, camera, up, reference, options)
+
+    @catalog.register("look_at", "legacy_look_at", context=True, kind="skill",
+                      dependencies=("aim_camera",))
     def aim(ctx, eye_m=None, target_m=None, up=None, *, xyz=None, arm=None,
             camera=None, reference="operator_base", **options):
-        """eye_m + target_m computes a pose only. xyz aims a wrist with minimal turn unless up is given."""
+        """Compatibility only. Prefer propose_view for geometry or aim_camera for physical motion."""
         if xyz is None:
+            if (eye_m is None or target_m is None or arm is not None or camera is not None
+                    or options or reference != "operator_base"):
+                raise ValueError("Geometry requires eye_m and target_m without motion parameters.")
             return geometry.look_at(eye_m, target_m, (0, 0, 1) if up is None else up)
+        if eye_m is not None or target_m is not None:
+            raise ValueError("Do not mix look_at geometry and motion parameters.")
+        # Retain the original child receipt path for interrupted legacy plans.
         return _point_camera(ctx, xyz, arm, camera, up, reference, options)
 
     @catalog.register("preview_motion", context=True)
@@ -294,6 +326,6 @@ def register(catalog):
 
     @catalog.register("preview_contacts", context=True, requires=("contact_preview",))
     def preview_contacts(ctx, action, target, arm=None, trajectory_steps=200, settle_steps=180):
-        """独立仿真预演接触对。缺少工位数字孪生时报告缺口。预测不能作为真机接触证据。"""
+        """Preview contact pairs in a separate simulation. Report a gap if no workcell digital twin is available. Predicted contacts cannot establish physical contact."""
         return _preview(ctx, action, arm, target, None, None, trajectory_steps, settle_steps,
                         require_contacts=True)

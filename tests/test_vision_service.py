@@ -5,6 +5,7 @@ from functools import cached_property
 from io import BytesIO
 import os
 from pathlib import Path
+import signal
 import struct
 import sys
 from types import SimpleNamespace
@@ -122,6 +123,49 @@ class ModelRegistration(TestCase):
             server.serve_forever.assert_called_once_with()
             self.assertEqual(server.status["models"], load.return_value)
 
+    def test_shared_stop_only_targets_verified_server_and_never_loads_models(self):
+        with patch.object(vision_server, "predict_local") as load, \
+                patch.object(vision_server, "request") as request, \
+                patch.object(vision_server, "_stop_shared") as stop, patch("builtins.print"):
+            request.return_value = None
+            self.assertEqual(vision_server.main(["--stop"]), 0)
+            stop.assert_not_called()
+            request.side_effect = PermissionError("denied")
+            for flag in ("--stop", "--status"):
+                self.assertEqual(vision_server.main([flag]), 2)
+            stop.assert_not_called()
+            request.side_effect = None
+            request.return_value = {"pid": 42}
+            self.assertEqual(vision_server.main(["--stop"]), 0)
+            stop.assert_called_once_with(42)
+            load.assert_not_called()
+
+    def test_stop_checks_command_and_project_before_signalling(self):
+        with patch.object(vision_server.os, "pidfd_open", return_value=23, create=True), \
+                patch.object(vision_server.os, "close") as close, \
+                patch.object(signal, "pidfd_send_signal", create=True) as send, \
+                patch.object(Path, "samefile", return_value=False) as same, \
+                patch.object(Path, "read_bytes") as cmdline:
+            cmdline.return_value = b"python\0-m\0harness.managed_vision\0"
+            with self.assertRaises(PermissionError):
+                vision_server._stop_shared(42)
+            cmdline.return_value = b"python\0-m\0tools.vision_server\0"
+            with self.assertRaises(PermissionError):
+                vision_server._stop_shared(42)
+            send.assert_not_called()
+            same.return_value = True
+            cmdline.side_effect = [cmdline.return_value, b""]
+            vision_server._stop_shared(42)
+            send.assert_called_once_with(23, signal.SIGTERM)
+            self.assertEqual(close.call_count, 3)
+
+    def test_status_reports_inaccessible_socket(self):
+        with patch.object(service.socket, "socket") as mock_socket:
+            mock_socket.return_value.__enter__.return_value.connect.side_effect = PermissionError
+            with self.assertRaises(PermissionError):
+                service.request(Path("."))
+            self.assertIsNone(service.request(Path("."), "depth", sample()))
+
 
 @skipUnless(sys.platform.startswith("linux"), "Linux task service")
 class LocalProtocol(TestCase):
@@ -131,7 +175,7 @@ class LocalProtocol(TestCase):
         inbound, outbound = BytesIO(), BytesIO()
         client, server = Mock(), Mock()
         client.getsockopt.return_value = server.getsockopt.return_value = struct.pack(
-            "iII", os.getpid(), os.geteuid(), os.getegid())
+            "iII", service_info.status["pid"], os.geteuid(), os.getegid())
         client.sendall.side_effect = inbound.write
         server.recv_into.side_effect = inbound.readinto
         server.sendall.side_effect = outbound.write
@@ -153,6 +197,10 @@ class LocalProtocol(TestCase):
         with self.worker(None) as untrusted:
             with patch.object(os, "geteuid", return_value=-1), self.assertRaises(PermissionError):
                 service._same_user(untrusted)
+        with self.worker(None) as wrong_pid:
+            wrong_pid.getsockopt.return_value = struct.pack("iII", 101, os.geteuid(), os.getegid())
+            with self.assertRaisesRegex(PermissionError, "PID"):
+                service._exchange(wrong_pid, "status")
 
     def test_separate_catalog_clients_reuse_service_without_local_predictors(self):
         def infer(op, data, *args):
@@ -178,18 +226,27 @@ class LocalProtocol(TestCase):
             local.assert_not_called()
         self.assertEqual(registry.call_count, 4)
 
+    def test_service_passes_box_in_original_pixels(self):
+        frame = dict(sample(), sam3_box_xyxy=(1, 1, 4, 3))
+        def infer(op, data, text, threshold):
+            self.assertEqual(data["sam3_box_xyxy"], [1, 1, 4, 3])
+            return np.ones((1, 3, 5), bool), [.91]
+        with self.worker(infer) as client:
+            _, scores = service._exchange(client, "segment", frame, "part", .5)
+        self.assertEqual(scores, [.91])
+
     def test_multi_masks_packed_across_unaligned_rows_and_no_unrelated_fields(self):
         frame = sample(2)
         masks = (np.arange(30).reshape(2, 3, 5) % 3) == 1
 
         def infer(op, data, target, threshold):
-            self.assertEqual((op, target, threshold), ("segment", "内存条", .4))
+            self.assertEqual((op, target, threshold), ("segment", "RAM module", .4))
             self.assertEqual(set(data), {"rgb"})
             np.testing.assert_array_equal(data["rgb"], frame["rgb"])
             return masks, [.92, .75]
 
         with self.worker(infer) as client:
-            predicted, scores = service._exchange(client, "segment", frame, "内存条", .4)
+            predicted, scores = service._exchange(client, "segment", frame, "RAM module", .4)
         self.assertEqual(scores, [.92, .75])
         self.assertEqual(predicted.dtype, bool)
         np.testing.assert_array_equal(predicted, masks)

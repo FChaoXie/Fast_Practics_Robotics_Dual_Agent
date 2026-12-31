@@ -45,10 +45,18 @@ class MainCatalog(unittest.TestCase):
     def test_inventory_and_calibration_do_not_open_hardware(self):
         db = Journal(":memory:")
         self.addCleanup(db.close)
-        with Workcell(*read_cell("piper")) as cell:
-            call = ToolSession(cell, journal=db).call_tool
-            names = call("get_workcell")
-            self.assertEqual(names["arms"],["left","rear"])
-            np.testing.assert_allclose(call("get_transform",source="fixed",target="operator_base"),
-                                       cell.calibration["transforms_m"]["T_left_base_fixed"])
-            self.assertFalse(cell.backend._open)
+        for operator, observer in [("left", "rear"), ("rear", "left")]:
+            config, cal = read_cell("piper")
+            config["aliases"].update(operator=operator, observer=observer)
+            with self.subTest(operator=operator), Workcell(config, cal) as cell:
+                call = ToolSession(cell, journal=db).call_tool
+                names = call("get_workcell")
+                self.assertEqual(names["arms"], ["left", "rear"])
+                self.assertEqual(names["aliases"]["observer"], observer)
+                self.assertEqual(names["mounts"][observer + "_wrist"], observer)
+                expected = np.array(cal["transforms_m"]["T_left_base_fixed"])
+                if operator == "rear":
+                    expected = np.linalg.solve(cal["transforms_m"]["T_left_base_rear_base"], expected)
+                np.testing.assert_allclose(call("get_transform", source="fixed", target="operator_base"),
+                                           expected, atol=1e-12)
+                self.assertFalse(cell.backend._open)

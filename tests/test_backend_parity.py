@@ -109,7 +109,7 @@ class BackendParity(unittest.TestCase):
     def motion(self, platform):
         q = [.1, -.1, .1, .1, -.1, .1]
         width = .025
-        task = dict(goal="读取关节和夹爪的动作后反馈", steps=[
+        task = dict(goal="Read joint and gripper feedback after the action.", steps=[
             dict(tool="move_j", args=dict(arm="left", q_rad=q)),
             dict(tool="set_gripper_width", args=dict(arm="left", width_m=width)),
             dict(tool="get_joints", args=dict(arm="left")),

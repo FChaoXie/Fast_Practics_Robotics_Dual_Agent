@@ -7,6 +7,7 @@ import numpy as np
 
 from . import assembly_tools, cloud_tools, compat_tools, geometry, kinematics, learned_vision, movement_tools, virtual_skills, vision
 from .catalog import Catalog
+from .tool_contracts import direct_held_arms
 
 
 def quality(measurement, criteria=None, **options):
@@ -28,7 +29,7 @@ def preview_view(measurement, offset_m=None):
 
 
 def verify_grasp(feedback, evidence=None):
-    """Report independent object evidence separately from the gripper opening."""
+    """Summarize supplied feedback. Only this job's recorded observation can verify a grasp."""
     # A negative device observation cannot be replaced by a plan's assertion.
     held = feedback.get("held")
     if held is not False:
@@ -53,8 +54,26 @@ def _port(catalog, name, signature, *, writes=False, gripper=False, effect=None)
     @catalog.register(name, effect, context=True, writes=writes, signature=signature,
                       description=notes[name], requires=("gripper" if gripper else "arm",))
     def operation(ctx, arm=None, **args):
-        key = ctx.cell.inventory.choose("arm", arm, **({"gripper": True} if gripper else {}))
+        inv = ctx.cell.inventory
+        needs = {"gripper": True} if gripper else {}
+        key = inv.choose("arm", arm, **needs)
+        if key not in inv.candidates("arm", **needs):
+            raise LookupError(f"No compatible arm for {name}: {key}")
         if writes:
+            required = {"move_j": "q_rad", "move_l": "T_base_tcp", "set_gripper_width": "width_m"}.get(name)
+            if required and args.get(required) is None:
+                raise ValueError(f"{name} requires {required}")
+            # Aliases are normalized at the public boundary. Do not let an
+            # adapter silently ignore a second target for a different operation.
+            targets = {"q", "q_rad", "base_T_tcp", "T_base_tcp", "target", "width", "width_m"}
+            conflicting = (targets & args.keys()) - {required}
+            if conflicting:
+                raise ValueError(f"Conflicting {name} target fields: {sorted(conflicting)}")
+            if name == "enable_arm" and args:
+                raise ValueError(f"Unsupported {name} parameters: {sorted(args)}")
+            if inv.devices[key].get("driver") == "piper":
+                from .adapters.hardware import Piper
+                Piper.validate_options(name, args)
             if name == "set_gripper_width" and "grip_effort_mNm" in args:
                 raw = args.pop("grip_effort_mNm")
                 if isinstance(raw, bool):
@@ -64,6 +83,8 @@ def _port(catalog, name, signature, *, writes=False, gripper=False, effect=None)
                     raise ValueError("effort_nm and grip_effort_mNm disagree")
                 args["effort_nm"] = effort
             return ctx.submit(key, name, args)
+        if args:
+            raise ValueError(f"Unsupported {name} parameters: {sorted(args)}")
         result = dict(ctx.cell.backend.call(key, name, **args), arm=key)
         if name == "get_gripper_feedback":
             token = uuid4().hex
@@ -72,12 +93,12 @@ def _port(catalog, name, signature, *, writes=False, gripper=False, effect=None)
         return result
 
 
-def build_catalog(definitions=()):
+def build_catalog(definitions=(), *, vision_predict=None):
     c = Catalog()
     for fn in (vision.mask_stats, vision.depth_stats, vision.color_mask, vision.measure_region,
                vision.point_cloud, vision.deproject, vision.project, vision.triangulate,
-               vision.measure_end_levels, vision.measure_assembly, geometry.solve_ik,
-               geometry.solve_fk, geometry.look_at, geometry.relative_pose, geometry.preview_motion,
+               geometry.solve_ik,
+               geometry.solve_fk, geometry.relative_pose,
                preview_view, verify_grasp):
         c.register(fn.__name__)(fn)
     c.register("check_quality")(quality)
@@ -91,7 +112,7 @@ def build_catalog(definitions=()):
         if image is not None:
             info["shape"] = list(image.shape[:2])
         info.update(name=frame.get("camera"), stamp=frame.get("time_s"), group=frame.get("sync_id"),
-                    stale=frame["last_action_id"] != getattr(ctx.session, "last_action_id", "")
+                    stale=frame["last_action_id"] != (ctx.session.log.latest_action(ctx.cell.id) or "")
                     if "last_action_id" in frame else None)
         return info
 
@@ -132,9 +153,18 @@ def build_catalog(definitions=()):
 
     @c.register("capture_multi", context=True, dependencies=("capture",))
     def capture_multi(ctx, cameras=None, poses=None):
-        """Collect individually timestamped frames, without claiming synchronization."""
-        return {key: ctx.call("capture", camera=key, poses=poses)
-                for key in (cameras or ctx.cell.inventory.candidates("camera"))}
+        """Return a camera-to-frame map. Any failed camera adds top-level gaps. Frames are not synchronized."""
+        cameras = ctx.cell.inventory.candidates("camera") if cameras is None else cameras
+        if not cameras:
+            return dict(gaps=["missing_camera"])
+        views = {key: ctx.call("capture", camera=key, poses=poses) for key in cameras}
+        failed = {key: frame.get("gaps") or ["missing_frame_id"] for key, frame in views.items()
+                  if frame.get("gaps") or not frame.get("frame_id")}
+        if failed:
+            # Retain the leaf's original gap so the invocation tree can recover the failing camera.
+            return dict(views, gaps=list(dict.fromkeys(g for gaps in failed.values() for g in gaps)),
+                        failed_cameras=failed)
+        return views
 
     @c.register("measure", "region_depth_statistics", context=True, kind="skill",
                 dependencies=("capture", "measure_region"), observation=True)
@@ -173,50 +203,69 @@ def build_catalog(definitions=()):
         return movement_tools.relative_move(ctx, delta_m, arm, rotvec_rad, center_m,
                                             reference, T_base_reference, options)
 
-    @c.register("capture_after_move", context=True, kind="skill", dependencies=("capture",))
+    @c.register("capture_after_move", context=True, kind="skill", dependencies=("capture", "capture_multi"))
     def capture_after_move(ctx, receipt=None, camera=None, cameras=None, poses=None):
         """Pass a receipt for a single frame and its timing evidence, or cameras for a fresh view map."""
         if cameras is not None or receipt is None:
-            return ctx.call("capture_multi", cameras=cameras or ([camera] if camera else None), poses=poses)
+            return ctx.call("capture_multi", cameras=cameras if cameras is not None else ([camera] if camera else None),
+                            poses=poses)
         frame = ctx.call("capture", camera=camera, poses=poses)
+        if frame.get("gaps") or not frame.get("frame_id"):
+            return dict(frame=frame, action_id=receipt["action_id"], gaps=frame.get("gaps") or ["missing_frame_id"])
         return {"frame": frame, "action_id": receipt["action_id"],
                 "completion_reported": receipt["state"] == "COMPLETED",
                 "exposure_after_completion": True if receipt["state"] == "COMPLETED"
-                and frame["clock"] == "simulation" else None}
+                and frame.get("clock") == "simulation" else None}
 
     @c.register("acquire_view", context=True, kind="skill",
                 dependencies=("adjust_view", "capture_after_move", "measure_region", "check_quality"))
     def acquire(ctx, camera, T_base_camera, selector=None, criteria=None, current=None, **options):
         """Reuse a sufficient view or change a wrist viewpoint and collect new evidence."""
-        if current is not None and quality(current, criteria)["ok"]:
-            return dict(measurement=current, moved=False, gaps=[])
+        if current is not None:
+            if (current.get("camera") != ctx.cell.inventory.choose("camera", camera) or
+                    current.get("stale") or current.get("calibration_version") != ctx.cell.revision or
+                    current.get("last_action_id") != (ctx.session.log.latest_action(ctx.cell.id) or "")):
+                return dict(moved=False, gaps=["stale_frame"])
+            if quality(current, criteria)["ok"]:
+                return dict(measurement=current, moved=False, gaps=[])
         receipt = ctx.call("adjust_view", camera=camera, T_base_camera=T_base_camera, **options)
         acquired = ctx.call("capture_after_move", camera=camera, receipt=receipt)
+        if acquired.get("gaps"):
+            return dict(acquired, receipt=receipt)
         measured = ctx.call("measure_region", frame=acquired["frame"], **(selector or {}))
         q = ctx.call("check_quality", measurement=measured, criteria=criteria)
         return dict(measurement=measured, receipt=receipt, quality=q, gaps=q["gaps"],
                     exposure_after_completion=acquired["exposure_after_completion"])
 
-    @c.register("grasp_object", context=True, kind="skill",
+    @c.register("grasp_object", context=True, kind="skill", requires=("direct_held",),
                 dependencies=("set_gripper_width", "get_gripper_feedback", "verify_grasp"))
     def grasp(ctx, width_m, arm=None, **options):
-        """Issue a width command and record the subsequent observation separately."""
+        """Close only with direct held feedback. Check dispatched before any retry.
+        PiPER needs probe_grasp then probe_lift. A width measurement alone cannot verify a grasp.
+        """
         key = ctx.cell.inventory.choose("arm", arm, gripper=True)
+        if key not in direct_held_arms(ctx.cell.inventory):
+            return dict(arm=key, held=None, holding_state="unknown", dispatched=False,
+                        gaps=["missing_direct_held_feedback"],
+                        next_steps=["probe_grasp", "probe_lift", "check_holding"])
         receipt = ctx.call("set_gripper_width", width_m=width_m, arm=key, **options)
         feedback = ctx.call("get_gripper_feedback", arm=key)
-        return dict(ctx.call("verify_grasp", feedback=feedback), receipt=receipt)
+        result = ctx.call("verify_grasp", feedback=feedback)
+        if result["held"] is None:
+            result["next_steps"] = ["check_holding"]
+        return dict(result, receipt=receipt, dispatched=True, arm=key)
 
     for alias, original in (("measure_color_region_v1", "measure"), ("inspect_region", "inspect"),
                             ("rotate_relative", "move_relative"), ("set_width", "set_gripper_width"),
-                            ("check_ram_edges", "measure_end_levels"), ("propose_view", "look_at"),
                             ("verify_view", "check_quality")):
         _alias(c, alias, original)
     assembly_tools.register(c)
-    learned_vision.register(c)
+    learned_vision.register(c, predictor=vision_predict)
     cloud_tools.register(c)
     compat_tools.register(c)
     kinematics.register(c)
-    from . import extensions, recipes, manipulation, motion_planner
+    from . import extensions, recipes, manipulation, motion_planner, visual_candidates
+    visual_candidates.register(c)
     motion_planner.register(c)
     manipulation.register(c)
 

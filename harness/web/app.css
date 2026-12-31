@@ -1,6 +1,6 @@
 :root{--ink:#172b3b;--muted:#647589;--line:#dfe6eb;--accent:#007c6d;--mint:#e3f6f0;--red:#b33d38;--blue:#4265c6}
 *{box-sizing:border-box}
-body{margin:0;background:#f2f5f7;color:var(--ink);font:14px/1.5 Inter,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",system-ui,sans-serif;font-variant-numeric:tabular-nums}
+body{margin:0;background:#f2f5f7;color:var(--ink);font:14px/1.5 Inter,system-ui,sans-serif;font-variant-numeric:tabular-nums}
 h1,h2,h3,p{margin:0}button,select,textarea{color:inherit;font:inherit}
 button,select,summary{cursor:pointer}button{border:0;background:none;padding:0}
 button:disabled{opacity:.46;cursor:default}button:focus-visible,select:focus-visible,summary:focus-visible,textarea:focus{outline:3px solid #38bba384;outline-offset:1px}
@@ -39,10 +39,10 @@ h2.open{display:block}#more,#retry,#extend{color:var(--accent);font-size:13px}
 .cam-label,.expand,.feed small{position:absolute;font-size:12px;line-height:1.4;letter-spacing:.3px;border-radius:5px;padding:5px 9px;background:#081720ad}
 .cam-label{top:10px;left:10px;gap:7px}.cam-label b{font-weight:500}.expand{top:9px;right:9px;padding:4px;display:grid}.expand svg{width:16px;height:16px}
 .feed small{left:10px;bottom:9px;font-size:11px;color:#e2eef3;padding:3px 7px}.feed small:empty{display:none}
-.cam-empty{display:grid;justify-items:center;gap:7px;color:#aec1ce;font-size:13px}.cam-empty svg{width:28px;height:28px;stroke-width:1.4}
+.cam-empty{display:grid;text-align:center;justify-items:center;gap:7px;color:#aec1ce;font-size:13px}.cam-empty svg{width:28px;height:28px;stroke-width:1.4}
 .feed:hover .expand{background:var(--accent)}#arms{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(280px,100%),1fr));padding-bottom:15px}
 .arm{padding:0 19px}.arm+.arm{border-left:1px solid var(--line)}.arm .row{gap:8px}.arm b{font-size:13px}.arm .led{font-size:12px;color:var(--muted)}.arm .led.live:before{background:#13ac8b}
-.arm-data{display:grid;grid-template-columns:repeat(5,1fr);gap:4px;margin-top:8px}
+.arm-data{display:grid;grid-template-columns:repeat(3,minmax(0,1fr)) minmax(60px,1fr) minmax(74px,1fr);gap:4px;margin-top:8px}
 .value{font-weight:600;font-size:15px;line-height:1.8}#arms details{color:var(--muted);font-size:12px;margin-top:6px}
 .stage,#reminder{margin:0 17px;padding:12px 14px;border-radius:8px;background:#f2f6fa;font-size:13px}
 #current{display:block;font-size:17px;margin-top:5px;overflow-wrap:anywhere}#taskNote,#instruction,#question,#confirm p{overflow-wrap:anywhere;white-space:pre-wrap}
@@ -68,7 +68,7 @@ textarea{width:100%;resize:vertical;display:block;margin:11px 0;padding:10px;bor
 .step.current .index{background:var(--accent);color:#fff}.step.done .index{background:var(--mint);color:var(--accent)}
 .event{border-bottom:1px solid #edf1f4;font-size:13px}.event:last-child{border-bottom:0}.event summary{list-style:none;display:flex;gap:15px;align-items:center;padding:11px 19px}
 .event summary:hover,.event[open]{background:#f6f9fb}.event summary:after{content:"›";color:var(--muted);font-size:16px}.event[open] summary:after{transform:rotate(90deg)}
-.event .tag{font-size:11px;min-width:48px;text-align:center}
+.event .tag{font-size:11px;min-width:48px;max-width:115px;text-align:center}
 .event-title{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .event time{color:var(--muted);font-size:12px}.event pre{margin:0 18px 12px}pre{font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:215px;overflow:auto;background:#f0f4f8;padding:10px;border-radius:6px}
 .empty{color:var(--muted);text-align:center;padding:34px 12px;font-size:13px}
@@ -80,4 +80,4 @@ dialog p{margin:14px 0}#confirm form{display:flex;gap:12px;justify-content:end}#
 [hidden]{display:none!important}
 @media(max-width:1060px){.layout{grid-template-columns:minmax(0,1.85fr) minmax(305px,1fr);gap:12px}.tabs{gap:11px}.bar{gap:12px}.arm+.arm{border-left:0}.jobbar{flex-wrap:wrap;gap:12px}}
 @media(max-width:920px){.layout{grid-template-columns:1fr}.col{display:contents}.cameras{order:0}#operator{order:1}#progress{order:2}#plan{order:4}.col>section:not(.cameras):not(#operator):not(#progress):not(#plan){order:3}.col>.timeline.timeline{order:5}#station{display:none}#arms{gap:12px}.operations{gap:8px}}
-@media(max-width:650px){#feeds:has(>:nth-child(3):last-child){grid-template-rows:auto auto;aspect-ratio:auto}#feeds:has(>:nth-child(2):last-child) .feed:first-child{grid-column:auto}.bar{height:54px}.brand{font-size:18px}.brand svg{width:23px}h1{font-size:14px;padding-left:10px}time#clock,#fullscreen{display:none}.jobbar{padding:14px 0}h2{font-size:17px}.head{padding:0 13px}.operations select{max-width:140px}.btn,select{padding:6px 9px}.tabs button{font-size:12px}#feeds{grid-template-columns:1fr 1fr;padding:0 8px 8px}.feed:first-child{grid-column:span 2;grid-row:span 1}.feed:not(:first-child){aspect-ratio:4/3}.feed:not(:first-child) .cam-empty svg{display:none}.feed:not(:first-child) small{font-size:10px}.cam-label{left:5px;top:5px;padding:3px 6px}.expand{top:5px;right:5px}.arm+.arm{border-top:1px solid var(--line);padding-top:11px}.event summary{padding:10px 12px;gap:8px}.event .small,#cam-count{display:none}.head h3{font-size:14px}.timeline h3 svg{display:none}.arm{padding:0 13px}.value{font-size:14px}}
+@media(max-width:650px){.head{flex-wrap:wrap;gap:5px}.privacy{font-size:11px}.event .tag{max-width:86px}#feeds:has(>:nth-child(3):last-child){grid-template-rows:auto auto;aspect-ratio:auto}#feeds:has(>:nth-child(2):last-child) .feed:first-child{grid-column:auto}.bar{height:54px}.brand{font-size:18px}.brand svg{width:23px}h1{font-size:14px;padding-left:10px}time#clock,#fullscreen{display:none}.jobbar{padding:14px 0}h2{font-size:17px}.head{padding:0 13px}.operations select{max-width:140px}.btn,select{padding:6px 9px}.tabs button{font-size:12px}#feeds{grid-template-columns:1fr 1fr;padding:0 8px 8px}.feed:first-child{grid-column:span 2;grid-row:span 1}.feed:not(:first-child){aspect-ratio:4/3}.feed:not(:first-child) .cam-empty svg{display:none}.feed:not(:first-child) small{font-size:10px}.cam-label{left:5px;top:5px;padding:3px 6px}.expand{top:5px;right:5px}.arm+.arm{border-top:1px solid var(--line);padding-top:11px}.event summary{padding:10px 12px;gap:8px}.event .small,#cam-count{display:none}.head h3{font-size:14px}.timeline h3 svg{display:none}.arm{padding:0 13px}.value{font-size:14px}}

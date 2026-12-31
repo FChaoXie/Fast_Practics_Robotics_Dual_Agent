@@ -10,7 +10,7 @@ from unittest.mock import Mock
 
 from harness.adapters.hardware import NotSent
 from harness.cell import ROOT
-from harness.journal import Journal, Unresolved
+from harness.journal import ActionInterrupted, Journal, Unresolved
 
 
 def _worker(path, scenario):
@@ -117,7 +117,7 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(receipt.state, "UNKNOWN")
         self.assertIn("receipt lost", receipt.details["error"])
         self.restart()
-        self.assertTrue(self.log.advise("first", 3, "q1", "完成"))
+        self.assertTrue(self.log.advise("first", 3, "q1", "Done"))
         self.log.signal("first", "resume")
         for job in ("first", "second"):
             with self.assertRaises(Unresolved) as pending:
@@ -164,6 +164,30 @@ class JournalTests(unittest.TestCase):
         final = self.log.submit("A", "first", "0", {}, send)
         self.assertEqual(final.state, "COMPLETED")
         send.assert_called_once_with()
+
+    def test_interruption_is_terminal_nonrepeatable_and_preserves_stop_lock(self):
+        for outcome in ("ABORTED", "PARTIAL"):
+            with self.subTest(outcome=outcome):
+                job = cell = outcome
+                intent = {"operation": "move_j", "device": "left"}
+                send = Mock(return_value={"state": "IN_FLIGHT", "sent_at_s": 2.})
+                original = self.log.submit(cell, job, "v1/0", intent, send)
+                stop = self.log.submit(cell, job, "stop", {"operation": "stop_motion"},
+                                       lambda: {"state": "COMPLETED"})
+                self.log.reconcile(original.action_id, outcome, "test", "Stopped before reaching the target")
+                self.restart()
+                interruption = self.log.interrupted_action(job)
+                self.assertEqual(interruption.state, outcome)
+                self.assertEqual(interruption.details["sent_at_s"], 2.)
+                self.assertEqual(interruption.details["reconciliation"]["previous"], "IN_FLIGHT")
+                self.assertIsNone(self.log.outstanding(cell))
+                self.assertEqual(self.log.motion_lock(cell)["lock_id"], stop.action_id)
+                self.log.unlock_motion(cell, stop.action_id, "test", "Stopped and verified")
+                with self.assertRaises(ActionInterrupted):
+                    self.log.submit(cell, job, "v1/0", intent, send)
+                with self.assertRaises(LookupError):
+                    self.log.reconcile(original.action_id, "NOT_SENT", "test", "Incorrect")
+                send.assert_called_once_with()
 
     def test_checkpoint_edits_do_not_overwrite_external_control(self):
         self.log.create({"id": "first", "cell": "A", "version": 2,

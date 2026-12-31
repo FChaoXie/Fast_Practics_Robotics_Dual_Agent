@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 from harness import Journal, ToolSession, Workcell, read_cell
 from harness.cell import Inventory
-from harness.planning import InvalidPlan, JsonModel, LocalPlanner, ModelPlanner
+from harness.planning import InvalidPlan, JsonModel, LocalPlanner, ModelPlanner, model_review
 from harness.progress import BudgetSpent, charge, estimate, extend, limits, reasoning
 
 
@@ -13,39 +13,57 @@ class PlanningContract(TestCase):
     def setUp(self):
         self.inventory = Inventory(*read_cell("sim"))
         self.specs = [{"name": "measure"}, {"name": "get_joints"}]
-        self.outline = ["使用 get_joints 查看关节状态", "用 measure 获取深度，检查目标有有效观测"]
+        self.outline = ["Use get_joints to read joint state", "Use measure to check for a valid depth reading on the target"]
         self.first = dict(outline=self.outline, estimated_rounds=3,
                           steps=[{"tool": "get_joints"}, {"tool": "replan"}])
+
+    def test_english_output_contract_covers_planning_recovery_assessment_and_reviews(self):
+        from harness.review import _PROMPT
+        task = {"goal": "Check the slot."}
+        model = Mock(return_value={"question": "Which slot?"})
+        planner = ModelPlanner(model)
+        for history in ({}, {"failure": {"step": {"target_id": "slot_A"}}},
+                        {"completion": {"review_only": True}}):
+            planner.plan(task, self.specs, self.inventory, history)
+        model_review(model, {}, self.specs)
+        self.assertEqual(model.call_count, 4)
+        prompts = [call.args[0] for call in model.call_args_list]
+        for prompt in [*prompts, _PROMPT]:
+            self.assertEqual(prompt.count("English only"), 1)
+            self.assertIn("question", prompt)
+            self.assertIn("target_id", prompt)
+        self.assertIn("same top-level target_id", prompts[1])
+        self.assertEqual(model.call_args_list[1].args[1]["history"]["failure"]["step"]["target_id"], "slot_A")
 
     def test_first_executable_response_requires_tools_purposes_and_estimate(self):
         self.assertTrue(ModelPlanner(JsonModel()).require_plan)
         self.assertTrue(ModelPlanner(Mock()).require_plan)
-        for change in ({"outline": []}, {"outline": ["观察工件"]}, {"outline": ["使用 measure"]},
-                       {"outline": ["Use measure"]}, {"outline": ["用 measure_fake 获取观测"]},
-                       {"outline": ["measure", "get_joints"]}, {"outline": ["使用 unregistered 观察"]},
+        for change in ({"outline": []}, {"outline": ["Observe the part"]}, {"outline": ["Call measure"]},
+                       {"outline": ["Use measure"]}, {"outline": ["Use measure_fake to obtain an observation"]},
+                       {"outline": ["measure", "get_joints"]}, {"outline": ["Use unregistered for observations"]},
                        {"outline": [None]}, {"estimated_rounds": None},
                        {"estimated_rounds": 0}, {"estimated_rounds": True}):
             with self.subTest(change=change), self.assertRaises(InvalidPlan):
                 planner = ModelPlanner(Mock(return_value={**self.first, **change}), require_plan=True)
                 planner.plan({}, self.specs, self.inventory, {})
 
-    def test_outline_can_reference_user_defined_chinese_tools(self):
-        reply = dict(estimated_rounds=1, outline=["使用量取宽度确认尺寸"], steps=[{"tool": "量取宽度"}])
+    def test_outline_can_reference_user_defined_unicode_tools(self):
+        reply = dict(estimated_rounds=1, outline=["Use measure_Δ to verify the dimensions"], steps=[{"tool": "measure_Δ"}])
         planner = ModelPlanner(Mock(return_value=reply), require_plan=True)
-        self.assertEqual(planner.plan({}, [{"name": "量取宽度"}], self.inventory, {}), reply)
+        self.assertEqual(planner.plan({}, [{"name": "measure_Δ"}], self.inventory, {}), reply)
 
     def test_question_and_local_recovery_are_not_new_global_plans(self):
-        model = Mock(side_effect=[{"question": "目标是哪个工件？"},
+        model = Mock(side_effect=[{"question": "Which part is the target?"},
                                   {"verification": {"id": "measured"}},
                                   {"steps": [{"tool": "measure"}]}])
         planner = ModelPlanner(model, require_plan=True)
         self.assertIn("question", planner.plan({}, self.specs, self.inventory, {}))
-        history = {"completed": [{"tool": "get_joints"}], "previous": ["本地计划"]}
+        history = {"completed": [{"tool": "get_joints"}], "previous": ["Local plan"]}
         self.assertIn("verification", planner.plan({}, self.specs, self.inventory, history))
-        self.assertEqual(planner.plan({}, self.specs, self.inventory, history)["outline"], ["本地计划"])
+        self.assertEqual(planner.plan({}, self.specs, self.inventory, history)["outline"], ["Local plan"])
 
     def test_poor_optional_outline_keeps_reference_and_revised_steps(self):
-        reply = dict(outline=["重试"], steps=[{"tool": "measure"}])
+        reply = dict(outline=["Retry"], steps=[{"tool": "measure"}])
         planner = ModelPlanner(Mock(return_value=reply))
         plan = planner.plan({}, self.specs, self.inventory, {"reference_outline": self.outline})
         self.assertEqual(plan["outline"], self.outline)
@@ -79,26 +97,26 @@ class PlanningContract(TestCase):
     def test_first_outline_available_after_revision_and_round_three_estimate_frozen(self):
         model = Mock(side_effect=[
             self.first,
-            dict(outline=["使用 get_end_pose 补读手臂位姿"], estimated_rounds=4,
+            dict(outline=["Use get_end_pose to get the missing arm pose"], estimated_rounds=4,
                  steps=[{"tool": "get_end_pose"}, {"tool": "replan"}]),
             dict(steps=[{"tool": "measure"}], estimated_rounds=9),
         ])
         with closing(Journal(":memory:")) as db, Workcell(*read_cell("sim")) as cell:
             session = ToolSession(cell, journal=db, planner=ModelPlanner(model, require_plan=True))
-            result = session.run_task(dict(goal="检查关节和末端后测量目标深度", verification={"id": "measured"}))
+            result = session.run_task(dict(goal="Check the joints and end effector, then measure the target depth.", verification={"id": "measured"}))
             self.assertEqual(result.status, "SUCCEEDED", result.reason)
             job = db.load(result.job_id)
             self.assertEqual(job["expected_rounds"], 4)
             self.assertEqual(job["estimated_at"], 2)
             self.assertEqual(job["reference_outline"], self.outline)
             for i, (prompt, context) in enumerate(call.args for call in model.call_args_list):
-                self.assertIn("仅供参考", prompt)
-                self.assertIn("几何先验", prompt)
+                self.assertIn("reference only", prompt)
+                self.assertIn("geometric priors", prompt)
                 self.assertIn("$seg.masks.0", prompt)
                 history = context["history"]
                 if i:
                     self.assertEqual(history["reference_outline"], self.outline)
-                self.assertIn("据实调整", history["progress"]["round_instruction"])
+                self.assertIn("adapt to evidence", history["progress"]["round_instruction"])
                 self.assertEqual(history["progress"]["estimate_locked"], i == 2)
             plans = [e["plan"] for e in db.events(result.job_id) if e["kind"] == "plan"]
             self.assertNotIn("estimated_rounds", plans[-1])
@@ -108,7 +126,7 @@ class PlanningContract(TestCase):
         with closing(Journal(":memory:")) as db, Workcell(*read_cell("sim")) as cell:
             planner = ModelPlanner(Mock(return_value=bad_plan), require_plan=True)
             session = ToolSession(cell, journal=db, planner=planner)
-            result = session.run(dict(goal="调整夹爪"), wait=False)
+            result = session.run(dict(goal="Adjust the gripper"), wait=False)
             self.assertEqual(result.status, "WAITING_INPUT")
             self.assertFalse(result.actions)
             self.assertFalse(cell.backend.writes)

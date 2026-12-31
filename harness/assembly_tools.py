@@ -87,17 +87,7 @@ def _legacy_names(result):
 
 
 def _instance_mask(mask, frame):
-    # Converting a nonempty segment result directly to bool would silently
-    # broadcast True over the entire depth image. Select one instance first.
-    pixels = np.asarray(mask)
-    if pixels.ndim != 2 or pixels.shape != np.shape(frame["depth"]):
-        raise ValueError("Expected an H×W mask matching depth, select one instance via $seg.masks.0")
-    if pixels.dtype.kind == "b":
-        return pixels
-    if pixels.dtype.kind not in "iuf" or not any(
-            np.all((pixels == 0) | (pixels == on)) for on in (1, 255)):
-        raise ValueError("Expected a binary mask (0/1 or 0/255)")
-    return pixels.astype(bool)
+    return vision.binary_mask(mask, np.shape(frame["depth"]))
 
 
 def _validate_masks(views, masks):
@@ -105,7 +95,7 @@ def _validate_masks(views, masks):
         return
     cameras = {frame.get("camera", name) for name, frame in views.items()}
     if not isinstance(masks, dict) or not cameras.issuperset(masks):
-        raise ValueError("Expected masks keyed by camera, select an instance via $seg.masks.0")
+        raise ValueError("Expected masks keyed by camera, select an instance via $seg.selected_mask")
 
 
 def _foreground(frame, pose, mask=None):
@@ -155,7 +145,7 @@ def _patches(usable, part, masks, result):
                 clouds[name] = _foreground(frame, pose, selectors["board"])
             continue
         if not isinstance(selectors, dict) or set(selectors) - {"pick", "fixture"}:
-            raise ValueError("Expected pick/fixture masks per camera, select an instance via $seg.masks.0")
+            raise ValueError("Expected pick/fixture masks per camera, select an instance via $seg.selected_mask")
         patches[name] = {k: vision.point_cloud(frame, _instance_mask(v, frame), pose)
                          for k, v in selectors.items() if v is not None}
     if clouds:
@@ -184,12 +174,14 @@ def _xy(points):
 
 def measure_assembly(frame=None, part=None, target=None, reference="camera", T_reference_camera=None,
                      *, views=None, static_scene=False, masks=None, geometry=None):
-    """单帧用 frame,part,target 选择器测位移。多视角用 views，part 可省略。返回可见表面中心
-    pick_xyz_m、fixture_xyz_m 和 delta_m，不代表抓点或完整位姿。可传每机位的 T_reference_camera
-    和 masks={机位: {pick: 掩码, fixture: 掩码}}。可选 geometry 中的 pick_height_m、fixture_height_m
-    是参考系内的高度提示，兼容 ram_height_m、board_height_m。source 标注来源。优先传实例掩码。
-    无掩码时按水平桌面上的两层点云估计候选，不能确认身份。旧 peg/lpeg 可退回颜色候选。
-    掩码取选定实例的二维数组，如 $seg.masks.0。非同步图像只有在静态场景下才适合融合。
+    """Measure displacement in one frame with part and target selectors, or pass views for multiple cameras.
+    With views, part is optional. The visible surface centres pick_xyz_m and fixture_xyz_m and their
+    difference delta_m do not establish a grasp point or a full pose. Supply T_reference_camera per view
+    and prefer masks={camera: {pick: mask, fixture: mask}} with a 2D array per instance, e.g. $seg.selected_mask.
+    Optional geometry hints pick_height_m and fixture_height_m use reference-frame heights and accept
+    the aliases ram_height_m and board_height_m. Identify their origin in source. Without masks, two
+    height layers above a level table provide candidates of unknown identity. Legacy peg and lpeg modes
+    can use colour candidates. Fuse unsynchronised images only for a static scene.
     """
     if views is None and isinstance(frame, dict) and ("rgb" in frame or "depth" in frame):
         if not isinstance(part, dict) or not isinstance(target, dict):
@@ -230,10 +222,12 @@ def measure_assembly(frame=None, part=None, target=None, reference="camera", T_r
 def measure_end_levels(frame=None, first=None, second=None, reference=None, T_reference_camera=None,
                        *, views=None, fixture_xy=None, static_scene=False, masks=None, geometry=None,
                        axis_xy=(1., 0.)):
-    """单帧用 frame,first,second,reference 测两区高度。多视角用 views 沿参考系 axis_xy（默认 X）
-    测两端 Z 高度和绝对差 difference_mm。优先传 masks={机位: 工件掩码}。fixture_xy 和 geometry
-    中的 length_m、width_m、source 均可省略，缺省按实测可见范围取样，兼容 ram_length_m、slot_width_m。
-    掩码取选定实例的二维数组，如 $seg.masks.0。仅为测量，无法确认两端是否完整可见、插入或锁定。
+    """Measure the heights of two regions using frame, first, second and reference. With multiple views,
+    measure the two end heights along the reference axis_xy (default X) and their absolute difference_mm.
+    Prefer masks={camera: part_mask} with a 2D array for the selected instance, e.g. $seg.selected_mask.
+    The fixture_xy argument and geometry fields length_m, width_m and source are optional. By default,
+    sample the visible extent. The aliases ram_length_m and slot_width_m are supported.
+    Measurements alone cannot confirm full visibility of both ends, insertion or locking.
     """
     if views is None and fixture_xy is None and second is not None:
         return vision.measure_end_levels(frame, first, second, reference, T_reference_camera)

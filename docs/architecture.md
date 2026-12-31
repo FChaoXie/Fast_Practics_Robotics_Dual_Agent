@@ -25,7 +25,7 @@ flowchart TD
 | 模块 | 职责 |
 |---|---|
 | `harness/cell.py` | 读取工位清单、匹配角色、计算静态与动态坐标变换、装配后端 |
-| `harness/catalog.py` | 存放版本化规格、效果索引、组合步骤和参数引用。设备对象由会话提供 |
+| `harness/tool_contracts.py`、`harness/catalog.py` | 存放版本化规格、效果索引、组合步骤和参数引用。设备对象由会话提供 |
 | `harness/tools.py` | 注册单个工具和组合技能，绑定通用设备接口 |
 | `harness/planning.py` | 本地规划、模型请求和修订。首轮大纲与每次修订单独记录 |
 | `harness/session.py` | 推进步骤，保存已确认事实、失败信息、输入来源、待答问题和验收结果 |
@@ -38,6 +38,59 @@ flowchart TD
 | `harness/keyframes.py`、`active_view.py`、`manipulation.py`、`alignment.py`、`exploration.py` | 停稳取图、近距离复测、换视、试夹、试提、抓放和试探调度 |
 | `harness/recipes.py`、`expressions.py`、`extensions.py` | 内置任务、声明式计算和独立 Python 包调用 |
 | `harness/critic.py`、`review.py`、`review_candidates.py` | 终态自动复盘、离线验证、版本发布和回退 |
+
+## 执行与验收约定
+
+### 选择能力
+
+[目录](tools.md)按功能分成 11 类，兼容名称只列一次。任务、配方与技能均可跨类调用。选择入口时先看 `effect`、`canonical`、`bound` 和 `missing`，再检查签名、单位、参考系与副作用。设备写入、文件保存、图片入队、网络、子进程、变量和注册表变更分别记录。组合技能继承依赖的写入与副作用。自动重试和依赖重算会排除不可重复的操作。停止指令独立于普通运动和测量质量条件。
+
+```bash
+./run.sh catalog --platform piper --category manipulation
+./run.sh catalog --platform mujoco_dual --compare-with piper --category viewpoint
+```
+
+R 每轮收到全部名称的简表，按需用 `describe_tool(name)` 读取完整契约，用 `search_tools(category="vision")` 找候选。脚本可用 `session.search(category="geometry", resolve=True)`。扩展默认归入 `extensions`，也可在定义中指定已有类别。注册同名 Python 函数时必须显式选择 `replace=True`。向注册表添加内置名称后同步更新 `harness/tool_contracts.py`，重新生成目录并运行分类测试。
+
+| 意图 | 建议入口 | 执行边界 |
+| --- | --- | --- |
+| 计算相机姿态 | `propose_view` | 仅计算。旧效果名 `look_at` 仍匹配只读实现 |
+| 转动腕机 | `aim_camera` 或 `adjust_view` | 兼容名 `look_at(xyz=...)` 和 `reframe_sim` 也可能移动实体设备 |
+| 指定夹爪开度 | `set_gripper_width(width_m=...)` | `set_width` 与 `grip` 共享效果，回执只能说明指令执行情况 |
+| 试夹和试提 | `probe_grasp` 后接 `probe_lift` | 候选夹持不足以开始搬运。直接持物反馈缺失时，旧技能 `grasp_object` 返回缺口 |
+| 放置或持物对齐 | `place_object`、`align_objects` | 要求同臂同目标的有效持物证据。预持物需设备明确支持 `held_target_feedback` 且反馈新鲜，刚性标记由臂配置 `rigid_markers` 指定 |
+| 使用已选实例 | `segment` 或带框 `locate`，再引用 `$seg.instance_ref` | 像素框绑定原曝光。标识只用于新帧重定位，不会把旧掩膜或旧坐标视作当前值 |
+
+### 任务证据
+
+任务可显式指定 `intent` 为 `observe`、`action`、`transfer` 或 `assembly`。省略时使用中英文动作短语推断，复杂目标建议同时写明 `completion_criteria` 和可执行的 `verification`。意图描述验收要求，不授予设备权限。R 的修订无法覆盖原始目标。每个 `run_recipe` 结果按具体子工具标记证据类型，关节和末端反馈只能证明设备状态。
+
+- 最终观测使用 `value`，需要是最后相关动作之后产生的有效值。比较基线可写在 `target`。跨任务只通过调用方明确传入的 `task.inputs` 等数据共享常量，现场观测须重取。`remember` 在当前任务内生效。
+- `placed` 可指定 `arm`、`target`、`destination`、`destination_m`、`place_offset_m` 和 `tolerance_m`。执行器核对释放后两次测量与目标的偏差以及二者间的稳定性。`destination_m` 用操作臂基座系的米表示。
+- 装配验收单列对象与目的地、最终位置和装配状态。最后一项需要当前请求实际收到的有效图像或受信任 Python 扩展声明的 `evidence="assembled"` 且返回 `assembled=True`。图片内容由 R 判断，交付及新鲜度由 E 核对。未允许上传且缺本地状态证据时保留缺口。
+- 同一次曝光的像素、掩膜、深度、外参必须对应。多相机按子路径记录帧，任一必需相机失败会阻断后续依赖步骤。跨视角请显式使用重投影或配准，不能复用旧像素。手工重新输入的裸数值无法自动恢复来源。
+- 连续重拍相同问题不会重置估计次数。明确更换方法或补充新的 `evidence_needed` 可以继续测量。质量门槛失败时，修订可提出一个满足候选条件的腕机 `probe_view`，之后重新采样并执行原条件。没有候选不会自动生成物理动作。
+
+### 续跑和迁移
+
+物理工位 ID 用于共享互锁。断点还保存执行配置指纹，覆盖后端类型、角色、设备顺序、标定和运动检查。指纹不符或老断点缺指纹时，不恢复后端快照或执行原计划。先核对未决回执，使用原配置恢复，或建立新任务重新绑定与观测。配置相同仍不能证明现场未发生变化。
+
+`ABORTED` 和 `PARTIAL` 均保留原记录。续跑会清除旧计划和相关现场事实。`/retry` 无权重发原动作。先通过 `/steps` 提供只读反馈或采集步骤，下一批计划再基于新证据决定动作。`NOT_SENT` 只用于确认未发送的情况。未决回执与软件锁的处理见[恢复说明](recovery.md)。
+
+通用角色层支持按资源匹配。当前 PiPER 胶囊检查只支持一条运动臂与一条静止对臂，多于两臂或双臂缺模型时明确拒发。普通动作不自动改用另一台设备。任务若要求特定能力，可设置 `constraints.required_capabilities`，目前支持 `guarded_contact` 和 `contact_preview`。它在普通发令前检查所选臂是否具备该能力，真实探触仍需显式 `probe_contact`。
+
+`search_vocabulary` 可在任务或工位中配置。例如下列配置可将“手眼相机里，开关在工装右上角”解析为相机限定的搜索建议。未能解析的文字仍交给 R，建议本身不能用作验收证据。
+
+```json
+{
+  "search_vocabulary": {
+    "targets": {"switch": ["开关"]},
+    "references": {"fixture": ["工装"]},
+    "cameras": {"left_wrist": ["手眼相机"]},
+    "default_camera": "left_wrist"
+  }
+}
+```
 
 ## 新增任务
 
@@ -56,7 +109,7 @@ flowchart TD
 
 - 每个步骤使用 `tool`、可选 `as`、`args`、`roles`。引用 `$名称.字段` 取得先前结果，`$roles.角色` 取得本步骤设备。设备分配优先处理选择最少的角色，同一步不同角色独占，后续步骤可以复用设备。要持续使用上一阶段的臂，可以传 `$joints.arm`。
 - `alternatives` 可以列出相同效果和参数语义的其他观测方法。未固定相机时先逐台取图，再尝试替代方法。明确指定机位时保留该选择。
-- `advice/任务名.json` 可以为按效果检索的任务设置 `prefer` 顺序。删除建议不影响目录。任务中的 `budget.captures` 可用于限制实验采集次数。不填时自动换机按现有相机列表遍历。模型失败修订默认一次，可用 `budget.replans` 修改。模型主动提出的下一轮 `replan` 属于正常规划。
+- `advice/任务名.json` 可以为按效果检索的任务设置 `prefer` 顺序。删除建议不影响目录。任务中的 `budget.captures` 可用于限制实验采集次数。不填时自动换机按现有相机列表遍历。视觉、几何和通用工具每个独立故障默认最多修复五次，本地与模型共享该额度。其他阶段的模型修订默认一次，可用 `budget.replans` 进一步限制。模型主动提出的下一轮 `replan` 属于正常规划。
 - `verification` 支持 `region_quality_v1`、`measured`、`grasp`、`grasp_candidate`、`placed`、`aligned`、`view_candidate`、`present`、`near`、`equals` 和嵌套的 `all`。默认读取上一步结果。用 `value` 指定已有观测，例如 `"$reading.width_m"`。数值误差容差 `atol` 仅在执行后验收该结果时使用。没有本地实现时，可用 `{"id":"model"}` 让 R [按条件逐项复核](autonomy.md#e-如何判断成功)。新规则可以传给 `ToolSession(verifiers={"自定义ID": fn})`，函数接收 `rule, facts, last`，返回缺口列表。验收条件应指向独立反馈，避免把期望值或指令本身作为观测。
 
 ## 新增工具和技能

@@ -1,8 +1,13 @@
 """Offline contract tests. No endpoint, accelerator, checkpoint or device is used."""
 from importlib.util import find_spec
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
 
+import cv2
 import numpy as np
 
 from harness import Journal, ToolSession, Workcell, build_catalog, read_cell
@@ -33,13 +38,86 @@ class ModelTools(TestCase):
         self.cell = Workcell(*read_cell("sim"))
         self.addCleanup(self.cell.backend.close)
         self.catalog = build_catalog()
-        self.s = ToolSession(self.cell, journal=db, catalog=self.catalog)
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        save = patch.dict(os.environ, HARNESS_SAVE_SAM3="1")
+        save.start()
+        self.addCleanup(save.stop)
+        self.s = ToolSession(self.cell, journal=db, catalog=self.catalog, library=self.root / "library")
         self.frame = self.s.call_tool("capture")
         red = self.frame["rgb"][:, :, 0] == 218
         blue = self.frame["rgb"][:, :, 2] == 227
         self.segment = Mock(return_value=([red, blue], [.93, .86]))
         self.refine = Mock(return_value=np.full(red.shape, .43))
         register(self.catalog, segmenter=self.segment, refiner=self.refine)
+
+    def review(self):
+        events = self.s.log.events(self.s.active_job_id)
+        event, = [e for e in events if e["kind"] == "sam3_review"]
+        folder = Path(event["directory"])
+        self.assertEqual(folder.parent, self.root / "sam3" / self.s.active_job_id)
+        return folder, json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
+
+    def test_review_full_masks_and_transparent_crops_are_pixel_exact(self):
+        rgb = self.frame["rgb"].copy()
+        self.segment.return_value[0][0][3, 3] = False
+        target = "../RAM module<script>1</script>"
+        result = self.s.call_tool("segment", frame=self.frame, target=target, threshold=.65)
+        folder, meta = self.review()
+        self.assertEqual(meta["target"], target)
+        self.assertEqual(meta["threshold"], .65)
+        self.assertEqual(meta["objects"], result["objects"])
+        self.assertFalse(meta["cached"])
+        self.assertEqual(meta["frame_id"], self.frame["frame_id"])
+        self.assertNotIn("directory", result)
+        self.assertFalse(self.s.pending_images)
+        page = (folder.parent / "index.html").read_text(encoding="utf-8")
+        self.assertIn('<html lang="en">', page)
+        self.assertIn("SAM3 segmentation review", page)
+        self.assertNotIn("<script>", page)
+        self.assertIn("&lt;script&gt;", page)
+        self.assertIn("cutout_001.png", page)
+        np.testing.assert_array_equal(self.frame["rgb"], rgb)
+        np.testing.assert_array_equal(cv2.imread(str(folder / "original.png")), rgb[:, :, ::-1])
+        self.assertTrue((folder / "overlay.png").is_file())
+        for obj, mask in zip(result["objects"], result["masks"]):
+            i = obj["index"]
+            saved = cv2.imread(str(folder / f"mask_{i:03d}.png"), cv2.IMREAD_UNCHANGED)
+            np.testing.assert_array_equal(saved, mask * 255)
+            cutout = cv2.imread(str(folder / f"cutout_{i:03d}.png"), cv2.IMREAD_UNCHANGED)
+            x, y, w, h = obj["bbox_px"]
+            part = mask[y:y+h, x:x+w]
+            np.testing.assert_array_equal(cutout[:, :, 3], part * 255)
+            np.testing.assert_array_equal(cutout[part, :3], rgb[y:y+h, x:x+w, ::-1][part])
+            self.assertFalse(cutout[~part].any())
+        self.s.call_tool("locate", frame=self.frame, target=target, threshold=.65)
+        other, cached = self.review()
+        self.assertNotEqual(folder, other)
+        self.assertTrue(cached["cached"])
+        self.assertEqual(cached["path"], "direct.1")
+        self.assertEqual(self.segment.call_count, 1)
+
+    def test_review_empty_predictions_and_contrast(self):
+        self.segment.return_value = [], []
+        self.s.call_tool("segment", frame=self.frame, target="missing part")
+        folder, meta = self.review()
+        self.assertEqual(meta["gaps"], ["target_not_found"])
+        self.assertEqual(set(p.name for p in folder.iterdir()), {"original.png", "metadata.json", "contrast.png"})
+        np.testing.assert_array_equal(cv2.imread(str(folder / "contrast.png")),
+                                      self.segment.call_args.args[0]["rgb"][:, :, ::-1])
+        self.assertIn("No detections", (folder.parent / "index.html").read_text(encoding="utf-8"))
+
+    def test_review_can_be_disabled_and_failed_writes_leave_predictions_intact(self):
+        with patch.dict(os.environ, HARNESS_SAVE_SAM3="0"):
+            self.s.call_tool("segment", frame=self.frame, target="part")
+        self.assertFalse((self.root / "sam3").exists())
+        with patch("harness.segmentation_review.cv2.imwrite", return_value=False):
+            result = self.s.call_tool("segment", frame=self.frame, target="part")
+        self.assertFalse(result["gaps"])
+        self.assertEqual(len(result["masks"]), 2)
+        self.assertFalse(list((self.root / "sam3" / self.s.active_job_id).iterdir()))
+        self.assertIn("sam3_review_error", [e["kind"] for e in self.s.log.events(self.s.active_job_id)])
 
     def test_instances_and_fused_depth_reuse_one_snapshot(self):
         call = self.s.call_tool
@@ -75,6 +153,15 @@ class ModelTools(TestCase):
         result = self.s.call_tool("depth", frame=self.frame)
         np.testing.assert_array_equal(result["depth"], self.frame["depth"])
         self.segment.assert_not_called()
+
+    def test_selected_object_shares_matching_refined_and_measured_depth(self):
+        self.segment.return_value = [self.segment.return_value[0][0]], [.93]
+        result = self.s.call_tool("locate", frame=self.frame, target="part")
+        self.assertEqual(result["selection_status"], "selected")
+        self.assertIs(result["selected_mask"], result["masks"][0])
+        self.assertIs(result["selected_object"], result["objects"][0])
+        self.assertAlmostEqual(result["selected_object"]["median_m"], .43)
+        self.assertAlmostEqual(result["selected_object"]["sensor_measurement"]["median_m"], .4)
 
     def test_empty_masks_are_observation_gaps(self):
         self.segment.return_value = [], []
@@ -160,7 +247,7 @@ class ModelTools(TestCase):
             _single_frame_tokens(None, ([tokens, tokens],))
 
     def test_task_can_use_masks_for_downstream_measurements(self):
-        task = dict(goal="获取第一个分割区域的补全深度",
+        task = dict(goal="Get the refined depth of the first segmented region",
                     steps=[{"tool": "capture", "as": "photo"},
                            {"tool": "locate", "as": "p", "args": {"frame": "$photo", "target": "part"}},
                            {"tool": "depth_stats", "args": {"mask": "$p.masks.0", "depth": "$p.depth"}}],

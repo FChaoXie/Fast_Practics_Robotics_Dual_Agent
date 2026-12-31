@@ -85,7 +85,9 @@ class PiperKinematics(unittest.TestCase):
             self.addCleanup(db.close)
             session = ToolSession(cell, journal=db)
             positions = []
-            for alias, key, flag in [("operator", "left", 1), ("observer", "rear", 0)]:
+            for alias in ("operator", "observer"):
+                key = self.config["aliases"][alias]
+                flag = int(key == "left")
                 target = session.call_tool("robot_fk", arm=alias, q_rad=self.q)
                 self.assertEqual((target["arm"], target["dh_is_offset"], target["gaps"]), (key, flag, []))
                 T = np.array(target["T_base_link6"])
@@ -196,7 +198,7 @@ class PiperKinematics(unittest.TestCase):
             self.assertEqual(set(inspect("piper")), {"left", "rear"})
             driver.assert_not_called()
             driver.return_value.bus.GetPiperFirmwareVersion.side_effect = [-0x4AF, "S-V1.", "S-V1.6-2"]
-            report = inspect("piper", "operator", True)["left"]
+            report = inspect("piper", "operator", True)[self.config["aliases"]["operator"]]
             self.assertEqual(report["firmware_nominal_dh_is_offset"], 0)
             self.assertTrue(report["configured_model_matches_firmware"])
             self.assertFalse(report["same_nominal_model"])

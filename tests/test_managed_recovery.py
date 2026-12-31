@@ -49,7 +49,7 @@ class Managed(unittest.TestCase):
             return data
         self.backend.call = partial
         advisor = Mock(spec=["plan"])
-        t = {"goal": "先复测，再调夹爪", "verification": WIDTH, "steps": [
+        t = {"goal": "Remeasure before adjusting the gripper", "verification": WIDTH, "steps": [
             {"tool":"measure","as":"result","args":{"camera":"fixed","selector":RED}},
             {"tool":"check_quality","args":{"measurement":"$result","min_valid_fraction":.9}},
             MOVE, READ]}
@@ -62,18 +62,18 @@ class Managed(unittest.TestCase):
     def test_failed_explicit_quality_check_cannot_be_removed_by_replanning(self):
         advisor = Mock(spec=["plan"])
         advisor.plan.return_value = {"steps": [MOVE, READ]}
-        t = {"goal":"质量判定","verification":WIDTH, "steps":[
+        t = {"goal":"Assess quality","verification":WIDTH, "steps":[
             {"tool":"measure","args":{"camera":"fixed","selector":RED}},
             {"tool":"check_quality","args":{"measurement":"$measure","min_pixels":5000}}, MOVE, READ]}
         result = self.session.run(t, advisor=advisor, wait=False)
         self.assertEqual(result.status, "WAITING_INPUT")
-        self.assertIn("不能跳过", result.reason)
+        self.assertIn("cannot skip", result.reason)
         self.assertEqual(len(self.backend.writes), 0)
         self.assertEqual(self.advise(result, '/steps [{"tool":"enable_arm"}]').status, "WAITING_INPUT")
         self.assertEqual(len(self.backend.writes), 0)
 
     def test_motion_guard_nested_alias_and_model_cannot_weaken_requirement(self):
-        t = {"goal": "先观察", "verification": WIDTH,
+        t = {"goal": "Observe first", "verification": WIDTH,
              "constraints":{"quality_before_motion":{"camera":"fixed","selector":RED,
                  "criteria":{"min_valid_fraction":1., "reference_m":.41,"max_error_m":.001}}},
              "steps":[{"tool":"grip","args":{"width":.02}}, READ]}
@@ -90,14 +90,14 @@ class Managed(unittest.TestCase):
         self.assertEqual(len(self.backend.writes),1)
 
     def test_request_limit_preserves_human_advice_and_estimates(self):
-        model = Mock(side_effect=[{"question":"哪台相机？","estimated_rounds":3},
+        model = Mock(side_effect=[{"question":"Which camera?","estimated_rounds":3},
                                   {"steps":[{"tool":"measure","args":{"camera":"fixed"}}],
-                                   "outline":["用 measure 核对固定机位深度"], "estimated_rounds":2}])
+                                   "outline":["Check depth from the fixed camera with measure"], "estimated_rounds":2}])
         planner = ModelPlanner(model)
         self.session.planner = planner
         replies = iter(["fixed", "/extend"])
         self.session.on_pause = lambda r: {"advice": next(replies)}
-        result = self.session.run({"goal":"测量","verification":{"id":"measured"},
+        result = self.session.run({"goal":"Measure","verification":{"id":"measured"},
                                   "budget":{"requests":1}})
         self.assertEqual(result.status,"SUCCEEDED")
         self.assertEqual(model.call_count,2)
@@ -107,7 +107,7 @@ class Managed(unittest.TestCase):
         self.assertEqual(self.db.load(result.job_id)["expected_rounds"],2)
 
     def test_nested_call_extension_is_not_an_extra_model_request(self):
-        task = {"goal":"测量","steps":[{"tool":"measure"}],"verification":{"id":"measured"},
+        task = {"goal":"Measure","steps":[{"tool":"measure"}],"verification":{"id":"measured"},
                 "budget":{"calls":1,"requests":1}}
         result = self.session.run(task, advisor=None, wait=False)
         self.assertEqual(result.status,"WAITING_INPUT")
@@ -117,7 +117,7 @@ class Managed(unittest.TestCase):
     def test_pure_failure_cache_avoids_repeat_until_advice(self):
         probe = Mock(side_effect=ValueError("bad dimensions"))
         self.session.catalog.register("dimensions")(probe)
-        result = self.session.run({"goal":"计算","steps":[{"tool":"dimensions"}]},
+        result = self.session.run({"goal":"Compute","steps":[{"tool":"dimensions"}]},
                                   advisor=None, wait=False)
         self.assertIn("repeated_failure", result.reason)
         self.assertEqual(probe.call_count, 1)
@@ -131,7 +131,7 @@ class Managed(unittest.TestCase):
             return {"state":"IN_FLIGHT"} if op=="set_gripper_width" else result
         self.backend.call = send
         advisor = Mock(spec=["plan"])
-        task = {"goal":"读回","steps":[MOVE,READ],"verification":WIDTH}
+        task = {"goal":"Read back","steps":[MOVE,READ],"verification":WIDTH}
         result = self.session.run(task, advisor=advisor, wait=False)
         self.assertEqual(result.status,"RECONCILE")
         self.assertEqual(self.db.load(result.job_id)["position"],0)
@@ -143,7 +143,7 @@ class Managed(unittest.TestCase):
 
     def test_lock_never_released_by_planner_or_plain_advice(self):
         stop = self.session.call_tool("stop_motion")
-        task = {"goal":"读回","steps":[MOVE,READ],"verification":WIDTH}
+        task = {"goal":"Read back","steps":[MOVE,READ],"verification":WIDTH}
         advisor = Mock(spec=["plan"])
         def unlock():
             self.db.unlock_motion(self.cell.id,stop["lock_id"],"tester","simulated standstill")
@@ -153,10 +153,11 @@ class Managed(unittest.TestCase):
         self.assertEqual(result.status,"SUCCEEDED")
         advisor.plan.assert_not_called()
 
-    def test_real_workcell_default_withholds_image_from_model(self):
+    def test_real_workcell_can_withhold_image_from_model(self):
         self.cell.config["platform"]="piper"  # Synthetic backend remains installed.
+        self.cell.config["allow_image_upload"] = False
         model = Mock(return_value={"steps":[{"tool":"measure"}]})
-        task = {"goal":"查看","steps":[{"tool":"capture"},{"tool":"inspect_image",
+        task = {"goal":"Inspect","steps":[{"tool":"capture"},{"tool":"inspect_image",
                 "args":{"image":"$capture"}},{"tool":"replan"}],"verification":{"id":"measured"}}
         outcome=self.session.run(task, advisor=ModelPlanner(model),wait=False)
         self.assertEqual(outcome.status,"SUCCEEDED")

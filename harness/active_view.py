@@ -1,12 +1,15 @@
 """Local object observations and viewpoint selection. Never forwards pixels to a planner."""
 from __future__ import annotations
 
+from uuid import uuid4
+
 import numpy as np
 
 from . import geometry, vision
 from .action_feedback import MotionCheckGap
 from .execution import Invocation, NotDispatched
 from .journal import ActionReceipt, Unresolved, action_values, compact, same_action_value
+from .search_recovery import recover_region
 
 
 def pose(value):
@@ -87,21 +90,135 @@ class Stages:
         return self.remember(name, result)
 
 
+def _instances(ctx):
+    if ctx.path.startswith("direct"):
+        return ctx.session.__dict__.setdefault("_direct_instances", {})
+    return ctx.job.setdefault("visual_instances", {})
+
+
+def _reference_camera(frame, arm=None):
+    """T_reference_camera for either a stationary object or one carried by the TCP."""
+    if arm is None:
+        return pose(frame["T_world_camera"])
+    if frame.get("arm") != arm:
+        raise ValueError("The camera observation must include the carrying arm")
+    return np.linalg.solve(pose(frame["T_base_tcp"]), pose(frame["T_base_camera"]))
+
+
+def _footprint(frame, bbox, z):
+    x, y, w, h = bbox
+    return np.asarray([[*vision.deproject([u, v], z, frame["K"], frame.get("D")), 1.]
+                       for u in (x, x+w-1) for v in (y, y+h-1)])
+
+
+def _exposure(frame):
+    keys = ("camera", "frame_id", "color_device_frame_id", "depth_device_frame_id",
+            "color_device_time_s", "depth_device_time_s")
+    return {k: frame.get(k) for k in keys}
+
+
+def register_instance(ctx, frame, result, threshold):
+    """Store a measured footprint, not a transferable pixel box or segmentation index."""
+    mask = result.get("selected_mask")
+    if (ctx is None or mask is None or result.get("gaps") or not result.get("box_xyxy")
+            or not frame.get("frame_id") or not frame.get("camera") or frame.get("gaps")
+            or frame.get("pose_source") == "supplied_snapshot"
+            or frame.get("calibration_version") != ctx.cell.revision
+            or frame.get("last_action_id") != (ctx.session.log.latest_action(ctx.cell.id) or "")
+            or any(frame.get(k) is None for k in ("depth", "K", "T_world_camera"))):
+        return
+    z = vision.depth_stats(frame["depth"], mask)["median_m"]
+    if z is None:
+        return
+    points = _footprint(frame, result["selected_object"]["bbox_px"], z) @ _reference_camera(frame).T
+    token = uuid4().hex
+    _instances(ctx)[token] = dict(target=result["target"], points=points.tolist(), arm=None,
+                                   threshold=threshold, calibration=ctx.cell.revision, **_exposure(frame))
+    result["instance_ref"] = dict(instance_id=token, target=result["target"])
+
+
+def _instance(ctx, target):
+    if not isinstance(target, dict) or "instance_id" not in target:
+        return
+    row = _instances(ctx).get(target["instance_id"])
+    if (not row or row["calibration"] != ctx.cell.revision
+            or target != dict(instance_id=target["instance_id"], target=row["target"])):
+        raise ValueError("Unknown or changed instance_ref. Segment the target on a fresh RGB-D frame.")
+    return row
+
+
+def bind_instance(ctx, target, measurement, arm):
+    """Change the tracking frame only when a grasp or release was actually observed."""
+    row = _instance(ctx, target)
+    if row is None:
+        return
+    points = measurement.get("instance_points_camera")
+    if points is None:
+        raise ValueError("Missing measured instance footprint")
+    row.update(arm=arm, points=(np.asarray(points) @ _reference_camera(measurement, arm).T).tolist(),
+               **_exposure(measurement))
+
+
+def _project_instance(frame, row):
+    if (not frame.get("frame_id") or not fresh(row, frame)
+            or frame.get("calibration_version") != row["calibration"]
+            or frame.get("K") is None or frame.get("depth") is None):
+        return
+    try:
+        points = np.linalg.solve(_reference_camera(frame, row["arm"]), np.asarray(row["points"]).T).T
+    except (KeyError, ValueError, np.linalg.LinAlgError):
+        return
+    if not np.isfinite(points).all() or np.any(points[:, 2] <= 0):
+        return
+    uv = np.asarray([vision.project(p[:3], frame["K"], frame.get("D")) for p in points])
+    size = frame["rgb"].shape[1::-1]
+    if not np.isfinite(uv).all():
+        return
+    lo = np.maximum(0, np.floor(uv.min(axis=0)))
+    hi = np.minimum(size, np.ceil(uv.max(axis=0)) + 1)
+    if np.any(lo >= hi):
+        return
+    return np.r_[lo, hi].astype(int).tolist()
+
+
 def _measurement(ctx, frame, target):
-    if isinstance(target, dict):
-        return vision.measure_region(frame, **target)
+    reference = _instance(ctx, target)
+    options = {}
+    if reference is not None:
+        box = _project_instance(frame, reference)
+        if box is None:
+            return dict(gaps=["instance_relocalization_required"])
+        options = dict(box_xyxy=box, threshold=reference["threshold"])
+        target = reference["target"]
+    elif isinstance(target, dict):
+        if "box_xyxy" in target or "instance_ref" in target or "selected_mask" in target:
+            raise ValueError("Segment the original RGB-D frame with box_xyxy and pass $seg.instance_ref. "
+                             "Do not reuse an old pixel box or mask on a new capture.")
+        result = vision.measure_region(frame, **target)
+        recover_region(ctx, frame, target, result)
+        return result
     if not isinstance(target, str) or not target.strip():
         raise ValueError("Use a target selector or a nonempty object description")
     # Use SAM's mask but use actual sensor depth for physical evidence.
-    seg = ctx.call("segment", frame=frame, target=target)
-    if seg.get("gaps") or len(seg["masks"]) != 1:
-        return dict(gaps=seg.get("gaps") or ["ambiguous_instance"])
-    mask = seg["masks"][0]
-    stats = vision.mask_stats(mask)
+    seg = ctx.call("segment", frame=frame, target=target, **options)
+    if reference is not None and "instance_ref" in seg:
+        # This internal observation updates the caller's existing track.
+        _instances(ctx).pop(seg["instance_ref"]["instance_id"], None)
+    selection = seg.get("selection", {})
+    chosen = selection.get("selected_index", 0 if len(seg["masks"]) == 1 else None)
+    if seg.get("gaps") or chosen is None:
+        return dict(gaps=seg.get("gaps") or ["ambiguous_instance"], selection=selection,
+                    attempts=seg.get("attempts", []))
+    mask = seg["masks"][chosen]
+    stats = dict(vision.mask_stats(mask), selection=selection)
     stats.update(vision.depth_stats(frame.get("depth"), mask), gaps=[])
     points = vision.point_cloud(frame, mask)
     if len(points):
         stats["point_camera_m"] = np.median(points, axis=0).tolist()
+        if reference is not None:
+            stats["instance_points_camera"] = _footprint(frame, stats["bbox_px"], stats["median_m"]).tolist()
+            stats["prompt_box_xyxy"] = box
+            stats["source_frame_id"] = reference["frame_id"]
     else:
         stats["gaps"].append("missing_sensor_point")
     return stats
@@ -121,14 +238,15 @@ def measure(ctx, frame, target, criteria=None):
         if transform is not None and p is not None:
             m[f"point_{label}_m"] = (pose(transform) @ np.r_[xyz(p), 1.])[:3].tolist()
     metadata = {k: frame[k] for k in ("arm", "camera", "frame_id", "keyframe_path", "pose_source",
-                "T_base_tcp", "T_base_camera", "time_s", "color_device_frame_id", "depth_device_frame_id",
+                "T_base_tcp", "T_base_camera", "T_world_camera", "time_s", "color_device_frame_id", "depth_device_frame_id",
                 "color_device_time_s", "depth_device_time_s", "clock", "sync", "discarded_frames",
                 "calibration_version", "last_action_id") if k in frame}
     return dict(m, **metadata, target=target, quality=quality, gaps=gaps)
 
 
 def find_object(ctx, target, camera=None, arm=None, criteria=None, save=False):
-    """Locate one instance from an RGB selector (lower/upper, roi, component) or SAM text.
+    """Locate one instance from an RGB selector, SAM text, or $seg.instance_ref.
+    A reference reprojects the measured footprint and runs SAM again on the new frame.
     Return sensor-depth median point_camera_m, point_base_m when calibrated, pose and quality.
     save=True keeps one local RGB-D keyframe. No image upload.
     """

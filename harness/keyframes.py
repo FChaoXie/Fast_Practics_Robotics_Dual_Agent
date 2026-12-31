@@ -33,12 +33,13 @@ def _save(ctx, frame):
     return str(final)
 
 
-def _poses(ctx, arms, settings):
+def _poses(ctx, arms, settings, phase):
     poses = {}
     for key in arms:
         if ctx.cell.inventory.platform == "piper":
             from .feedback_monitor import wait_still
             sample = wait_still(ctx.cell, key, policy=settings)
+            ctx.event("stationary_feedback", path=ctx.path, phase=phase, arm=key, report=sample)
             if not sample.get("stable") or sample.get("gaps"):
                 return {}, sample.get("gaps") or ["arm_not_still"]
             poses[key] = sample["pose"]
@@ -87,8 +88,9 @@ def capture_keyframe(ctx, camera=None, arm=None, save=True):
     arms = list(dict.fromkeys(k for k in (arm, mount) if k is not None))
     if arms and ctx.session.log.outstanding(cell.id):
         return dict(camera=camera, gaps=["motion_not_completed"])
+    epoch = ctx.session.log.latest_action(cell.id)
     settings = policy_for(cell, ctx.job["task"])
-    before, gaps = _poses(ctx, arms, settings)
+    before, gaps = _poses(ctx, arms, settings, "before")
     if gaps:
         return dict(camera=camera, gaps=gaps)
     hardware = inv.platform == "piper"
@@ -102,15 +104,15 @@ def capture_keyframe(ctx, camera=None, arm=None, save=True):
         frame = ctx.call("capture", camera=camera)
     if frame.get("gaps"):
         return frame
-    after, gaps = _poses(ctx, arms, settings) if hardware else (before, [])
-    if gaps or arms and ctx.session.log.outstanding(cell.id):
+    after, gaps = _poses(ctx, arms, settings, "after") if hardware else (before, [])
+    if gaps or ctx.session.log.latest_action(cell.id) != epoch or arms and ctx.session.log.outstanding(cell.id):
         return dict(camera=camera, gaps=gaps or ["motion_not_completed"])
     changes, gaps = _pose_delta(before, after, settings) if hardware else ({}, [])
     if gaps:
         return dict(camera=camera, pose_delta=changes, gaps=gaps)
     frame = dict(frame, arm=arm, poses=before, poses_after=after, pose_delta=changes, gaps=[],
                  pose_source="stationary_bracket" if hardware else "simulator_snapshot",
-                 last_action_id=getattr(ctx.session, "last_action_id", ""))
+                 last_action_id=epoch or "")
     if arm is not None:
         frame["T_base_tcp"] = before[arm]["T_base_tcp"]
     if mount and (hardware or frame.get("T_world_camera") is None):

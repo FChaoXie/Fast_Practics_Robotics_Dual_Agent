@@ -37,10 +37,10 @@ class ActionIdentity(unittest.TestCase):
         for changes in (dict(q_rad=[.00001] * 6), dict(speed_percent=31), dict(trajectory_steps=4),
                         dict(options=dict(path=path, enabled=1)), dict(options=dict(path=path+1, enabled=True))):
             changed = dict(intent, args=dict(intent["args"], **changes))
-            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "新.*动作步骤"):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "new.*action step"):
                 submit(changed)
         for changes in (dict(calibration="v2"), dict(device="rear"), dict(operation="move_l")):
-            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "不能复用"):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "cannot reuse"):
                 submit(dict(intent, **changes))
         write.assert_called_once_with()
 
@@ -106,7 +106,7 @@ class ActionIdentity(unittest.TestCase):
                 self.log.save(job)
                 result = self.session.resume(job["id"])
                 self.assertEqual(result.status, "WAITING_INPUT")
-                self.assertIn("请规划新的动作步骤", result.reason)
+                self.assertIn("Plan a new action step", result.reason)
                 self.assertEqual(len(result.actions), 1)
                 # A new step may deliberately use the new target.
                 new = Invocation(self.session, job, "v2/0").invoke(step["tool"], job["steps"][0]["args"])

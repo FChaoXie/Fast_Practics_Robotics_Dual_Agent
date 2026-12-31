@@ -42,7 +42,7 @@ def main():
         if (result["gaps"] or result["depth_method"] != "lingbot_depth"
                 or z.shape != frame["depth"].shape or not result["filled_pixels"]
                 or point is None or not np.isfinite(point).all()):
-            raise RuntimeError("联合推理未通过，请核对模型、依赖和样例")
+            raise RuntimeError("Combined inference failed. Check the models, dependencies and sample data.")
 
 
 if __name__ == "__main__":

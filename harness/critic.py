@@ -4,6 +4,7 @@ from collections import Counter
 from contextlib import contextmanager, closing
 import json
 from pathlib import Path
+import re
 import sqlite3
 from statistics import mean
 
@@ -25,6 +26,11 @@ def _inspection():
 
 def _metrics(events):
     kinds = Counter(event["kind"] for event in events)
+    strategies = Counter(e.get("strategy", "other") for e in events if e["kind"] == "recovery")
+    # Older journals recorded rebuilding each upstream input as a separate recovery.
+    refreshes = strategies["refresh_input"] + kinds["fact_refresh"]
+    recoveries = kinds["recovery"] - strategies["refresh_input"] - strategies["human"]
+    requests = Counter(e.get("request_kind", "unclassified") for e in events if e["kind"] == "reasoning_request")
     final = next((e for e in reversed(events) if e["kind"] == "result"), {})
     status = final.get("status")
     success = status == "SUCCEEDED"
@@ -37,8 +43,25 @@ def _metrics(events):
     captures = sum(e["kind"] == "tool" and e["name"] == "capture" for e in events)
     # Count observed trial outcomes rather than each nested skill returning
     # the same observation. A resumed invocation can reuse a receipt.
-    trials = {}
-    for event in events:
+    trials, actions = {}, {}
+    repeated, cached = 0, False
+    for index, event in enumerate(events):
+        # A cached computation can surface again as its parent step's failure.
+        # Older histories only exposed same_error at the supervisor boundary.
+        if event["kind"] == "repeated_failure":
+            repeated += 1
+            cached = True
+        elif event["kind"] == "failure":
+            if event.get("same_error", 0) > 1 and not cached:
+                repeated += 1
+            cached = False
+        elif event["kind"] in ("progress", "plan", "result"):
+            cached = False
+        if event["kind"] in ("action", "motion_feedback", "reconcile"):
+            row = event.get("receipt") or event
+            state = row.get("state") or row.get("outcome")
+            if state:
+                actions[row.get("action_id") or index] = state
         if event["kind"] != "tool" or event.get("name") != "probe_lift":
             continue
         output = event.get("output")
@@ -49,16 +72,129 @@ def _metrics(events):
     return {
         "status": status, "success": success, "captures": captures,
         "planning_rounds": kinds["plan"], "reasoning_requests": kinds["reasoning_request"],
-        "recoveries": kinds["recovery"], "reconciliations": kinds["reconcile"],
+        "plan_revisions": max(0, kinds["plan"]-1), "request_counts": dict(requests),
+        "main_rounds": None if requests["unclassified"] else requests["main"],
+        "upstream_refreshes": refreshes, "frame_restores": kinds["frame_restored"],
+        "recoveries": recoveries, "local_recoveries": recoveries-strategies["model_revision"],
+        "model_recoveries": strategies["model_revision"], "recovery_events": kinds["recovery"],
+        "human_escalations": strategies["human"],
+        "reconciliations": kinds["reconcile"], "human_requests": kinds["human_request"],
+        "not_sent": sum(state == "NOT_SENT" for state in actions.values()),
+        "action_states": dict(Counter(actions.values())),
         "human_interventions": sum(e["kind"] == "advice" and e.get("matched") is True
                                    for e in events),
-        "repeated_failures": kinds["repeated_failure"],
+        "repeated_failures": repeated, "failed_computation_hits": kinds["repeated_failure"],
         "trial_lifts": len(trials), "verified_lifts": sum(trials.values()),
         "verified_lift_rate": mean(trials.values()) if trials else None,
-        "recovered": success if kinds["recovery"] else None,
+        "recovered": success if recoveries else None,
         "elapsed_ms": final.get("elapsed_ms", ms),
         "false_pass": success and not label if isinstance(label, bool) else None,
     }
+
+
+def redact_text(value):
+    """Limit free text in review evidence. Never include raw credentials or local file locations."""
+    return re.sub(r"(?i)(?:bearer\s+|sk-|(?:api.?key|authorization|secret|password|token|cookie|credential|serial)"
+                  r"['\"]?\s*[:=]\s*['\"]?(?:bearer\s+)?)\S+|data:[^\s,]+,\S+|https?://\S+|"
+                  r"/(?:media|mnt|home|root|tmp|workspace)/\S+", "[redacted]", str(value))[:350]
+
+
+def _failure_chain(events):
+    """Index fault evidence, including legacy nested calls that predate origin metadata."""
+    rows, failures, receipts = [], {}, {}
+    blocker = question = None
+    for index, event in enumerate(events):
+        kind = event["kind"]
+        row = dict(index=index, kind=kind)
+        if "seq" in event:
+            row["seq"] = event["seq"]
+        path = event.get("path")
+        if kind == "tool":
+            if path in receipts:
+                receipts[path]["tool"] = event.get("name")
+            # A new geometric candidate after rejection is evidence of following
+            # guidance, never evidence that the rejected command was sent.
+            output = event.get("output")
+            if (isinstance(output, dict) and blocker and blocker.get("category") == "controller_not_reached"
+                    and event.get("name") in ("check_motion", "plan_nearby", "check_arm_status")):
+                row.update(tool=event["name"], arm=output.get("arm"))
+                row.update({k: output[k] for k in ("reachable", "online", "motion_status",
+                                                   "controller_reached", "dispatch_ready") if k in output})
+                if output.get("inter_arm"):
+                    row["min_distance_m"] = output["inter_arm"].get("min_distance_m")
+                rows.append(row)
+            error = event.get("error")
+            if not error:
+                continue
+            # Nested calls finish inside-out. Preserve the first failing leaf.
+            failures.setdefault(str(error), (event.get("name"), path, index))
+            continue
+        if kind in ("progress", "plan"):
+            failures.clear()
+            receipts.clear()
+            continue
+        if kind == "failure":
+            origin = event.get("origin") or {}
+            step = event.get("step") or {}
+            error = str(event.get("error") or event.get("category") or "failure")
+            tool, leaf_path, leaf_index = failures.get(error, (None, None, None))
+            receipt = receipts.get(origin.get("path") or leaf_path, {})
+            row.update(tool=origin.get("tool") or tool or step.get("tool"), parent=step.get("tool"),
+                       stage=event.get("recovery_stage"), reason=redact_text(error),
+                       category=event.get("category"), leaf_index=leaf_index,
+                       action_id=origin.get("action_id") or receipt.get("action_id"),
+                       state=origin.get("dispatch_state") or receipt.get("state"))
+            if "controller_not_reached" in error:
+                row.update(category="controller_not_reached", cause_stage="motion")
+            failures.clear()
+            receipts.clear()
+            blocker = row
+        elif kind == "recovery":
+            if event.get("strategy") == "refresh_input":
+                continue
+            row.update(strategy=event.get("strategy"), stage=event.get("stage"))
+        elif kind == "action":
+            receipt = event.get("receipt") or {}
+            row.update(action_id=receipt.get("action_id"), state=receipt.get("state"))
+            if receipt.get("path"):
+                receipts[receipt["path"]] = row
+            error = (receipt.get("details") or {}).get("error")
+            if error:
+                row["reason"] = redact_text(error)
+            if row["state"] in ("NOT_SENT", "UNKNOWN", "PENDING"):
+                blocker = row
+        elif kind == "inter_arm_recheck":
+            row["reason"] = redact_text(event.get("reason", ""))
+            row["feedback"] = {arm: {k: sample[k] for k in (
+                "motion_status", "controller_reached", "speed_rad_s", "age_s", "moving_joints") if k in sample}
+                for arm, sample in (event.get("feedback") or {}).items()}
+            blocker = row
+        elif kind in ("controller_wait", "motion_feedback", "reconcile"):
+            feedback = event.get("report") or event.get("feedback") or {}
+            row.update(action_id=event.get("action_id"), state=event.get("state") or event.get("outcome"))
+            row.update({k: feedback[k] for k in ("arm", "online", "controller_reached", "stationary",
+                                                 "dispatch_ready", "gaps") if k in feedback})
+            if feedback.get("gaps"):
+                row["reason"] = redact_text(", ".join(map(str, feedback["gaps"])))
+                if kind == "controller_wait" and blocker and blocker.get("category") == "controller_not_reached":
+                    blocker = dict(blocker, wait_result=row["reason"])
+                else:
+                    blocker = row
+        elif kind == "advice" and event.get("matched"):
+            row.update(text=redact_text(event.get("text", "")), matched=True)
+        elif kind == "clarification":
+            row["reason"] = redact_text(event.get("reason", ""))
+            question = row
+        elif kind in ("budget_exhausted", "assessment_rejected") or (kind == "verification" and event.get("gaps")):
+            row["reason"] = redact_text(event.get("reason") or event.get("gaps") or kind)
+            blocker = row
+        elif kind == "result" and event.get("status") == "SUCCEEDED":
+            blocker = question = None
+            continue
+        else:
+            continue
+        rows.append(row)
+    return rows, blocker or question
 
 
 def analyze(events):
@@ -69,6 +205,12 @@ def analyze(events):
     measured = False
     for index, event in enumerate(events):
         kind = event["kind"]
+        if kind == "recovery" and event.get("strategy") == "refresh_input":
+            continue
+        if first is None and kind == "action" and (event.get("receipt") or {}).get("state") in ("NOT_SENT", "UNKNOWN"):
+            first = {"index": index, "name": kind, "reason": event["receipt"]["state"]}
+            if "seq" in event:
+                first["seq"] = event["seq"]
         if kind not in ("tool", "recovery", "verification", "failure", "repeated_failure"):
             continue
         name = event.get("name", kind)
@@ -90,7 +232,9 @@ def analyze(events):
         else:
             continue
         if first is None:
-            first = {"index": index, "name": name, "reason": reason}
+            first = {"index": index, "name": name, "reason": redact_text(reason)}
+            if "seq" in event:
+                first["seq"] = event["seq"]
         if kind == "tool" and any(tag in str([reason, gaps]).lower()
                for tag in ("depth", "valid_fraction", "spread_m")):
             camera = (output.get("camera") or event.get("camera")
@@ -102,11 +246,13 @@ def analyze(events):
     if depth_issues:
         advice.append({"effect": "region_depth_statistics",
                        "prefer": ["measure"],
-                       "on_insufficient_depth": "切换到能看到同一目标的另一台相机，使用新帧复测。"})
+                       "on_insufficient_depth": "Switch to another camera that sees the same target and measure a fresh frame."})
     elif first:
         advice.append({"inspect_event": first["index"],
-                       "note": "先核对首次异常的观测或回执，再判断是否需要替换工具。"})
+                       "note": "Check the first abnormal observation or receipt before deciding whether to switch tools."})
+    chain, blocker = _failure_chain(events)
     report = {"metrics": _metrics(events), "first_deviation": first,
+              "failure_chain": chain, "final_blocker": blocker,
               "tool_versions": dict(versions), "depth_issue_events": dict(depth_issues),
               "advice": advice}
     if measured:
@@ -121,6 +267,8 @@ def _aggregate(traces):
               "false_passes": sum(labels) if labels else None}
     for field, key in [("success", "success_rate"), ("captures", "mean_captures"),
                        ("planning_rounds", "mean_planning_rounds"), ("recoveries", "mean_recoveries"),
+                       ("upstream_refreshes", "mean_upstream_refreshes"), ("plan_revisions", "mean_plan_revisions"),
+                       ("local_recoveries", "mean_local_recoveries"), ("model_recoveries", "mean_model_recoveries"),
                        ("reasoning_requests", "mean_reasoning_requests"),
                        ("human_interventions", "mean_human_interventions"),
                        ("verified_lift_rate", "mean_verified_lift_rate"), ("recovered", "recovery_rate"),

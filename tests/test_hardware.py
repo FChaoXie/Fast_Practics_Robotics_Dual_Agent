@@ -71,7 +71,7 @@ class HardwareTests(unittest.TestCase):
         self.addCleanup(db.close)
         with Workcell(self.config, self.cal, backend=self.hw) as cell:
             call = ToolSession(cell, journal=db).call_tool
-            stop = call("stop_motion", arm="operator")
+            stop = call("stop_motion", arm="left")
             receipt = stop["receipts"]["left"]
             self.assertEqual(receipt["state"], "IN_FLIGHT")
             self.assertFalse(stop["physical_stop_confirmed"])
@@ -92,6 +92,8 @@ class HardwareTests(unittest.TestCase):
             ("move_j", dict(q_rad=[0.] * 6, speed_percent=2.1)),
             ("move_j", dict(q_rad=[0.] * 6, speed_percent=101)),
             ("move_j", dict(q_rad=[0.] * 6, speed_percent=True)),
+            ("move_j", dict(q_rad=[0.] * 6, speed=10)),
+            ("move_l", dict(T_base_tcp=np.eye(4), speed_percent=10, nearby={})),
             ("move_l", dict(T_base_tcp=np.diag([1, 1, -1, 1]), speed_percent=10)),
             ("move_l", dict(T_base_tcp=np.zeros((4, 4)), speed_percent=10)),
             ("set_gripper_width", dict(width_m=-.001, effort_nm=.1)),

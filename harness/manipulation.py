@@ -7,7 +7,7 @@ from uuid import uuid4
 import numpy as np
 
 from .action_feedback import policy_for
-from .active_view import (Stages, activate_observe, find_object, fresh, measure,
+from .active_view import (Stages, activate_observe, bind_instance, find_object, fresh, measure,
                           options, pose, probe_view, xyz)
 from .alignment import alignment_step, orientation_error, placement_pose
 from .execution import Invocation
@@ -170,9 +170,9 @@ def _contact(feedback, width_m, contact_effort_nm, width_tol_m, before):
 
 
 def _observe_contact(ctx, target, arm, camera, width_m, contact_effort_nm, tolerance_m,
-                     grasp_offset_m, save=False):
+                     grasp_offset_m, save=False, *, observation=None):
     """Check a measured contact and the selected object's position relative to the fingers."""
-    m = _point(ctx, target, camera, arm, save)
+    m = _point(ctx, target, camera, arm, save) if observation is None else observation
     feedback = ctx.call("get_gripper_feedback", arm=arm)
     gaps = list(m["gaps"])
     policy = policy_for(ctx.cell, ctx.job["task"])
@@ -190,8 +190,15 @@ def _observe_contact(ctx, target, arm, camera, width_m, contact_effort_nm, toler
     if _stale(feedback, policy, m.get("before_capture_s"), before.get("sdk_timestamp")):
         gaps.append("stale_gripper_feedback")
     if not m["gaps"]:
+        tcp = pose(m["T_base_tcp"])
+        if grasp_offset_m is None:
+            grasp_offset_m = xyz(baseline.get("offset", [0., 0., 0.]))
+            if baseline.get("grasp_rotation") is not None:
+                # An alignment may have rotated the gripper about the object.
+                grasp_offset_m = tcp[:3, :3] @ np.asarray(baseline["grasp_rotation"]).T @ grasp_offset_m
+        m["grasp_offset_m"] = xyz(grasp_offset_m).tolist()
         center = xyz(m["point_base_m"]) + xyz(grasp_offset_m)
-        if np.linalg.norm(center - pose(m["T_base_tcp"])[:3, 3]) > tolerance_m:
+        if np.linalg.norm(center - tcp[:3, 3]) > tolerance_m:
             gaps.append("object_not_at_gripper")
     if gaps:
         _invalidate(ctx, arm, baseline)
@@ -211,9 +218,44 @@ def _track(before, after, tolerance_m):
     stamp = before["feedback"].get("sdk_timestamp")
     if stamp is not None and (after["feedback"].get("sdk_timestamp") or 0) <= stamp:
         return ["stale_gripper_feedback"]
-    delta = xyz(after["point_base_m"]) - xyz(before["point_base_m"])
-    tcp = pose(after["T_base_tcp"])[:3, 3] - pose(before["T_base_tcp"])[:3, 3]
-    return [] if np.linalg.norm(delta - tcp) <= tolerance_m else ["object_did_not_follow"]
+    local = np.linalg.solve(pose(before["T_base_tcp"]), np.r_[xyz(before["point_base_m"]), 1.])
+    expected = (pose(after["T_base_tcp"]) @ local)[:3]
+    return [] if np.linalg.norm(xyz(after["point_base_m"]) - expected) <= tolerance_m else ["object_did_not_follow"]
+
+
+def _holding_source(ctx, arm, target, observation):
+    """Trust only a lift from the current grasp or a fresh, target-aware device reading."""
+    if observation.get("gaps"):
+        return None
+    state = _grasp(ctx, arm, target)
+    feedback = observation["feedback"]
+    lift = state.get("lift")
+    if state.get("candidate") and lift:
+        # The placement tolerance must not weaken the original grasp evidence.
+        if _track(lift, observation, state["tolerance_m"]):
+            _invalidate(ctx, arm, state)
+            return None
+        return "observed_lift"
+    # A workcell may already hold an object when a job starts. A planner's
+    # assertion, a torque threshold or a jaw width cannot create this identity.
+    station = ctx.cell.inventory.devices[arm]
+    age = ctx.cell.config.get("feedback_monitor", {}).get("max_age_s")
+    stamp = feedback.get("sdk_timestamp")
+    if (station.get("held_target_feedback") is True and feedback.get("held") is True
+            and feedback.get("held_target") == compact(target)
+            and feedback.get("enabled") is True and feedback.get("faults") == []
+            and type(stamp) in (float, int) and type(age) in (float, int)
+            and np.isfinite([stamp, age]).all() and 0 <= time() - stamp <= age):
+        return "device_target"
+
+
+def _require_holding(ctx, arm, target, sample):
+    if sample["gaps"]:
+        return sample
+    source = _holding_source(ctx, arm, target, sample)
+    if source is None:
+        return dict(sample, held=None, gaps=["missing_confirmed_holding"])
+    return dict(sample, held=True, holding_source=source)
 
 
 def _at(start, p):
@@ -278,17 +320,20 @@ def probe_grasp(ctx, target, width_m=0., tolerance_m=None, arm=None, camera=None
     # The raw closure record alone (including an empty close) is not a
     # candidate. Only E may mark it after the same target was reobserved.
     state["candidate"] = True
+    state["grasp_rotation"] = pose(after["T_base_tcp"])[:3, :3].tolist()
+    bind_instance(ctx, target, after, arm)
     return dict(_evidence(ctx, arm, target, after, candidate=True, held=None), receipt=receipt)
 
 
 def probe_lift(ctx, target, lift_m, tolerance_m, width_m=None, arm=None, camera=None,
-               contact_effort_nm=None, grasp_offset_m=(0, 0, 0), speed_percent=None, save=False):
+               contact_effort_nm=None, grasp_offset_m=None, speed_percent=None, save=False):
     """Trial lift along base +Z after a successful probe_grasp on this arm and target.
     Require fresh width/effort and visual co-motion across the lift.
     Omit width_m and contact_effort_nm to reuse trial grasp settings.
     """
     arm = _worker(ctx, arm)
     state = _grasp(ctx, arm, target)
+    camera = camera or state.get("camera")
     if width_m is None:
         width_m = state.get("width_m", 0.)
     if contact_effort_nm is None:
@@ -317,6 +362,7 @@ def probe_lift(ctx, target, lift_m, tolerance_m, width_m=None, arm=None, camera=
         if rise <= tolerance_m or abs(rise - lift_m) > tolerance_m:
             gaps.append("lift_not_observed")
     if gaps:
+        _invalidate(ctx, arm, state)
         return dict(after, gaps=gaps, held=None, receipt=receipt)
     if state:
         state["lift"] = compact(after)
@@ -327,7 +373,8 @@ def probe_lift(ctx, target, lift_m, tolerance_m, width_m=None, arm=None, camera=
 def check_holding(ctx, target=None, tolerance_m=None, arm=None, camera=None, width_m=None,
                   contact_effort_nm=None, grasp_offset_m=None, save=False):
     """Read live width, measured torque and target position. Reuse a matching trial grasp.
-    Report held only after observed lift and fresh follow-up. Never command a motion.
+    Report held after an observed lift and fresh follow-up or target-aware device feedback.
+    Never command a motion.
     """
     arm = _worker(ctx, arm)
     state = _grasp(ctx, arm, target)
@@ -345,8 +392,6 @@ def check_holding(ctx, target=None, tolerance_m=None, arm=None, camera=None, wid
                     feedback=feedback, gaps=["missing_grasp_context"])
     if width_m is None:
         width_m = state.get("width_m", 0.)
-    if grasp_offset_m is None:
-        grasp_offset_m = state.get("offset", [0., 0., 0.])
     _metric(width_m, tolerance_m)
     threshold = _threshold(ctx, state.get("threshold") if contact_effort_nm is None else contact_effort_nm)
     current = _observe_contact(ctx, target, arm, camera or state.get("camera"), width_m, threshold,
@@ -360,8 +405,9 @@ def check_holding(ctx, target=None, tolerance_m=None, arm=None, camera=None, wid
         empty = _empty(current, threshold) or current["gaps"] == ["not_held"]
         return dict(current, held=False if empty else None, candidate=False,
                     holding_state="empty" if empty else "unknown")
-    return _evidence(ctx, arm, target, current, candidate=True, held=True if lifted else None,
-                     holding_state="held" if lifted else "candidate")
+    source = _holding_source(ctx, arm, target, current)
+    return _evidence(ctx, arm, target, current, candidate=True, held=True if source else None,
+                     holding_source=source, holding_state="held" if source else "candidate")
 
 
 def _pick_attempt(ctx, target, open_width_m, width_m, approach_m, lift_m, tolerance_m,
@@ -426,7 +472,7 @@ def pick_object(ctx, target, open_width_m=None, width_m=0., approach_m=None, lif
                 grasp_offset_m=(0, 0, 0), rotation=None, nearby=None, save_keyframes=(),
                 retry_candidates=()):
     """Locate, open, approach from base +Z, remeasure, close, trial lift and verify co-motion.
-    target is an RGB selector or text. grasp_offset_m maps observed point to TCP in base axes.
+    target is an RGB selector, text or $seg.instance_ref. grasp_offset_m maps observed point to TCP in base axes.
     Optional 3x3 rotation. Only confirmed empty grips may use retry_candidates with new
     grasp_offset_m or rotation. Omit openings and torque threshold for device-based inference.
     """
@@ -490,15 +536,17 @@ def _destination(ctx, destination, camera, arm):
 
 def place_object(ctx, target, destination, open_width_m=None, approach_m=None, tolerance_m=None,
                  width_m=None, arm=None, camera=None, speed_percent=None, effort_nm=None,
-                 contact_effort_nm=None, grasp_offset_m=(0, 0, 0), place_offset_m=(0, 0, 0),
+                 contact_effort_nm=None, grasp_offset_m=None, place_offset_m=(0, 0, 0),
                  nearby=None, save_keyframes=()):
     """Recheck held object, approach, verify co-motion, lower, release and withdraw along base +Z.
-    destination is object xyz in arm base or a visual landmark. Add place_offset_m to that point.
+    Require a verified lift or fresh independent target-aware device evidence.
+    destination is object xyz in arm base, a visual landmark or $seg.instance_ref. Add place_offset_m.
     Verify open fingers and two fresh observations within tolerance_m after withdrawal.
     """
     arm = _worker(ctx, arm)
     stages = Stages(ctx)
     state = _grasp(ctx, arm, target)
+    camera = camera or state.get("camera")
     if width_m is None:
         width_m = state.get("width_m", 0.)
     if contact_effort_nm is None:
@@ -510,16 +558,19 @@ def place_object(ctx, target, destination, open_width_m=None, approach_m=None, t
         raise ValueError("Expected open_width_m > width_m and positive approach_m")
     speed = options(speed_percent=speed_percent)
     def held():
-        return _observe_contact(ctx, target, arm, camera, width_m, contact_effort_nm,
-                                tolerance_m, grasp_offset_m)
+        observed = _observe_contact(ctx, target, arm, camera, width_m, contact_effort_nm,
+                                    tolerance_m, grasp_offset_m)
+        return _require_holding(ctx, arm, target, observed)
     start = stages.before("before_transport", "transport", held)
     if start["gaps"]:
         return start
+    if "release" not in stages.record:
+        bind_instance(ctx, target, start, arm)
     anchor = stages.before("destination", "transport", lambda: _destination(ctx, destination, camera, arm))
     if anchor["gaps"]:
         return anchor
     expected = xyz(anchor["point_base_m"]) + xyz(place_offset_m)
-    p = expected + xyz(grasp_offset_m)
+    p = expected + xyz(start["grasp_offset_m"])
     above = _at(start["T_base_tcp"], p + [0, 0, approach_m])
     stages.write("transport", "move_l", arm=arm, T_base_tcp=above, **speed, **options(nearby=nearby))
 
@@ -558,6 +609,7 @@ def place_object(ctx, target, destination, open_width_m=None, approach_m=None, t
     released = stages.before("open_feedback", "withdraw", lambda: check_open(lower))
     if released["gaps"]:
         return released
+    bind_instance(ctx, target, lower, None)
     stages.write("withdraw", "move_l", arm=arm, T_base_tcp=above, **speed)
     first = _point(ctx, target, camera, arm)
     if first["gaps"]:
@@ -581,8 +633,11 @@ def place_object(ctx, target, destination, open_width_m=None, approach_m=None, t
         gaps.append("object_not_separated_from_gripper")
     if gaps:
         return dict(last, placed=False, gaps=gaps, feedback=final["feedback"])
-    return _evidence(ctx, arm, target, last, placed=True, held=False,
-                     destination_m=expected.tolist(), previous_frame_id=first["frame_id"],
+    return _evidence(ctx, arm, target, last, placed=True, held=False, destination=destination,
+                     destination_m=expected.tolist(), place_offset_m=place_offset_m, tolerance_m=tolerance_m,
+                     measured_positions_m=[first["point_base_m"], last["point_base_m"]],
+                     error_m=max(float(np.linalg.norm(xyz(m["point_base_m"]) - expected)) for m in (first, last)),
+                     previous_frame_id=first["frame_id"],
                      release_action_id=receipt["action_id"], feedback=final["feedback"])
 
 
@@ -617,7 +672,8 @@ def align_objects(ctx, target, destination, tolerance_m, arm=None, camera=None, 
                   target_markers=(), destination_markers=(), R_base_goal=None,
                   rotation_tolerance_rad=None, max_rotation_rad=None, max_translation_m=None,
                   min_baseline_m=None):
-    """Align a rigidly held target to a landmark or base xyz. Remeasure after every step.
+    """Align a verified held object or a configured rigid marker to a landmark or base xyz.
+    Use an RGB selector, text or $seg.instance_ref. Recheck attachment and alignment after every step.
     Optional target_markers: one additional visual selector for yaw or two for 3D (+X, XY plane).
     Supply matching destination_markers or a 3x3 R_base_goal and rotation_tolerance_rad,
     max_rotation_rad and max_translation_m. Keep directed landmarks visible and distinct.
@@ -658,6 +714,11 @@ def align_objects(ctx, target, destination, tolerance_m, arm=None, camera=None, 
             R_base_goal, rotation_tolerance_rad, max_rotation_rad, min_baseline_m)):
         raise ValueError("Angular alignment requires target_markers observed on every frame")
     arm = ctx.cell.inventory.choose("arm", arm)
+    station = ctx.cell.inventory.devices[arm]
+    markers = station.get("rigid_markers", ())
+    rigid = isinstance(markers, (list, tuple)) and compact(target) in markers
+    baseline = _grasp(ctx, arm, target)
+    camera = camera or baseline.get("camera")
     mask = np.array([axis in axes for axis in "xyz"])
     stages = Stages(ctx)
 
@@ -666,6 +727,20 @@ def align_objects(ctx, target, destination, tolerance_m, arm=None, camera=None, 
         src = measure(ctx, frame, target)
         if src["gaps"]:
             return src
+        if not rigid:
+            if not station.get("gripper"):
+                return dict(src, gaps=["missing_confirmed_holding"])
+            if src.get("point_base_m") is None:
+                return dict(src, gaps=["missing_base_transform"])
+            if frame.get("pose_source") == "stationary_bracket":
+                src["before_capture_s"] = frame["poses"][arm].get("sdk_timestamp")
+            observed = _observe_contact(ctx, target, arm, camera, baseline.get("width_m", 0.),
+                                        _threshold(ctx, baseline.get("threshold")),
+                                        baseline.get("tolerance_m", tolerance_m), None, observation=src)
+            src = _require_holding(ctx, arm, target, observed)
+            if src["gaps"]:
+                return src
+        bind_instance(ctx, target, src, arm)
 
         def landmark(item):
             return (measure(ctx, frame, item) if isinstance(item, (dict, str))

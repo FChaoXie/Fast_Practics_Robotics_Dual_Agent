@@ -38,6 +38,45 @@ def gaps_of(result):
     return result.get("gaps") or result.get("quality", {}).get("gaps", [])
 
 
+def _placement_gaps(rule, source, facts):
+    """Recheck both post-withdrawal samples against the requested final position."""
+    allowed = {"id", "value", "arm", "target", "destination", "destination_m", "place_offset_m", "tolerance_m"}
+    unknown = sorted(rule.keys() - allowed)
+    if unknown:
+        return [f"unsupported_placement_field:{key}" for key in unknown]
+    if source.get("placed") is not True:
+        return ["missing_placed_observation"]
+    if (source.get("held") is not False or not source.get("release_action_id")
+            or not source.get("frame_id") or not source.get("previous_frame_id")
+            or source["previous_frame_id"] == source["frame_id"]):
+        return ["missing_placement_evidence"]
+    for field in ("destination", "place_offset_m"):
+        if field in rule and substitute(rule[field], facts) != source.get(field):
+            return [f"wrong_{field}"]
+    # When the request names only an anchor, do not let the execution step
+    # silently move that destination by adding an unrequested offset.
+    if ("destination" in rule and "destination_m" not in rule and "place_offset_m" not in rule
+            and source.get("place_offset_m") != [0., 0., 0.]):
+        return ["wrong_place_offset_m"]
+    tolerance = rule.get("tolerance_m", source.get("tolerance_m"))
+    if type(tolerance) not in (float, int) or not np.isfinite(tolerance) or tolerance < 0:
+        return ["invalid_placement_tolerance"]
+    try:
+        positions = np.asarray(source.get("measured_positions_m"))
+        goal = np.asarray(substitute(rule["destination_m"], facts)
+                          if "destination_m" in rule else source.get("destination_m"))
+    except (TypeError, ValueError):
+        return ["invalid_placement_coordinates"]
+    if (positions.shape != (2, 3) or goal.shape != (3,)
+            or any(v.dtype.kind not in "iuf" or not np.isfinite(v).all() for v in (positions, goal))):
+        return ["invalid_placement_coordinates"]
+    if np.any(np.linalg.norm(positions - goal, axis=1) > tolerance):
+        return ["object_outside_destination"]
+    if np.linalg.norm(positions[0] - positions[1]) > tolerance:
+        return ["object_not_stable"]
+    return []
+
+
 def verify(rule, facts, last, evidence=None):
     """Return a list of evidence gaps. No run-time safety or startup criteria."""
     kind = rule["id"]
@@ -55,12 +94,14 @@ def verify(rule, facts, last, evidence=None):
         source = (evidence or {}).get(value.get("observation_id"), {})
         key = {"grasp": "held", "grasp_candidate": "candidate"}.get(kind, kind)
         for field in ("arm", "target"):
-            if field in rule and source.get(field) != rule[field]:
+            if field in rule and source.get(field) != substitute(rule[field], facts):
                 return [f"wrong_{field}"]
+        if kind == "placed":
+            return _placement_gaps(rule, source, facts)
         if kind == "aligned":
             for field in ("destination", "axes", "rotation_mode", "offset_m", "R_base_goal",
                           "target_markers", "destination_markers"):
-                if field in rule and source.get(field) != rule[field]:
+                if field in rule and source.get(field) != substitute(rule[field], facts):
                     return [f"wrong_{field}"]
             for limit, field in (("tolerance_m", "error_m"), ("rotation_tolerance_rad", "rotation_error_rad")):
                 if limit in rule:
@@ -85,24 +126,24 @@ def verify(rule, facts, last, evidence=None):
 def proposed_rule(rule):
     """Only evidence-based predicates are accepted when R supplies a missing rule."""
     if not isinstance(rule, dict):
-        raise ValueError("R 须返回结构化验收条件")
+        raise ValueError("R must return structured acceptance criteria.")
     kind = rule.get("id")
     if kind == "all" and isinstance(rule.get("rules"), list) and rule["rules"]:
         for sub in rule["rules"]:
             proposed_rule(sub)
         return rule
     if not isinstance(kind, str) or not kind.strip() or kind == "all":
-        raise ValueError("空验收规则")
+        raise ValueError("The verification rule is empty.")
     if kind not in LOCAL_RULES:
         # An unavailable verifier is a request for evidence review, never a pass.
         return rule
     value = rule.get("value", "$last")
     if not isinstance(value, str) or not value.startswith("$") or value.startswith("$$"):
-        raise ValueError("验收必须引用实际结果")
+        raise ValueError("Verification must reference an observed result.")
     if kind in ("equals", "near") and ("target" not in rule or rule["target"] == value):
-        raise ValueError("验收目标不能与观测使用同一引用")
+        raise ValueError("The verification target and the observation must use different references.")
     if kind == "near" and not (np.isfinite(rule["atol"]) and rule["atol"] >= 0):
-        raise ValueError("需要有限非负的任务容差")
+        raise ValueError("The task tolerance must be finite and nonnegative.")
     return rule
 
 
@@ -118,13 +159,16 @@ def generated_source_gaps(rule, job, has_actions):
     origin = job.get("fact_tools", {}).get(key)
     if origin in {None, "remember", "create_skill", "create_tool", "publish_tool", "describe_tool",
                   "move_l", "move_j", "move_relative", "rotate_relative", "set_gripper_width",
-                  "grip", "set_width", "enable_arm", "stop_motion", "adjust_view", "look_at"}:
+                  "grip", "set_width", "enable_arm", "stop_motion", "adjust_view", "look_at", "aim_camera"}:
         return ["verification_requires_independent_observation"]
     if has_actions and (origin == "package_call" or rule["id"] == "present"):
         return ["physical_outcome_requires_measurement"]
     # These skills already produce a journal-backed verdict. Checking an
     # arbitrary field in their result cannot substitute for that verdict.
-    expected = {"grasp_object": "grasp", "probe_grasp": "grasp_candidate", "probe_lift": "grasp",
+    if origin == "check_holding" and rule["id"] not in ("grasp", "grasp_candidate"):
+        return ["verification_requires_grasp"]
+    expected = {"grasp_object": "grasp", "verify_grasp": "grasp",
+                "probe_grasp": "grasp_candidate", "probe_lift": "grasp",
                 "pick_object": "grasp", "place_object": "placed", "pick_and_place": "placed",
                 "align_objects": "aligned", "probe_alignment": "aligned"}.get(origin)
     if expected and rule["id"] != expected:

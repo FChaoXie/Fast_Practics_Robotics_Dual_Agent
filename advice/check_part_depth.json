@@ -1,1 +1,1 @@
-{"prefer":["inspect"],"note":"颜色能区分目标时，优先用单幅 RGB-D 的区域统计。"}
+{"prefer":["inspect"],"note":"When color distinguishes the target, prefer regional statistics from a single RGB-D frame."}

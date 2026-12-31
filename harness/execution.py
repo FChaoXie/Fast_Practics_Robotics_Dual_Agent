@@ -8,8 +8,8 @@ from .exploration import ESTIMATES
 from .verification import SkillResult, gaps_of
 from .compat_tools import record_artifacts, validate_frame_sources
 from .progress import calculation_key, charge, limits
-from .journal import MotionLocked, Unresolved
-from .action_feedback import MotionCheckGap, needs_inter_arm, prepare, refresh
+from .journal import ActionInterrupted, INTERRUPTED_STATES, MotionLocked, Unresolved
+from .action_feedback import MotionCheckGap, needs_dispatch_guard, needs_inter_arm, prepare, record_dispatch, refresh
 
 
 class NotDispatched(Exception):
@@ -21,35 +21,54 @@ class QualityGap(Exception):
 
 
 class Invocation:
-    def __init__(self, session, job, path, *, estimates=None):
+    def __init__(self, session, job, path, *, estimates=None, search_scope=None):
         self.session, self.cell = session, session.cell
         self.job, self.path = job, path
         self.estimates = estimates
+        self.search_scope = search_scope
         self.child = 0
+        self.dispatch = {}
 
     def event(self, kind, **fields):
         self.session.log.event(self.job["id"], kind, **fields)
 
     def submit(self, device, name, args):
+        self.dispatch = dict(device=device, operation=name)
         if name != "stop_motion":
+            if self.job.get("execution_profile") != self.cell.execution_profile():
+                raise NotDispatched("execution_profile_changed")
+            if self.job.get("reobserve") or self.job.get("reobserved_version") == self.job["version"]:
+                raise NotDispatched("reobserve first and issue a new plan after the observation")
+            required = self.job["task"].get("constraints", {}).get("required_capabilities", [])
+            if required:
+                from .contact_effects import providers
+                if not isinstance(required, list):
+                    raise NotDispatched("required_capabilities must be an array")
+                for role in required:
+                    if role not in ("guarded_contact", "contact_preview") or device not in providers(
+                            self.cell.inventory, self.cell.backend, role):
+                        raise NotDispatched(f"missing_capability: {role} for {device}")
             guard = self.job["task"].get("constraints", {}).get("quality_before_motion")
             if guard is not None and not self.session.log.has_receipt(self.job["id"], self.path):
                 if self.session.log.motion_lock(self.cell.id):
-                    raise MotionLocked("工位已锁停，需先人工核对")
+                    raise MotionLocked("The workcell is locked. An operator must check its state.")
                 if not isinstance(guard, dict) or not guard.get("criteria"):
-                    raise QualityGap("quality_before_motion 需要明确的 criteria")
+                    raise QualityGap("quality_before_motion requires explicit criteria")
                 step = dict(tool="inspect", args=guard)
                 value, error = self.session._run_step(self.job, step, {}, self.path + ".quality")
                 self.event("quality_gate", operation=name, observation=value, error=error)
                 if error:
-                    raise QualityGap(error)
+                    gap = QualityGap(error)
+                    if self.job.get("failure_origin"):
+                        gap._fpma_origin = dict(self.job["failure_origin"], device=device)
+                    raise gap
             if self.session.log.load(self.job["id"])["signal"] in ("pause", "cancel"):
                 raise NotDispatched("operator control")
         guard = None
         if name != "stop_motion":
             log = self.session.log
             if log.motion_lock(self.cell.id):
-                raise MotionLocked("工位已锁停，需人工核实并解除软件锁")
+                raise MotionLocked("The workcell is locked. An operator must check its state and release the software lock.")
             pending = log.outstanding(self.cell.id)
             if pending and (pending["job"] != self.job["id"] or pending["path"] != self.path):
                 raise Unresolved(log._receipt(pending))
@@ -66,22 +85,29 @@ class Invocation:
 
         def send():
             # A concurrent NOT_SENT transition can make a former replay a new write.
-            if guard is None and needs_inter_arm(self.cell, name):
-                return dict(state="NOT_SENT", error="inter_arm_unchecked", inter_arm_rejected=True)
+            if guard is None and needs_dispatch_guard(self.cell, name):
+                reason = "inter_arm_unchecked" if needs_inter_arm(self.cell, name) else "active_arm_unchecked"
+                return dict(state="NOT_SENT", error=reason, dispatch_rejected=True)
             if guard is not None:
                 try:
                     guard.recheck()
                 except MotionCheckGap as exc:
-                    return dict(state="NOT_SENT", error=str(exc), inter_arm_rejected=True)
+                    return dict(state="NOT_SENT", error=str(exc), dispatch_rejected=True)
+            if name != "stop_motion":
+                if self.job.get("execution_profile") != self.cell.execution_profile():
+                    return dict(state="NOT_SENT", error="execution_profile_changed")
                 if self.session.log.motion_lock(self.cell.id) or self.session.log.load(self.job["id"])["signal"]:
                     return dict(state="NOT_SENT", error="operator control")
             return self.cell.backend.call(device, name, **args)
 
         receipt = self.session.log.submit(self.cell.id, self.job["id"], self.path, intent, send)
-        if receipt.state == "NOT_SENT" and receipt.details.get("inter_arm_rejected"):
+        record_dispatch(self.job, receipt, device, name)
+        self.dispatch.update(action_id=receipt.action_id, dispatch_state=receipt.state)
+        if receipt.state == "NOT_SENT" and (receipt.details.get("dispatch_rejected") or receipt.details.get("inter_arm_rejected")):
             reason = receipt.details["error"]
             self.job.setdefault("last_motion_check", {}).update(gaps=[reason], dispatch_rejected=True)
-            self.event("inter_arm_rejected", path=self.path, reason=reason)
+            self.event("inter_arm_rejected" if needs_inter_arm(self.cell, name) else "active_arm_rejected",
+                       path=self.path, reason=reason)
             raise MotionCheckGap(reason)
         if receipt.state == "IN_FLIGHT" and name != "stop_motion":
             receipt = refresh(self.session, self.job, receipt)
@@ -93,6 +119,8 @@ class Invocation:
                                   and self.cell.inventory.platform in ("sim", "mujoco"))
                 if not virtual_report:
                     raise Unresolved(receipt)
+        if receipt.state in INTERRUPTED_STATES:
+            raise ActionInterrupted(receipt)
         if receipt.state == "NOT_SENT":
             raise NotDispatched(receipt.details.get("error", "NOT_SENT"))
         self.session.last_action_id = receipt.action_id
@@ -109,7 +137,7 @@ class Invocation:
         # estimation boundary (inspect -> measure -> measure_region counts once).
         collect = self.estimates is not None and name in ESTIMATES
         child = Invocation(self.session, self.job, f"{self.path}.{self.child}",
-                           estimates=None if collect else self.estimates)
+                           estimates=None if collect else self.estimates, search_scope=self.search_scope)
         result = child.invoke(name, args)
         if collect:
             self.estimates.append((name, args, result, ", ".join(gaps_of(result))))
@@ -120,6 +148,7 @@ class Invocation:
         spec = catalog.specs[name]
         fields = dict(name=name, version=spec.version, path=self.path, args=args)
         start = time.perf_counter()
+        key = None
         try:
             if (name in ("pick_object", "pick_and_place", "place_object")
                     and "calls" not in self.job["task"].get("budget", {})):
@@ -149,11 +178,22 @@ class Invocation:
                     cache[key] = f"{type(exc).__name__}: {exc}"[:256]
                 raise
             if name == "capture":
-                output["last_action_id"] = getattr(self.session, "last_action_id", "")
+                output["last_action_id"] = self.session.log.latest_action(self.cell.id) or ""
+            if name == "measure_region":
+                from .search_recovery import recover_region
+                recover_region(self, args.get("frame"), {k: v for k, v in args.items() if k != "frame"}, output)
             record_artifacts(self.session, name, args, output)
             fields["output"] = output
+            gaps = tuple(gaps_of(output))
+            previous = self.job.get("failure_origin", {})
+            if gaps and not (previous.get("path", "").startswith(self.path + ".") and
+                             any(gap in previous.get("gaps", ()) for gap in gaps)):
+                origin = dict(tool=name, path=self.path, gaps=gaps, **self.dispatch)
+                for field in ("arm", "camera"):
+                    if isinstance(args.get(field), str):
+                        origin[field] = args[field]
+                self.job["failure_origin"] = fields["origin"] = origin
             if spec.kind == "skill":
-                gaps = tuple(gaps_of(output))
                 measured = output.get("measurement", output) if isinstance(output, dict) else {}
                 measured = measured if isinstance(measured, dict) else {}
                 evidence = tuple(filter(None, [measured.get("frame_id"), measured.get("action_id")]))
@@ -163,6 +203,20 @@ class Invocation:
             return output
         except Exception as exc:
             fields["error"] = f"{type(exc).__name__}: {exc}"
+            # Preserve the leaf and its actual dispatch boundary through nested skills.
+            # An unrelated exception raised later by a wrapper starts a new trace.
+            origin = getattr(exc, "_fpma_origin", None) or getattr(exc.__cause__, "_fpma_origin", None)
+            if not origin:
+                origin = dict(tool=name, path=self.path, exception=type(exc).__name__,
+                              detail=str(exc)[:320], **self.dispatch)
+                for field in ("arm", "camera"):
+                    if isinstance(args.get(field), str):
+                        origin[field] = args[field]
+                if isinstance(exc, (TypeError, ValueError, KeyError, IndexError, ArithmeticError)):
+                    origin["deterministic"] = True
+                if key:
+                    origin["calculation_key"] = key
+            exc._fpma_origin = self.job["failure_origin"] = fields["origin"] = origin
             raise
         finally:
             self.event("tool", elapsed_ms=1000*(time.perf_counter()-start), **fields)

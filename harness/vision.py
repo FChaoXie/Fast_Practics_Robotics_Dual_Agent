@@ -10,9 +10,22 @@ def color_mask(image, lower, upper):
     return np.all((rgb >= lower) & (rgb <= upper), axis=-1)
 
 
+def binary_mask(mask, shape=None):
+    """Validate one instance before any Boolean conversion or NumPy broadcasting."""
+    pixels = np.asarray(mask)
+    if pixels.ndim != 2 or (shape is not None and pixels.shape != tuple(shape)):
+        raise ValueError("Expected one H×W mask matching the image, select $seg.selected_mask")
+    if pixels.dtype.kind == "b":
+        return pixels
+    if pixels.dtype.kind not in "iuf" or not any(
+            np.all((pixels == 0) | (pixels == on)) for on in (1, 255)):
+        raise ValueError("Expected a binary mask (0/1 or 0/255)")
+    return pixels.astype(bool)
+
+
 def mask_stats(mask):
-    """Count nonzero pixels and report centroid, inclusive box and xywh bounding box in pixels."""
-    y, x = np.nonzero(mask)
+    """Count pixels in a binary mask and report centroid, inclusive box and xywh bounding box."""
+    y, x = np.nonzero(binary_mask(mask))
     center = [float(x.mean()), float(y.mean())] if x.size else None
     return {
         "pixels": int(x.size),
@@ -28,9 +41,8 @@ def depth_stats(depth, mask=None):
     """Summarize measured depth only. Keep invalid pixels in the denominator."""
     if mask is None:
         mask = np.ones(np.shape(depth), dtype=bool) if depth is not None else np.empty(0, bool)
-    mask = np.asarray(mask, dtype=bool)
-    if depth is not None and mask.shape != np.shape(depth):
-        raise ValueError("深度与掩码尺寸不一致")
+    else:
+        mask = binary_mask(mask, np.shape(depth) if depth is not None else None)
     count = int(mask.sum())
     values = np.asarray(depth)[mask] if depth is not None else np.empty(0)
     values = values[np.isfinite(values) & (values > 0)]
@@ -73,12 +85,14 @@ def _transform(xyz, T):
 
 def _cloud(frame, mask, T):
     """Return points and source pixels in raster order, preserving association."""
+    if mask is not None:
+        mask = binary_mask(mask, np.shape(frame["depth"]) if frame.get("depth") is not None else None)
     if frame.get("depth") is None or frame.get("K") is None:
         return np.empty((0, 3)), ([], [])
     depth = np.asarray(frame["depth"])
     valid = np.isfinite(depth) & (depth > 0)
     if mask is not None:
-        valid &= np.asarray(mask, dtype=bool)
+        valid &= mask
     y, x = np.nonzero(valid)
     if not x.size:
         return np.empty((0, 3)), (y, x)
@@ -88,14 +102,14 @@ def _cloud(frame, mask, T):
 
 
 def point_cloud(frame, mask=None, T_reference_camera=None):
-    """Nx3 observed points in the camera frame, or a supplied reference frame."""
+    """Nx3 camera or reference points. Use one aligned binary mask ($seg.selected_mask) or omit for the whole image."""
     return _cloud(frame, mask, T_reference_camera)[0]
 
 
 def _metadata(frame):
-    return {key: frame.get(key) for key in (
-        "camera", "frame_id", "time_s", "clock", "sync", "calibration_version"
-    )}
+    return {key: frame[key] for key in (
+        "camera", "frame_id", "time_s", "clock", "sync", "calibration_version", "last_action_id", "stale"
+    ) if key in frame}
 
 
 def _select(mask, component):
@@ -167,7 +181,7 @@ def check_quality(measurement, min_pixels=None, min_valid_fraction=None, max_spr
         if threshold is not None and (not np.isfinite(threshold) or threshold < 0
                 or label == "min_valid_fraction" and threshold > 1
                 or label.endswith("pixels") and int(threshold) != threshold):
-            raise ValueError(f"无效质量阈值 {label}")
+            raise ValueError(f"Invalid quality threshold {label}")
     gaps = list(measurement.get("gaps", []))
     median = measurement.get("median_m")
     valid = median is not None and np.isfinite(median) and median > 0

@@ -2,6 +2,6 @@
   "name":"point_distance",
   "version":"1.0.0",
   "effect":"distance_m",
-  "description":"输入 a_m、b_m 两个相同坐标系中的三维点，返回相距米数。",
+  "description":"Return the distance in metres between 3D points a_m and b_m in the same coordinate frame.",
   "expression":{"op":"norm","values":[{"op":"sub","values":["$args.a_m","$args.b_m"]}]}
 }

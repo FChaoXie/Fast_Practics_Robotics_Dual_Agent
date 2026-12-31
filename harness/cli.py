@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
+from contextlib import closing, nullcontext
 import json
 from pathlib import Path
 
@@ -10,9 +10,11 @@ import numpy as np
 
 from . import critic
 from .cell import ROOT, Inventory, Workcell, read_cell, read_json
-from .journal import Journal, compact
+from .journal import Journal, RECONCILIATION_OUTCOMES, compact
+from .managed_vision import ManagedVision
 from .planning import JsonModel, ModelPlanner, model_review
 from .session import ToolSession
+from .tool_contracts import CATEGORIES
 from .tools import build_catalog
 from .recipes import load_task
 
@@ -20,7 +22,7 @@ from .recipes import load_task
 def _count(text):
     value = int(text)
     if value < 0:
-        raise argparse.ArgumentTypeError("次数必须为非负整数")
+        raise argparse.ArgumentTypeError("The limit must be a nonnegative integer")
     return value
 
 
@@ -28,7 +30,7 @@ def _run_task(args):
     task = load_task(args.task) if args.task else {"goal": args.goal}
     if args.verification:
         task["verification"] = args.verification
-    for key in ("requests", "calls", "human"):
+    for key in ("requests", "rounds", "calls", "human"):
         value = getattr(args, key, None)
         if value is not None:
             task.setdefault("budget", {})[key] = value
@@ -38,47 +40,51 @@ def _run_task(args):
 
 
 def parser():
-    p = argparse.ArgumentParser(description="跨工位机器人任务与执行记录")
-    p.add_argument("--database", help="SQLite 记录位置，默认项目 runs/tasks.sqlite3")
-    p.add_argument("--library", default=ROOT / "runs" / "library", help="独立技能版本目录")
+    p = argparse.ArgumentParser(description="Run robot tasks across workcells and inspect their execution records.")
+    p.add_argument("--database", help="SQLite journal path, defaults to runs/tasks.sqlite3 under the project root")
+    p.add_argument("--library", default=ROOT / "runs" / "library", help="Directory for versioned skills")
     subs = p.add_subparsers(dest="cmd", required=True)
-    doctor = subs.add_parser("doctor", help="离线检查工位、依赖和权重大小，不打开硬件")
+    doctor = subs.add_parser("doctor", help="Check workcell configuration, dependencies and weight file sizes offline without opening hardware")
     doctor.add_argument("--platform", default="sim")
-    doctor.add_argument("--check-api", action="store_true", help="额外读取 OpenAI 模型信息，不发送任务")
-    monitor = subs.add_parser("dashboard", help="本机查看工位任务记录，可单独预览相机")
+    doctor.add_argument("--check-api", action="store_true", help="Also query OpenAI model information without sending a task")
+    monitor = subs.add_parser("dashboard", help="Inspect workcell records locally, with optional camera previews")
     monitor.add_argument("--platform", default="piper")
-    monitor.add_argument("--port", type=int, default=8765, help="本机网页端口，默认 8765")
-    monitor.add_argument("--cameras", action="store_true", help="单独打开相机预览，执行任务时改用 run --dashboard")
+    monitor.add_argument("--port", type=int, default=8765, help="Local dashboard port, defaults to 8765")
+    monitor.add_argument("--cameras", action="store_true", help="Open standalone camera previews. For active tasks use run --dashboard")
     for cmd in ("run", "resume", "call", "catalog"):
         sp = subs.add_parser(cmd)
-        sp.add_argument("--platform", default="sim", help="sim / replay / mujoco / piper 或工位 JSON 路径")
+        sp.add_argument("--platform", default="sim", help="sim, replay, mujoco, piper or a workcell JSON path")
         if cmd in ("run", "resume"):
-            sp.add_argument("--dashboard", action="store_true", help="开启本机实时监控，画面仅供本机查看")
-            sp.add_argument("--dashboard-port", type=int, default=8765, help="本机监控端口，默认 8765")
+            sp.add_argument("--dashboard", action="store_true", help="Show the live dashboard with local-only camera previews")
+            sp.add_argument("--dashboard-port", type=int, default=8765, help="Local dashboard port, defaults to 8765")
             sp.add_argument("--planner", choices=("auto", "local", "model"),
                             default="auto" if cmd == "run" else None,
-                            help="auto 先本地恢复再请求模型，local 完全离线，model 首轮由模型规划")
-            sp.add_argument("--once", action="store_true", help="需要人工时只保存状态并返回")
+                            help="auto tries local recovery first, local stays offline, model uses model planning from the first round")
+            sp.add_argument("--once", action="store_true", help="Save state and return when human input is needed")
         if cmd == "run":
             group = sp.add_mutually_exclusive_group(required=True)
-            group.add_argument("--task", help="任务名或 JSON 路径")
-            group.add_argument("--goal", help="自然语言目标，auto 自动调用模型规划")
+            group.add_argument("--task", help="Task name or JSON path")
+            group.add_argument("--goal", help="Natural-language goal. In auto mode the model plans the task")
             sp.add_argument("--verification", type=json.loads)
+            sp.add_argument("--max-rounds", dest="rounds", type=_count,
+                            help="Main planning rounds only. Repairs, diagnostics and reviews use no main rounds")
             sp.add_argument("--max-model-requests", "--max-llm-calls", "--max-model-calls",
-                            dest="requests", type=_count, help="模型请求总上限，含诊断与自动复盘")
+                            dest="requests", type=_count, help="Total model request limit, including diagnostics and automatic reviews")
             sp.add_argument("--max-tool-calls", dest="calls", type=_count,
-                            help="工具调用上限，含技能内的嵌套调用")
+                            help="Tool call limit, including nested skill calls")
             sp.add_argument("--max-human-requests", "--max-human-calls", dest="human", type=_count,
-                            help="新建人工问题上限，耗尽后保留任务等待追加额度")
+                            help="Limit new requests for human input. When exhausted, preserve task state until the limit is extended")
         if cmd == "resume":
             sp.add_argument("job")
         if cmd == "call":
             sp.add_argument("name")
             sp.add_argument("--args", type=json.loads, default={})
-            sp.add_argument("--save-frame", type=Path, help="把 capture 结果保存为 .npz")
+            sp.add_argument("--save-frame", type=Path, help="Save the capture result as an .npz file")
         if cmd == "catalog":
             sp.add_argument("--query", default="")
-            sp.add_argument("--compare-with", help="按作用比较目标工位的工具覆盖情况，仅检查静态配置")
+            sp.add_argument("--category", choices=(*CATEGORIES, *CATEGORIES.values()),
+                            help="Restrict tools and effect comparisons to one catalog category")
+            sp.add_argument("--compare-with", help="Compare tool coverage by effect with another workcell using static configuration only")
     for cmd in ("status", "events", "pause", "cancel", "advise", "critic", "report"):
         sp = subs.add_parser(cmd)
         sp.add_argument("job")
@@ -101,7 +107,8 @@ def parser():
             sp.add_argument("--evidence", required=True)
     rec = subs.add_parser("reconcile")
     rec.add_argument("action_id")
-    rec.add_argument("outcome", choices=("COMPLETED", "NOT_SENT"))
+    rec.add_argument("outcome", choices=RECONCILIATION_OUTCOMES,
+                     help="Use ABORTED or PARTIAL for a sent action that ended without reaching its goal")
     rec.add_argument("--operator", required=True)
     rec.add_argument("--evidence", required=True)
     subs.add_parser("activate-candidate").add_argument("candidate_id")
@@ -119,15 +126,17 @@ def execute(args):
         return critic.release(args.library, data.get("proposal", data))
     if cmd == "revert":
         return critic.revert(args.library, args.name, args.version)
-    catalog = build_catalog(critic.load(args.library))
+    vision = ManagedVision.for_task() if cmd in ("run", "resume") else None
+    catalog = build_catalog(critic.load(args.library), vision_predict=vision.predict if vision else None)
     if cmd == "doctor":
         from .diagnostics import diagnose
         return diagnose(args.platform, catalog, args.check_api)
     if cmd == "catalog":
         inventory = Inventory(*read_cell(args.platform))
         if args.compare_with:
-            return catalog.compare_effects(inventory, Inventory(*read_cell(args.compare_with)), args.query)
-        return [catalog.resolve(s.name, inventory) for s in catalog.search(args.query)]
+            return catalog.compare_effects(inventory, Inventory(*read_cell(args.compare_with)), args.query,
+                                           category=args.category)
+        return [catalog.resolve(s.name, inventory) for s in catalog.search(args.query, category=args.category)]
     with closing(Journal(args.database)) as db:
         if cmd == "dashboard":
             from .dashboard import standalone
@@ -158,18 +167,18 @@ def execute(args):
             return db.reconcile(args.action_id, args.outcome, args.operator, args.evidence)
         if cmd == "report":
             from .report import render
-            html = render(db.load(args.job), db.events(args.job), db.actions(args.job))
+            html = render(db.load(args.job), db.events(args.job, with_seq=True), db.actions(args.job))
             args.file.write_text(html, encoding="utf-8")
             return {"report": str(args.file.resolve())}
         if cmd == "critic":
-            from .review import get_review
-            report = critic.analyze(db.events(args.job))
+            from .review import get_review, review_summary
+            report = critic.analyze(db.events(args.job, with_seq=True))
             report["automatic"] = get_review(db, args.job, args.library)
             saved = report["automatic"] or {}
             if args.model and saved.get("model"):
                 report["model"] = saved["model"]
             elif args.model:
-                report["model"] = model_review(JsonModel(), report,
+                report["model"] = model_review(JsonModel(), review_summary(report),
                                                [catalog.describe(s.name) for s in catalog.search()])
             if args.output:
                 args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -187,7 +196,7 @@ def execute(args):
             JsonModel(allow_transport_retry=not capped), require_plan=True)
         planner = advisor if mode == "model" else None
         options = dict(advisor=advisor, wait=not getattr(args, "once", False), console=True)
-        with Workcell(*read_cell(args.platform)) as cell:
+        with vision or nullcontext(), Workcell(*read_cell(args.platform)) as cell:
             if mode == "local" and cmd in ("run", "resume"):
                 cell.config.setdefault("packages", {})["offline"] = True
             session = ToolSession(cell, journal=db, planner=planner, catalog=catalog, library=args.library,

@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8">
+<html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>作业回看 · 检查红色工件的有效深度比例与分布</title><style>
+<title>Task review · Check the fraction and distribution of valid depth readings for the red part.</title><style>
 *{box-sizing:border-box}
-body{margin:0;background:#f1f5f7;color:#143345;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif;
+body{margin:0;background:#f1f5f7;color:#143345;font:15px/1.65 system-ui,sans-serif;
   overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 main{max-width:1100px;margin:auto;padding:28px 18px 56px}
 header,section{border:1px solid #dbe4e7;border-radius:14px;padding:22px 26px;background:white}
@@ -37,7 +37,7 @@ th,td{padding:9px 10px;border-bottom:1px solid #e1e9eb;vertical-align:top}
 th{color:#4c6676;background:#f1f6f7;white-space:nowrap}
 td{min-width:75px}
 td small{display:block;max-width:280px}
-.stats small,.tag{white-space:nowrap}
+.tag{white-space:nowrap}
 .track{background:#e2f3f0;height:5px;margin:5px 0}
 .track div{background:#008875;height:100%}
 details small{margin-right:10px}
@@ -47,13 +47,13 @@ details small{margin-right:10px}
 </style></head>
 <body><main>
 <header>
-<div class="row"><small>作业回看　/　recorded-bench　/　2026-12-28 23:22:19 UTC+8</small>
+<div class="row"><small>Task review / recorded-bench / 2026-12-28 23:22:19 UTC+8</small>
 <span class="tag">SUCCEEDED</span></div>
-<h1>检查红色工件的有效深度比例与分布</h1><p>验收条件已满足</p>
-<small>任务 ID　16e39338521e47ad88cbb4e5f3b0e46c　 ·　 标定版本　44136fa355b3678a</small>
-<div class="devices">工位设备　<span class="device">fixed</span><span class="device">alternate</span></div>
-<div class="stats"><div><small>记录跨度</small><b>0.048 s</b></div><div><small>规划轮数</small><b>1</b></div><div><small>工具与技能调用</small><b>10</b></div><div><small>采集次数</small><b>2</b></div><div><small>恢复次数</small><b>1</b></div><div><small>动作记录</small><b>0</b></div></div></header>
-<section><h2>规划与修订</h2><article><h3>首轮大纲 · v1</h3><p></p><ol><li>inspect</li></ol><div class="scroll"><table><thead><tr><th>顺序</th><th>工具或技能</th><th>输出变量</th><th>调用定义</th></tr></thead><tbody><tr><td>1</td><td>inspect</td><td>step1</td><td><details><summary>参数和角色</summary><pre>{
+<h1>Check the fraction and distribution of valid depth readings for the red part.</h1><p>Verification criteria met.</p>
+<small>Task ID 16e39338521e47ad88cbb4e5f3b0e46c  ·  Calibration version 44136fa355b3678a</small>
+<div class="devices">Devices <span class="device">fixed</span><span class="device">alternate</span></div>
+<div class="stats"><div><small>Elapsed time</small><b>0.048 s</b></div><div><small>Planning rounds</small><b>1</b></div><div><small>Tool and skill calls</small><b>10</b></div><div><small>Captures</small><b>2</b></div><div><small>Recoveries</small><b>1</b></div><div><small>Actions</small><b>0</b></div></div></header>
+<section><h2>Plans and revisions</h2><article><h3>Initial outline · v1</h3><p></p><ol><li>inspect</li></ol><div class="scroll"><table><thead><tr><th>Step</th><th>Tool or skill</th><th>Output variable</th><th>Call details</th></tr></thead><tbody><tr><td>1</td><td>inspect</td><td>step1</td><td><details><summary>Arguments and roles</summary><pre>{
   &quot;tool&quot;: &quot;inspect&quot;,
   &quot;args&quot;: {
     &quot;selector&quot;: {
@@ -76,10 +76,10 @@ details small{margin-right:10px}
   },
   &quot;as&quot;: &quot;step1&quot;
 }</pre></details></td></tr></tbody></table></div></article></section>
-<section><h2>测量证据与验收</h2><div class="scroll"><table><thead><tr><th>相机与帧 ID</th><th>像素数</th><th>有效比例</th><th>深度中位数 (m)</th><th>分位差 (m)</th><th>证据缺口</th></tr></thead><tbody><tr><td>fixed<small>5f3c3fbcf6204131b40a6c93524c9ab6</small></td><td>48</td><td>0.0%</td><td>—</td><td>—</td><td>missing_depth, min_valid_fraction, max_spread_m</td></tr><tr><td>alternate<small>2d2621aa67ec4d1988b829b1f7f4448e</small></td><td>48</td><td>100.0%</td><td>0.40000</td><td>0.00000</td><td>—</td></tr></tbody></table></div>
-<details><summary>任务目标与验收规则</summary><pre>{
+<section><h2>Measurements and verification</h2><div class="scroll"><table><thead><tr><th>Camera and frame ID</th><th>Pixels</th><th>Valid fraction</th><th>Median depth (m)</th><th>P90 − P10 (m)</th><th>Missing evidence</th></tr></thead><tbody><tr><td>fixed<small>5f3c3fbcf6204131b40a6c93524c9ab6</small></td><td>48</td><td>0.0%</td><td>—</td><td>—</td><td>missing_depth, min_valid_fraction, max_spread_m</td></tr><tr><td>alternate<small>2d2621aa67ec4d1988b829b1f7f4448e</small></td><td>48</td><td>100.0%</td><td>0.40000</td><td>0.00000</td><td>—</td></tr></tbody></table></div>
+<details><summary>Goal and verification rules</summary><pre>{
   &quot;id&quot;: &quot;check_part_depth&quot;,
-  &quot;goal&quot;: &quot;检查红色工件的有效深度比例与分布&quot;,
+  &quot;goal&quot;: &quot;Check the fraction and distribution of valid depth readings for the red part.&quot;,
   &quot;required_effects&quot;: [
     &quot;region_quality&quot;
   ],
@@ -114,9 +114,9 @@ details small{margin-right:10px}
     &quot;prefer&quot;: [
       &quot;inspect&quot;
     ],
-    &quot;note&quot;: &quot;颜色能区分目标时，优先用单幅 RGB-D 的区域统计。&quot;
+    &quot;note&quot;: &quot;When color separates the target from the background, start with region statistics from a single RGB-D frame.&quot;
   }
-}</pre></details><details><summary>已保存的观测和步骤结果</summary><pre>{
+}</pre></details><details><summary>Saved observations and step results</summary><pre>{
   &quot;step1&quot;: {
     &quot;measurement&quot;: {
       &quot;camera&quot;: &quot;alternate&quot;,
@@ -160,20 +160,20 @@ details small{margin-right:10px}
     &quot;gaps&quot;: []
   }
 }</pre></details></section>
-<section><h2>动作回执</h2><p class="note">本次没有相关记录。</p></section>
-<section><h2>工具与技能调用</h2><div class="scroll"><table><thead><tr><th>名称</th><th>版本</th><th>调用次数</th><th>占全部调用</th></tr></thead><tbody><tr><td>capture</td><td>1.0.0</td><td>2</td><td>20.0%<div class="track"><div style="width:20.00%"></div></div></td></tr><tr><td>measure_region</td><td>1.0.0</td><td>2</td><td>20.0%<div class="track"><div style="width:20.00%"></div></div></td></tr><tr><td>measure</td><td>1.0.0</td><td>2</td><td>20.0%<div class="track"><div style="width:20.00%"></div></div></td></tr><tr><td>check_quality</td><td>1.0.0</td><td>2</td><td>20.0%<div class="track"><div style="width:20.00%"></div></div></td></tr><tr><td>inspect</td><td>1.0.0</td><td>2</td><td>20.0%<div class="track"><div style="width:20.00%"></div></div></td></tr></tbody></table></div></section>
-<section><h2>执行时间线</h2><p class="note">按事件写入顺序排列，展开查看异常、恢复及原始记录。嵌套调用的耗时包含在外层调用中。</p>
-<details><summary><small>+0.000 s</small><span class="tag">开始</span> <small></small></summary><pre>{
+<section><h2>Action receipts</h2><p class="note">No matching records.</p></section>
+<section><h2>Tool and skill calls</h2><div class="scroll"><table><thead><tr><th>Name</th><th>Version</th><th>Calls</th><th>Share of calls</th></tr></thead><tbody><tr><td>capture</td><td>1.0.0</td><td>2</td><td>20.0%<div class="track"><div style="width:20.00%"></div></div></td></tr><tr><td>measure_region</td><td>1.0.0</td><td>2</td><td>20.0%<div class="track"><div style="width:20.00%"></div></div></td></tr><tr><td>measure</td><td>1.0.0</td><td>2</td><td>20.0%<div class="track"><div style="width:20.00%"></div></div></td></tr><tr><td>check_quality</td><td>1.0.0</td><td>2</td><td>20.0%<div class="track"><div style="width:20.00%"></div></div></td></tr><tr><td>inspect</td><td>1.0.0</td><td>2</td><td>20.0%<div class="track"><div style="width:20.00%"></div></div></td></tr></tbody></table></div></section>
+<section><h2>Event timeline</h2><p class="note">Events appear in journal order. Expand a row to see errors, recovery attempts and raw event data. Each parent call includes the time spent on nested calls.</p>
+<details><summary><small>+0.000 s</small><span class="tag">Start</span> <small></small></summary><pre>{
   &quot;time&quot;: 1798471339.8396232,
   &quot;kind&quot;: &quot;start&quot;,
-  &quot;goal&quot;: &quot;检查红色工件的有效深度比例与分布&quot;,
+  &quot;goal&quot;: &quot;Check the fraction and distribution of valid depth readings for the red part.&quot;,
   &quot;cell&quot;: &quot;recorded-bench&quot;,
   &quot;devices&quot;: [
     &quot;fixed&quot;,
     &quot;alternate&quot;
   ],
   &quot;calibration&quot;: &quot;44136fa355b3678a&quot;
-}</pre></details><details><summary><small>+0.005 s</small><span class="tag">规划</span> <small></small></summary><pre>{
+}</pre></details><details><summary><small>+0.005 s</small><span class="tag">Plan</span> <small></small></summary><pre>{
   &quot;time&quot;: 1798471339.8442247,
   &quot;kind&quot;: &quot;plan&quot;,
   &quot;version&quot;: 1,
@@ -210,7 +210,7 @@ details small{margin-right:10px}
   &quot;reason&quot;: &quot;&quot;,
   &quot;reused_steps&quot;: 0,
   &quot;usage&quot;: null
-}</pre></details><details><summary><small>+0.008 s</small><span class="tag">调用</span> capture<small> · 0.05 ms</small></summary><pre>{
+}</pre></details><details><summary><small>+0.008 s</small><span class="tag">Call</span> capture<small> · 0.05 ms</small></summary><pre>{
   &quot;time&quot;: 1798471339.8480349,
   &quot;kind&quot;: &quot;tool&quot;,
   &quot;elapsed_ms&quot;: 0.04928999987896532,
@@ -273,7 +273,7 @@ details small{margin-right:10px}
     &quot;source&quot;: &quot;synthetic&quot;,
     &quot;calibration_version&quot;: &quot;44136fa355b3678a&quot;
   }
-}</pre></details><details><summary><small>+0.011 s</small><span class="tag">调用</span> measure_region<small> · 0.54 ms</small></summary><pre>{
+}</pre></details><details><summary><small>+0.011 s</small><span class="tag">Call</span> measure_region<small> · 0.54 ms</small></summary><pre>{
   &quot;time&quot;: 1798471339.8503096,
   &quot;kind&quot;: &quot;tool&quot;,
   &quot;elapsed_ms&quot;: 0.5401050002546981,
@@ -373,7 +373,7 @@ details small{margin-right:10px}
       &quot;missing_depth&quot;
     ]
   }
-}</pre></details><details><summary><small>+0.013 s</small><span class="tag">调用</span> measure<small> · 4.54 ms</small></summary><pre>{
+}</pre></details><details><summary><small>+0.013 s</small><span class="tag">Call</span> measure<small> · 4.54 ms</small></summary><pre>{
   &quot;time&quot;: 1798471339.8525264,
   &quot;kind&quot;: &quot;tool&quot;,
   &quot;elapsed_ms&quot;: 4.542490001767874,
@@ -436,7 +436,7 @@ details small{margin-right:10px}
       &quot;5f3c3fbcf6204131b40a6c93524c9ab6&quot;
     ]
   }
-}</pre></details><details><summary><small>+0.015 s</small><span class="tag">调用</span> check_quality<small> · 0.02 ms</small></summary><pre>{
+}</pre></details><details><summary><small>+0.015 s</small><span class="tag">Call</span> check_quality<small> · 0.02 ms</small></summary><pre>{
   &quot;time&quot;: 1798471339.854855,
   &quot;kind&quot;: &quot;tool&quot;,
   &quot;elapsed_ms&quot;: 0.01716599945211783,
@@ -486,7 +486,7 @@ details small{margin-right:10px}
       &quot;max_spread_m&quot;
     ]
   }
-}</pre></details><details><summary><small>+0.017 s</small><span class="tag">调用</span> inspect<small> · 9.04 ms</small></summary><pre>{
+}</pre></details><details><summary><small>+0.017 s</small><span class="tag">Call</span> inspect<small> · 9.04 ms</small></summary><pre>{
   &quot;time&quot;: 1798471339.857021,
   &quot;kind&quot;: &quot;tool&quot;,
   &quot;elapsed_ms&quot;: 9.038679003424477,
@@ -571,7 +571,7 @@ details small{margin-right:10px}
       &quot;5f3c3fbcf6204131b40a6c93524c9ab6&quot;
     ]
   }
-}</pre></details><details><summary><small>+0.020 s</small><span class="tag warn">恢复</span> missing_depth, min_valid_fraction, max_spread_m → alternate<small></small></summary><pre>{
+}</pre></details><details><summary><small>+0.020 s</small><span class="tag warn">Recovery</span> missing_depth, min_valid_fraction, max_spread_m → alternate<small></small></summary><pre>{
   &quot;time&quot;: 1798471339.8591988,
   &quot;kind&quot;: &quot;recovery&quot;,
   &quot;reason&quot;: &quot;missing_depth, min_valid_fraction, max_spread_m&quot;,
@@ -579,7 +579,7 @@ details small{margin-right:10px}
   &quot;path&quot;: &quot;v1/0&quot;,
   &quot;strategy&quot;: &quot;next_observation&quot;,
   &quot;method&quot;: &quot;inspect&quot;
-}</pre></details><details><summary><small>+0.022 s</small><span class="tag">调用</span> capture<small> · 0.11 ms</small></summary><pre>{
+}</pre></details><details><summary><small>+0.022 s</small><span class="tag">Call</span> capture<small> · 0.11 ms</small></summary><pre>{
   &quot;time&quot;: 1798471339.8612247,
   &quot;kind&quot;: &quot;tool&quot;,
   &quot;elapsed_ms&quot;: 0.11155800166307017,
@@ -642,7 +642,7 @@ details small{margin-right:10px}
     &quot;source&quot;: &quot;synthetic&quot;,
     &quot;calibration_version&quot;: &quot;44136fa355b3678a&quot;
   }
-}</pre></details><details><summary><small>+0.025 s</small><span class="tag">调用</span> measure_region<small> · 1.08 ms</small></summary><pre>{
+}</pre></details><details><summary><small>+0.025 s</small><span class="tag">Call</span> measure_region<small> · 1.08 ms</small></summary><pre>{
   &quot;time&quot;: 1798471339.8647969,
   &quot;kind&quot;: &quot;tool&quot;,
   &quot;elapsed_ms&quot;: 1.079308996850159,
@@ -749,7 +749,7 @@ details small{margin-right:10px}
       0.4000000059604645
     ]
   }
-}</pre></details><details><summary><small>+0.028 s</small><span class="tag">调用</span> measure<small> · 6.56 ms</small></summary><pre>{
+}</pre></details><details><summary><small>+0.028 s</small><span class="tag">Call</span> measure<small> · 6.56 ms</small></summary><pre>{
   &quot;time&quot;: 1798471339.8676682,
   &quot;kind&quot;: &quot;tool&quot;,
   &quot;elapsed_ms&quot;: 6.557918000908103,
@@ -817,7 +817,7 @@ details small{margin-right:10px}
       &quot;2d2621aa67ec4d1988b829b1f7f4448e&quot;
     ]
   }
-}</pre></details><details><summary><small>+0.031 s</small><span class="tag">调用</span> check_quality<small> · 0.02 ms</small></summary><pre>{
+}</pre></details><details><summary><small>+0.031 s</small><span class="tag">Call</span> check_quality<small> · 0.02 ms</small></summary><pre>{
   &quot;time&quot;: 1798471339.8702948,
   &quot;kind&quot;: &quot;tool&quot;,
   &quot;elapsed_ms&quot;: 0.018852995708584785,
@@ -870,7 +870,7 @@ details small{margin-right:10px}
     &quot;ok&quot;: true,
     &quot;gaps&quot;: []
   }
-}</pre></details><details><summary><small>+0.034 s</small><span class="tag">调用</span> inspect<small> · 12.59 ms</small></summary><pre>{
+}</pre></details><details><summary><small>+0.034 s</small><span class="tag">Call</span> inspect<small> · 12.59 ms</small></summary><pre>{
   &quot;time&quot;: 1798471339.8736985,
   &quot;kind&quot;: &quot;tool&quot;,
   &quot;elapsed_ms&quot;: 12.593908999406267,
@@ -950,7 +950,7 @@ details small{margin-right:10px}
       &quot;2d2621aa67ec4d1988b829b1f7f4448e&quot;
     ]
   }
-}</pre></details><details><summary><small>+0.042 s</small><span class="tag">验收</span> <small></small></summary><pre>{
+}</pre></details><details><summary><small>+0.042 s</small><span class="tag">Verification</span> <small></small></summary><pre>{
   &quot;time&quot;: 1798471339.8815613,
   &quot;kind&quot;: &quot;verification&quot;,
   &quot;rule&quot;: {
@@ -962,10 +962,10 @@ details small{margin-right:10px}
     }
   },
   &quot;gaps&quot;: []
-}</pre></details><details><summary><small>+0.048 s</small><span class="tag">任务状态</span> SUCCEEDED<small></small></summary><pre>{
+}</pre></details><details><summary><small>+0.048 s</small><span class="tag">Task status</span> SUCCEEDED<small></small></summary><pre>{
   &quot;time&quot;: 1798471339.887505,
   &quot;kind&quot;: &quot;result&quot;,
   &quot;status&quot;: &quot;SUCCEEDED&quot;,
-  &quot;reason&quot;: &quot;验收条件已满足&quot;
+  &quot;reason&quot;: &quot;Verification criteria met.&quot;
 }</pre></details></section>
 </main></body></html>

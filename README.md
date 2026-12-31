@@ -8,10 +8,10 @@
 
 ## 先运行一个会自行恢复的任务
 
-本机在项目根目录运行 `./run.sh` 即可。它自动选择 Anaconda 的 `$HOME/anaconda3/envs/Robot_Agent/bin/python`，并在进程内加载本项目的 `.vendor/` 依赖。无需先激活环境，也不依赖其他 Conda 环境的包。本次安装受工作区写入权限限制，单独运行 `conda activate Robot_Agent` 不会加载这份项目依赖。自定义脚本请用 `./run.sh python 脚本.py`。
+本机在项目根目录运行 `./run.sh` 即可。启动器优先选用配有项目依赖的 Anaconda Robot_Agent 环境，其次使用 `$HOME/miniconda3/envs/Robot_Agent/bin/python`。Miniconda 环境使用自身安装的 Python 包。无需先激活环境。自定义脚本请用 `./run.sh python 脚本.py`。
 
 ```bash
-cd /media/casia101/28A65E74A65E430C/python_project/Fast_Practics_Multi_Agent
+cd "$HOME/Documents/project/FPMA"
 ./run.sh doctor --platform piper
 ./run.sh run --platform replay --task check_part_depth --planner local
 ```
@@ -32,10 +32,10 @@ cd /media/casia101/28A65E74A65E430C/python_project/Fast_Practics_Multi_Agent
 
 ### 检查或迁移运行环境
 
-本机的 Linux x86_64、CPython 3.10 环境已配好。以下命令分别检查项目的 68 个包、检查两个模型的所有文件、用样例做真实推理。均不连接机械臂和相机。
+以下命令依次显示启动器实际使用的解释器和视觉包版本、检查模型文件、用样例做真实推理。均不连接机械臂和相机。
 
 ```bash
-bash tools/install_robot_agent.sh --python "$HOME/anaconda3/envs/Robot_Agent/bin/python" --check --bundled
+./run.sh python -c 'import sys, cv2, torch, transformers; print(sys.executable, cv2.__version__, torch.__version__, transformers.__version__)'
 ./run.sh python tools/download_weights.py --check
 ./run.sh python -m tools.check_vision
 ```
@@ -49,7 +49,7 @@ bash tools/install_robot_agent.sh --python "$CONDA_PREFIX/bin/python" --offline
 python -m harness doctor --platform piper
 ```
 
-只有源码时可省略 `--offline` 从 PyPI 安装锁定版本，再按[模型说明](docs/learned_vision.md)安装权重和 MDM 源码。其他 Python 环境可通过 `HARNESS_PYTHON` 显式指定。未指定且本机项目依赖缺失时，启动器会依次尝试旧的 `lerobot` 和系统 Python。只需核心功能时可用 `python -m pip install -e .`。
+只有源码时可省略 `--offline` 从 PyPI 安装锁定版本，再按[模型说明](docs/learned_vision.md)安装权重和 MDM 源码。可用 `HARNESS_PYTHON` 显式指定解释器，该设置优先于自动选择。两套 Robot_Agent 均不可用时，启动器会依次尝试旧的 `lerobot` 和系统 Python。只需核心功能时可用 `python -m pip install -e .`。
 
 ## 同一个入口切换工位
 
@@ -62,7 +62,7 @@ python -m harness doctor --platform piper
 | `piper_left` | 左 PiPER、左腕 Gemini 305、固定 D435i | 单臂部署，`gemini305` 指向左腕 |
 | `piper` | 左、后 PiPER，两台 Gemini 305，一台 D435i | 实际工位的双臂配置，SDK 在首次访问设备时加载 |
 
-`--platform` 也可直接给工位 JSON 路径。切换平台无需修改规划器或任务。当前 116 个名称均可搜索，含别名。双臂 PiPER 有 113 项满足静态依赖，单臂有 112 项。双臂胶囊检测需要两条臂，虚拟接触技能 `probe_sim` 只供仿真使用。按作用检查跨工位覆盖可用 `./run.sh catalog --platform mujoco_dual --compare-with piper`。双臂 MuJoCo 的 102 类作用中，双 PiPER 可静态匹配 100 类，缺少实测探触和接触预演，详见[效果和反馈](docs/effects.md)。已对照原项目 GitHub main 快照 `9674f16`，58 个初始工具加 5 个相关技能名称均已注册。具体差异见[原工具和恢复流程对照](docs/main_parity.md)。实际执行依赖设备是否具备相应功能。例如零臂回放没有机械臂回执，单独固定相机无法执行腕机移动。工位清单能描述现有资源，不能证明硬件在线或动作已经完成。
+`--platform` 也可直接给工位 JSON 路径。切换平台无需修改规划器或任务。当前 118 个名称按 [11 个功能类别](docs/tools.md) 检索，含兼容名。双臂 PiPER 有 114 项满足静态依赖，单臂有 113 项。可用 `./run.sh catalog --platform piper --category viewpoint` 查看视角类。默认 PiPER 缺少直接持物反馈，`grasp_object` 不会发出闭爪命令，试抓、试提与放置请按[架构约定](docs/architecture.md#执行与验收约定)组合。双臂胶囊检测需要两条臂，虚拟接触技能 `probe_sim` 只供仿真使用。按作用检查跨工位覆盖可用 `./run.sh catalog --platform mujoco_dual --compare-with piper`。双臂 MuJoCo 的 102 类作用中，双 PiPER 可静态匹配 100 类，缺少实测探触和接触预演，详见[效果和反馈](docs/effects.md)。已对照原项目 GitHub main 快照 `9674f16`，58 个初始工具加 5 个相关技能名称均已注册。具体差异见[原工具和恢复流程对照](docs/main_parity.md)。实际执行依赖设备是否具备相应功能。例如零臂回放没有机械臂回执，单独固定相机无法执行腕机移动。工位清单能描述现有资源，不能证明硬件在线或动作已经完成。
 
 ```bash
 ./run.sh catalog --platform piper --query view
@@ -90,6 +90,8 @@ bash tools/install_cameras.sh --check
 
 ## PiPER 与标定
 
+双臂工位 `piper` 的观察臂为 `left`，操作臂为 `rear`。省略操作臂时优先用 `operator`，指定设备时沿用指定设备。读取观察臂反馈可传 `arm="observer"`，读取其腕机可传 `camera="left_wrist"`。角色分配与设备排列顺序无关。
+
 双臂工位 `piper` 默认启用[臂间胶囊检测](docs/inter_arm.md)。E 对每条关节或直线运动检查路径，夹爪开合检查当前姿态，发令前复核两臂反馈。单臂 `piper_left` 没有对侧读数，不能用于防范留在工位内的后臂。离线测速可运行 `./run.sh python -m tools.benchmark_inter_arm`。
 
 当前两臂按报告的固件 `S-V1.9-1` 配置，使用松灵改进 DH 表和 `dh_is_offset=1`。正逆解优先用 `robot_fk` 与 `robot_ik`。直接传 `get_joints.q_rad`，无需手填连杆参数。运行 `./run.sh python -m tools.check_piper_dh` 可离线检查[分臂配置](configs/piper_kinematics.json)。模型、实测对照方法及误差来源见[几何与逆解](docs/geometry.md)。
@@ -106,6 +108,8 @@ bash tools/install_cameras.sh --check
 真机和仿真共享动作接口。PiPER 两臂采用 `speed_percent=30` 和 `effort_nm=1.0`，调用时可覆盖。SDK 返回 `IN_FLIGHT` 后，E 按工位或任务配置自动读取新鲜反馈，确认到位后继续。超时保留原动作编号并进入对账。当前没有完成真机轨迹和标定精度验收。软件锁停与暂停调度均不能替代现场的硬件安全措施。
 
 ## 视觉质量与自主恢复
+
+On Linux, `run` and `resume` start a private vision worker by default. SAM3 and LingBot-Depth load in the background. The worker stays available while the CLI waits for a reply and stops when the CLI exits. If your shell still exports `HARNESS_VISION_SERVICE=required`, use `unset HARNESS_VISION_SERVICE` to restore the default. See [vision service modes](docs/learned_vision.md#vision-service-modes) and the [slot 4 RAM task](examples/install_ram_slot4.json).
 
 `run` 和 `resume` 默认依次执行本地恢复、模型修订、人工等待。等待时不反复请求模型。原终端可以输入建议或 `/retry`，也可用另一终端的 `advise` 回复。停止调度用 `/pause`，明确取消才用 `/cancel`。诊断时可加 `--once`，或调用 Python 的 `run_task()` 只返回当前状态。持续执行使用 `ToolSession.run()`。
 
@@ -130,22 +134,27 @@ bash tools/install_cameras.sh --check
 ./run.sh cancel JOB
 ```
 
+- `./run.sh python -m tools.capture_sam3` 只打开左腕相机并本地搜索内存条，不发运动指令、不访问 R。连续漏检时会尝试深度和轮廓候选。详见[失败换工具和复查](docs/learned_vision.md#连续漏检如何换工具)。
+- SAM3 分割后打开 `runs/sam3/JOB/index.html` 对比各轮原图、实际裁剪区域、叠加图、掩码和透明抠图。未检出时也会保留输入。详见[分割复盘](docs/learned_vision.md#分割复盘)。
+- 等待人工回复时可说“从固定相机看，内存条在主板左下方”。后续同一任务在该机位分割内存条时会先定位主板，再搜索相应区域。可用“改在主板右下方”纠正，或用“内存条不在主板左下方”撤销原方位。详见[内存条任务复盘](docs/ram_run_review.md)。
 - `pause` 与 `cancel` 是步骤之间的调度信号，不会中断已交给设备的指令。硬件急停独立于会话。
 - `WAITING_INPUT` 表示需要补充信息或观测。人工建议绑定任务、版本和问题编号。可用 `/steps` 提供后续步骤，`/extend` 补充用尽的预算，`/verify` 补充验收条件。建议本身不能证明动作或目标达成。
 - 单次诊断的 `REVIEW` 表示没有独立验收依据或验收未通过。定位、夹持、装配各自需要对应证据。工具返回和模型文字不直接决定任务成功。
 - `RECONCILE` 表示命令已登记而结果未确认，包含 `PENDING`、`UNKNOWN` 和 `IN_FLIGHT`。同一工位的新写入暂缓，停止请求除外。其他工位、只读调用和查询仍可用。同一物理工位要共享数据库和 `workcell_id`。
 - `SAFETY_HOLD` 表示软件锁停。可用 `./run.sh motion-lock --platform piper` 查询锁编号和未确认动作。解除方式见[硬件说明](docs/hardware.md)。
-- 对账先查 `status` 和实际设备记录。已证实完成时使用 `./run.sh reconcile ACTION COMPLETED --operator 姓名 --evidence '实际核对依据'`。只有已证实未发出才用 `NOT_SENT`，之后续行可能再次提交。保留原回执与对账依据。
+- 对账先查 `status` 和实际设备记录。已证实完成时使用 `./run.sh reconcile ACTION COMPLETED --operator 姓名 --evidence '实际核对依据'`。只有已证实未发出才用 `NOT_SENT`，之后续行可能再次提交。已发出但中止或部分执行时使用 `ABORTED` 或 `PARTIAL`，须重新观测并另行规划。保留原回执与对账依据。
 - 恢复时使用原工位配置。回放、逻辑仿真和 MuJoCo 保存各自状态。真机只恢复任务进度，不会把机械臂移回历史姿态。图像数组按需重采。
 
 ## 接入模型与改进技能
 
+R 的规划、恢复、验收和复盘提示统一要求使用英文。任务目标与方位提示建议使用英文。机器标识、变量名和原始观测保留原值。针对同一目标更换描述时，在步骤顶层沿用同一个 `target_id`。
+
 默认 `--planner auto` 以本地步骤或所需效果开局，必要时让模型修订。纯文字目标或 `--planner model` 由模型首轮规划。通过 `HARNESS_MODEL` 指定账号可访问的模型。当前沿用主分支默认名称 `gpt-6.3-astra`，能否调用取决于账号权限和网络。默认 OpenAI 接口按 `HARNESS_API_KEY`、`OPENAI_API_KEY`、密钥文件的顺序读取密钥。密钥文件默认为项目根目录的单行 `apikey.txt`，可用 `HARNESS_API_KEY_FILE` 指定项目外的私密文件。指定其他 `HARNESS_ENDPOINT` 时仅使用显式配置的 `HARNESS_API_KEY`，项目密钥文件不会发往自定义地址。不要在建议、日志或命令中粘贴密钥。本机挂载盘仍显示密钥权限为 777，建议在多人环境中改用外部私密凭据。
 
-模型请求可能产生费用。未指定模型总上限时，连接重置、超时、TLS 意外中断或响应截断时最多重发一次，重发有重复计费的可能。模型会收到任务描述、工具规格、设备摘要、结构化观测、回执和人工建议。任务调用 `inspect_image` 才会排队添加原始 RGB 图像。真机默认不附图，需要时由任务持有人设置 `constraints.allow_image_upload=true`。离线模式不会发出模型请求。`./run.sh doctor --platform piper --check-api` 可额外发起只读模型信息查询，不发送任务或图片。
+模型请求可能产生费用。未指定模型总上限时，连接重置、超时、TLS 意外中断或响应截断时最多重发一次，重发有重复计费的可能。模型会收到任务描述、工具规格、设备摘要、结构化观测、回执和人工建议。工位默认 `allow_image_upload=true`。当 SAM3 搜索失败并进入 R 重规划时，自动附带本次失败的 RGB 原图。显式 `inspect_image` 与失败原图共用队列，像素相同的图片合并。FPMA 不限制单轮附图张数，服务端拒收超大请求时再压缩或分批。要禁止发送任务图像，请设置 `constraints.allow_image_upload=false`。三路监控视频仍只在本地显示。离线模式不会发出模型请求。`./run.sh doctor --platform piper --check-api` 可额外发起只读模型信息查询，不发送任务或图片。
 
 ```bash
-./run.sh run --platform sim --planner model --goal '测量红色工件的深度' --verification '{"id":"measured"}'
+./run.sh run --platform sim --planner model --goal 'Measure the depth of the red workpiece.' --verification '{"id":"measured"}'
 ./run.sh critic JOB --output runs/review.json
 ./run.sh critic JOB --model --output runs/model_review.json
 ```
@@ -153,7 +162,7 @@ bash tools/install_cameras.sh --check
 ### 首轮计划与预算
 
 ```bash
-./run.sh run --platform sim --goal '测量红色区域深度并核对有无有效观测' \
+./run.sh run --platform sim --goal 'Measure the depth of the red region and check whether there are valid observations.' \
   --max-model-requests 30 --max-tool-calls 200 --max-human-requests 3
 ```
 
@@ -163,7 +172,9 @@ R 的第一份可执行计划须包含每项带工具名和用途的完整大纲
 - [主动试探](docs/autonomy.md#两次定位后如何推进)支持按 `target_id` 关联点云和深度定位。两次估计后优先选择合格试探并根据实测调整。
 - [放置与角度对齐](docs/manipulation.md)支持 `placement_pose` 计算抓取偏移下的 TCP 目标，`align_objects` 可按可见特征闭环修正偏航或三维姿态。
 
-三项上限均可设为零。模型总上限包括规划、逐项验收、诊断及自动在线复盘，显式设置后关闭隐式传输重试。工具计数包括嵌套调用，停止请求例外。人工按新问题计数，用尽时保留原问题，等待 `/extend`。默认值、计数与续跑规则见[预算与日志](docs/recovery.md#预算与日志)。内存条任务无需预填尺寸，见[含工具的大纲和验收边界](docs/autonomy.md#内存条任务的大纲示例)。
+可另外设置 `--max-rounds` 限制主规划轮数。视觉、几何和通用工具默认针对每个独立故障最多修复 5 次，本地尝试与 R 修订共享次数。修复不扣主轮次，实际模型和工具调用照常计量。详见[变量更新、恢复与离线验证](docs/variable_recovery.md)。
+
+各项上限均可设为零。模型总上限包括规划、逐项验收、诊断及自动在线复盘，显式设置后关闭隐式传输重试。工具计数包括嵌套调用，停止请求例外。人工按新问题计数，用尽时保留原问题，等待 `/extend`。默认值、计数与续跑规则见[预算与日志](docs/recovery.md#预算与日志)。内存条任务无需预填尺寸，见[含工具的大纲和验收边界](docs/autonomy.md#内存条任务的大纲示例)。
 
 任务成功或明确取消后自动触发 C。`auto` 和 `model` 在模型额度允许时将脱敏摘要交给 R 复盘。`local` 只做本地复盘。`critic JOB` 用于查看记录，`--model` 在缺少已保存的模型结果时可能额外调用模型。候选和验证状态见 `automatic.candidates`。`publish_tool(definition=...)` 写入候选事件。按名称发布纯计算工具时需提供测试用例，通过后进入版本库。
 

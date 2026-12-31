@@ -9,12 +9,71 @@ from harness.cell import Frames, Inventory, Workcell, read_cell
 
 
 class InventoryTests(unittest.TestCase):
+    def test_execution_profile_separates_shared_lock_configurations(self):
+        backend = Mock()
+        dual = Workcell(*read_cell("piper"), backend=backend)
+        single = Workcell(*read_cell("piper_left"), backend=backend)
+        self.assertEqual(dual.id, single.id)
+        saved = dual.execution_profile()
+        self.assertNotEqual(saved["fingerprint"], single.execution_profile()["fingerprint"])
+        self.assertEqual(saved, Workcell(*read_cell("piper"), backend=backend).execution_profile())
+        self.assertNotEqual(saved, Workcell(*read_cell("piper"), backend=object()).execution_profile())
+        self.assertEqual(saved["roles"], {"operator": "rear", "observer": "left"})
+        dual.inventory.aliases.update(operator="left", observer="rear")
+        self.assertNotEqual(saved["fingerprint"], dual.execution_profile()["fingerprint"])
+        dual.inventory.aliases.update(saved["roles"])
+        self.assertEqual(saved, dual.execution_profile())
+        dual.config["devices"][0]["can_name"] = "mock"
+        self.assertNotEqual(saved, dual.execution_profile())
+        del dual.config["devices"][0]["can_name"]
+        dual.inventory.devices["rear"]["speed_percent"] = 15
+        self.assertNotEqual(saved["fingerprint"], dual.execution_profile()["fingerprint"])
+        backend.call.assert_not_called()
+
+    def test_piper_defaults_follow_roles_even_when_device_order_changes(self):
+        config, calibration = read_cell("piper")
+        self.assertIs(config["allow_image_upload"], True)
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                devices = config["devices"][::-1] if reverse else config["devices"]
+                inventory = Inventory(dict(config, devices=devices), calibration)
+                self.assertEqual(inventory.choose("arm"), "rear")
+                self.assertEqual(inventory.choose("arm", gripper=True), "rear")
+                self.assertEqual(inventory.choose("arm", "operator"), "rear")
+                self.assertEqual(inventory.choose("arm", "observer"), "left")
+                self.assertEqual(inventory.choose("arm", "left"), "left")
+                arm = {"kind": "arm"}
+                self.assertEqual(inventory.bind({"operator": arm, "observer": arm}),
+                                 {"operator": "rear", "observer": "left"})
+                self.assertEqual(inventory.bind({"worker": arm}), {"worker": "rear"})
+                self.assertEqual(inventory.bind({"worker": arm, "operator": arm}),
+                                 {"worker": "left", "operator": "rear"})
+                self.assertEqual(inventory.bind({"operator": "left", "observer": "rear"}),
+                                 {"operator": "left", "observer": "rear"})
+
+    def test_role_preferences_allow_constraints_and_backtracking(self):
+        station = {"devices": [{"kind": "arm", "id": "a", "gripper": False},
+                               {"kind": "arm", "id": "b", "gripper": True}]}
+        inventory = Inventory(station, {})
+        self.assertEqual(inventory.choose("arm"), "a")
+        self.assertEqual(inventory.bind({"worker": {"kind": "arm"}}), {"worker": "a"})
+        station["aliases"] = {"operator": "b", "observer": "a"}
+        inventory = Inventory(station, {})
+        self.assertEqual(inventory.choose("arm", gripper=False), "a")
+        self.assertEqual(inventory.bind({"operator": {"kind": "arm"}, "holder": {"kind": "arm", "gripper": True}}),
+                         {"operator": "a", "holder": "b"})
+        self.assertEqual(inventory.bind({"operator": {"kind": "arm", "id": "a"}}), {"operator": "a"})
+        self.assertEqual(inventory.bind({"observer": {"kind": "arm", "gripper": True}}), {"observer": "b"})
+        single = Inventory(*read_cell("piper_left"))
+        self.assertEqual(single.choose("arm"), "left")
+        self.assertEqual(single.bind({"worker": {"kind": "arm"}}), {"worker": "left"})
+
     def test_calibrated_aliases_do_not_depend_on_device_order(self):
         config, calibration = read_cell("piper")
         config["devices"].reverse()
         inventory = Inventory(config, calibration)
         self.assertEqual(inventory.bind({"worker": "operator", "viewer": "observer"}),
-                         {"worker": "left", "viewer": "rear"})
+                         {"worker": config["aliases"]["operator"], "viewer": config["aliases"]["observer"]})
         self.assertEqual(inventory.choose("arm", "piper_new"), "left")
         self.assertEqual(inventory.choose("arm", "piper_old"), "rear")
         for arm, alias, serial in [("left", "gemini305_2", "CV2B9610000F"),

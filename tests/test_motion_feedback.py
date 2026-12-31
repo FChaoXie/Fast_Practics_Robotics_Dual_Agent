@@ -1,5 +1,6 @@
 """No hardware. Mock controller packets, simulated time, and pure kinematic paths."""
 from copy import deepcopy
+from importlib.util import find_spec
 import struct
 import sys
 from types import SimpleNamespace as NS
@@ -9,16 +10,23 @@ from unittest.mock import Mock, patch
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from harness import Workcell, read_cell
-from harness.adapters.hardware import Hardware, NotSent, Piper
+from tests.piper_fixture import read_test_cell
+from harness import Journal, ToolSession, Workcell, read_cell
+from harness.adapters.hardware import Hardware, NotSent, Piper, _FeedbackFrames
 from harness.cell import ROOT
-from harness.feedback_monitor import check_arm_status, confirm_action, wait_still
+from harness.feedback_monitor import _PACKETS, check_arm_status, confirm_action, wait_still
 from harness.kinematics import robot_fk
 from harness.motion_planner import check_joint_limits, check_motion, check_trajectory, plan_nearby
 
 
 class OfflineSDKFrames(unittest.TestCase):
-    @unittest.skipUnless((ROOT / ".vendor/piper/piper_sdk").is_dir(), "Optional bundled PiPER SDK")
+    def test_monitor_uses_driver_packet_layout(self):
+        self.assertEqual(_PACKETS, {stream: len(ids) for stream, (ids, _) in _FeedbackFrames.streams.items()})
+        self.assertNotIn("get_arm_status", _PACKETS)
+        self.assertEqual(_PACKETS["get_end_pose"], 3)
+
+    @unittest.skipUnless((ROOT / ".vendor/piper/piper_sdk").is_dir() or find_spec("piper_sdk"),
+                         "Optional PiPER SDK")
     def test_actual_v2_parser_with_generated_packets_no_port(self):
         with patch.dict(sys.modules), patch.object(sys, "path", [str(ROOT / ".vendor/piper"), *sys.path]):
             from piper_sdk.interface import piper_interface_v2 as interface
@@ -48,6 +56,12 @@ class OfflineSDKFrames(unittest.TestCase):
                     result = driver.call("get_feedback", streams=["get_arm_status", "get_arm_drives",
                         "get_joint_velocities", "get_end_pose", "get_joints", "get_gripper_feedback"])
                     self.assertEqual(result["get_arm_status"]["faults"], [])
+                    self.assertEqual(result["get_arm_status"]["motion_status"], 0)
+                    inject(0x2A1, bytes([1, 0, 1, 2, 1, 7, 0, 0]))
+                    status = driver.call("get_arm_status")
+                    self.assertEqual((status["arm_status"], status["motion_status"]), (0, 1))
+                    self.assertEqual((status["teach_status"], status["trajectory_num"]), (2, 7))
+                    self.assertEqual(status["faults"], [])
                     self.assertEqual(result["get_arm_drives"]["enabled"], [True]*6)
                     self.assertEqual(result["get_gripper_feedback"]["width_m"], .02)
                     self.assertEqual(result["get_gripper_feedback"]["effort_nm"], .8)
@@ -191,7 +205,7 @@ class FeedbackEvidence(unittest.TestCase):
             "get_joints": dict(q_rad=[0.]*6),
             "get_gripper_feedback": dict(width_m=.02, effort_nm=.8, enabled=True, faults=[]),
         }
-        self.cell = Workcell(*read_cell("piper"), backend=Mock())
+        self.cell = Workcell(*read_test_cell("piper"), backend=Mock())
         self.cell.config["feedback_monitor"] = self.policy
         self.cell.backend.call.side_effect = self.sample
 
@@ -226,7 +240,145 @@ class FeedbackEvidence(unittest.TestCase):
         target[:3, :3] = Rotation.from_rotvec([0., 0., .1]).as_matrix()
         self.assertIn("tcp_target_not_reached", self.confirm("move_l", T_base_tcp=target)["gaps"])
         self.rows["get_arm_status"]["motion_status"] = 1
-        self.assertIn("moving", self.confirm()["gaps"])
+        for operation, args in (("move_j", dict(q_rad=[0.]*6)), ("move_l", dict(T_base_tcp=np.eye(4)))):
+            pending = self.confirm(operation, **args)
+            self.assertEqual(pending["state"], "IN_FLIGHT")
+            self.assertIn("controller_not_reached", pending["gaps"])
+            self.assertNotIn("moving", pending["gaps"])
+
+    def test_stationary_without_arrival_uses_fresh_status_velocity_and_joint_window(self):
+        self.rows["get_arm_status"]["motion_status"] = 1
+        report = wait_still(self.cell, "left")
+        self.assertTrue(report["stable"], report)
+        self.assertFalse(report["controller_reached"])
+        self.assertEqual(report["stable_samples"], 3)
+        self.assertEqual(report["delta_rad"], [0.]*6)
+        self.assertEqual(report["qd_rad_s"], [0.]*6)
+        self.assertLess(report["window_start_s"], report["last_packet_s"])
+        self.assertEqual(set(report["packet_times_s"]),
+                         {"get_arm_status", "get_joints", "get_joint_velocities", "get_end_pose"})
+        self.assertFalse(check_arm_status(self.cell, "left")["controller_reached"])
+        self.assertEqual(self.confirm()["state"], "IN_FLIGHT")
+
+    def test_wait_for_reached_requires_consecutive_fresh_arrivals(self):
+        self.rows["get_arm_status"].update(motion_status=1, mode_feed=1, teach_status=0)
+        now = self.now
+        snapshot = check_arm_status(self.cell, "left")
+        self.assertEqual(self.now, now)
+        self.assertEqual(snapshot["gaps"], [])
+        self.assertIsNone(snapshot["stationary"])
+        self.assertFalse(snapshot["dispatch_ready"])
+        self.assertIn("controller_not_reached", snapshot["dispatch_blockers"])
+        # The first packet predates the wait. One transient 0 must not complete this window.
+        sequence = iter([1, 1, 1, 0, 1, 0, 0, 0])
+        def changing(*args, **kwargs):
+            self.rows["get_arm_status"]["motion_status"] = next(sequence)
+            return self.sample(*args, **kwargs)
+        self.cell.backend.call.side_effect = changing
+        db = Journal(":memory:")
+        self.addCleanup(db.close)
+        self.cell.backend.snapshot.return_value = {}
+        session = ToolSession(self.cell, journal=db)
+        report = session.call_tool("check_arm_status", arm="left", wait_for_reached=True)
+        self.assertTrue(report["dispatch_ready"], report)
+        self.assertEqual(report["initial_motion_status"], 1)
+        self.assertEqual(report["reached_samples"], 3)
+        self.assertAlmostEqual(report["waited_s"], .07)
+        self.assertTrue(report["stationary"])
+        self.assertTrue(report["online"])
+        self.assertEqual(report["teach_status"], 0)
+        self.assertEqual(db.actions(session.active_job_id), [])
+        self.assertEqual(db.load(session.active_job_id)["last_controller_wait"], report)
+
+    def test_controller_wait_can_be_stationary_and_not_reached(self):
+        self.rows["get_arm_status"]["motion_status"] = 1
+        report = check_arm_status(self.cell, "left", wait_for_reached=True)
+        self.assertFalse(report["controller_reached"])
+        self.assertTrue(report["stationary"])
+        self.assertFalse(report["dispatch_ready"])
+        self.assertEqual(report["gaps"], ["feedback_timeout", "controller_not_reached"])
+        self.assertAlmostEqual(report["waited_s"], self.policy["timeout_s"])
+        self.assertNotIn("completion_confirmed", report)
+        self.assertEqual(self.confirm("controller")["state"], "IN_FLIGHT")
+
+    def test_controller_wait_checks_motion_drives_mode_and_interrupt(self):
+        self.rows["get_joint_velocities"]["qd_rad_s"][0] = .05
+        wait = lambda: check_arm_status(self.cell, "left", wait_for_reached=True)
+        report = wait()
+        self.assertTrue(report["controller_reached"])
+        self.assertFalse(report["stationary"])
+        self.assertFalse(report["dispatch_ready"])
+        self.assertIn("moving", report["gaps"])
+        self.rows["get_joint_velocities"]["qd_rad_s"][0] = 0.
+        self.rows["get_arm_drives"]["enabled"][0] = False
+        disabled = wait()
+        self.assertIn("drives_not_enabled", disabled["gaps"])
+        self.assertTrue(disabled["stationary"])
+        self.assertFalse(disabled["dispatch_ready"])
+        self.rows["get_arm_drives"]["enabled"][0] = True
+        self.rows["get_arm_status"]["ctrl_mode"] = 0
+        self.assertIn("not_in_can_control", wait()["gaps"])
+        self.cell.backend.call.reset_mock()
+        interrupted = check_arm_status(self.cell, "left", wait_for_reached=True, interrupted=lambda: True)
+        self.assertFalse(interrupted["dispatch_ready"])
+        self.assertEqual(interrupted["gaps"], ["interrupted"])
+        self.cell.backend.call.assert_not_called()
+
+    def test_stale_arrival_cannot_survive_new_unknown_status(self):
+        def changing(*args, **kwargs):
+            rows = self.sample(*args, **kwargs)
+            if self.now == 100.:
+                rows["get_arm_status"]["sdk_timestamp"] = 1.
+            else:
+                rows["get_arm_status"]["motion_status"] = 255
+            return rows
+        self.cell.backend.call.side_effect = changing
+        report = check_arm_status(self.cell, "left")
+        self.assertTrue(report["online"])
+        self.assertIsNone(report["controller_reached"])
+        self.assertFalse(report["dispatch_ready"])
+        self.assertIn("incomplete_feedback:motion_status", report["dispatch_blockers"])
+
+    def test_stationary_blocks_actual_motion_and_retries_incomplete_feedback(self):
+        self.rows["get_joint_velocities"]["qd_rad_s"][4] = -.2
+        report = wait_still(self.cell, "left")
+        self.assertFalse(report["stable"])
+        self.assertEqual(report["moving_joints"], [5])
+        self.assertIn("moving", report["gaps"])
+        self.rows["get_joint_velocities"]["qd_rad_s"][4] = 0.
+        self.rows["get_joints"]["packet_timestamps"] = [self.now, self.now]
+        report = wait_still(self.cell, "left")
+        self.assertFalse(report["stable"])
+        self.assertIn("incomplete_feedback:get_joints", report["gaps"])
+        del self.rows["get_joints"]["packet_timestamps"]
+
+        def drifting(*args, **kwargs):
+            self.rows["get_joints"]["q_rad"][1] += .009
+            return self.sample(*args, **kwargs)
+
+        self.cell.backend.call.side_effect = drifting
+        report = wait_still(self.cell, "left")
+        self.assertFalse(report["stable"])
+        self.assertIn("joint_position_changed", report["gaps"])
+        self.assertEqual(report.get("last_motion", report)["changed_joints"], [2])
+
+    def test_wrist_capture_logs_pre_and_post_non_arrived_stationary_windows(self):
+        self.rows["get_arm_status"]["motion_status"] = 1
+        db = Journal(":memory:")
+        self.addCleanup(db.close)
+        self.cell.backend.snapshot.return_value = {}
+        session = ToolSession(self.cell, journal=db)
+        frame = dict(frame_id="test-frame", camera="left_wrist")
+        with patch.object(self.cell, "capture", return_value=frame) as capture:
+            observed = session.call_tool("capture_keyframe", camera="left_wrist", save=False)
+        capture.assert_called_once_with("left_wrist", discard_buffer=True)
+        self.assertEqual(observed["gaps"], [])
+        entries = [event for event in db.events(session.active_job_id) if event["kind"] == "stationary_feedback"]
+        self.assertEqual([event["phase"] for event in entries], ["before", "after"])
+        for event in entries:
+            self.assertTrue(event["report"]["stable"])
+            self.assertFalse(event["report"]["controller_reached"])
+        self.assertFalse(db.actions(session.active_job_id))
 
     def test_piper_feedback_resolution_and_station_tolerance(self):
         self.policy.update(read_cell("piper")[0]["feedback_monitor"])
@@ -300,6 +452,20 @@ class FeedbackEvidence(unittest.TestCase):
         self.assertEqual(self.confirm("set_gripper_width", width_m=0.)["state"], "IN_FLIGHT")
         self.assertEqual(self.confirm("set_gripper_width", width_m=.02)["feedback"]["closure"],
                          "target_reached")
+
+    def test_measured_load_floor_is_independent_of_task_tolerances(self):
+        from harness.action_feedback import policy_for
+        self.policy["contact_effort_nm"] = .9
+        task = dict(feedback_monitor=dict(contact_effort_nm=.1, stable_samples=2, joint_tol_rad=.02))
+        policy = policy_for(self.cell, task)
+        self.assertEqual((policy["stable_samples"], policy["joint_tol_rad"]), (2, .02))
+        self.assertEqual(policy["contact_effort_nm"], .9)
+        evidence = confirm_action(self.cell, "left", "set_gripper_width", {"width_m": 0.},
+                                  self.receipt, policy=policy)
+        self.assertEqual(evidence["state"], "IN_FLIGHT")
+        task["feedback_monitor"]["contact_effort_nm"] = 1.1
+        self.assertEqual(policy_for(self.cell, task)["contact_effort_nm"], 1.1)
+        self.assertEqual(self.policy["contact_effort_nm"], .9)
 
     def test_adaptive_load_rejects_no_change_faults_stale_baselines_and_opening(self):
         initial = dict(width_m=.06, effort_nm=.1, enabled=True, faults=[], sdk_timestamp=self.now-.01)

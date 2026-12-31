@@ -6,6 +6,7 @@ from unittest.mock import patch
 import numpy as np
 from numpy.testing import assert_allclose
 
+from tests.piper_fixture import read_test_cell
 from harness import Journal, ToolSession, Workcell, read_cell
 from harness.action_feedback import MotionCheckGap
 from harness.geometry import solve_fk
@@ -21,7 +22,7 @@ AXIS = np.eye(6)[0]
 
 class Geometry(unittest.TestCase):
     def setUp(self):
-        self.cell = Workcell(*read_cell("piper"))
+        self.cell = Workcell(*read_test_cell("piper"))
         self.addCleanup(self.cell.backend.close)
 
     def tearDown(self):
@@ -69,7 +70,7 @@ class Geometry(unittest.TestCase):
         self.assertIsNone(review["q_rad"])
 
     def test_budget_and_bad_geometry_fail_closed(self):
-        config, cal = read_cell("piper")
+        config, cal = read_test_cell("piper")
         spec = config["motion_checks"]["inter_arm"]
         spec["max_samples"] = 2
         with Workcell(config, cal) as cell:
@@ -112,7 +113,7 @@ class Bench:
         if operation == "get_feedback":
             self.reads.append(device)
             now = time.time()
-            rows = dict(get_arm_status=dict(faults=[], motion_status=0),
+            rows = dict(get_arm_status=dict(faults=[], motion_status=0, arm_status=0, ctrl_mode=1),
                         get_arm_drives=dict(enabled=[True]*6, faults=[]),
                         get_joints=dict(q_rad=self.poses[device].tolist(), packet_timestamps=[now]*3),
                         get_joint_velocities=dict(qd_rad_s=[0.]*6, packet_timestamps=[now]*6))
@@ -128,7 +129,7 @@ class Bench:
 
 class Dispatch(unittest.TestCase):
     def setUp(self):
-        config, cal = read_cell("piper")
+        config, cal = read_test_cell("piper")
         config["feedback_monitor"].update(poll_s=.001, timeout_s=.01)
         self.bench = Bench()
         self.cell = Workcell(config, cal, backend=self.bench)
@@ -136,6 +137,104 @@ class Dispatch(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.session = ToolSession(self.cell, journal=self.db)
         self.call = self.session.call_tool
+
+    def test_active_readiness_is_consistent_for_both_station_profiles(self):
+        for profile in ("piper_left", "piper"):
+            cell = Workcell(*read_cell(profile), backend=self.bench)
+            call = ToolSession(cell, journal=self.db).call_tool
+            for reason in ("drives_not_enabled", "controller_not_reached",
+                           "not_in_can_control", "incomplete_feedback:motion_status"):
+                def alter(key, rows):
+                    if key == "left":
+                        if reason == "drives_not_enabled":
+                            rows["get_arm_drives"]["enabled"][3] = False
+                        elif reason == "not_in_can_control":
+                            rows["get_arm_status"]["ctrl_mode"] = 0
+                        else:
+                            rows["get_arm_status"]["motion_status"] = 1 if reason == "controller_not_reached" else 255
+
+                self.bench.alter = alter
+                status = call("check_arm_status", arm="left")
+                self.assertIs(status["dispatch_ready"], False)
+                self.assertIn(reason, status["dispatch_blockers"])
+                for op, args in (("move_j", dict(q_rad=[0.]*6)),
+                                 ("set_gripper_width", dict(width_m=.03))):
+                    with self.subTest(profile=profile, op=op, reason=reason), self.assertRaisesRegex(MotionCheckGap, reason):
+                        call(op, arm="left", **args)
+                self.assertFalse(self.bench.writes)
+                self.assertIsNone(self.db.outstanding(cell.id))
+
+    def test_disabled_drive_does_not_disable_enable_or_stop(self):
+        def alter(key, rows):
+            rows["get_arm_drives"]["enabled"] = [False] * 6
+        self.bench.alter = alter
+        self.call("enable_arm", arm="left")
+        self.call("stop_motion", arm="left")
+        self.assertEqual([op for _, op, _ in self.bench.writes], ["enable_arm", "stop_motion"])
+
+    def test_unsupported_arm_counts_or_missing_guard_fail_before_feedback_except_stop(self):
+        for count, configured in ((1, False), (2, False), (3, True), (3, False)):
+            config, cal = read_cell("piper_left" if count == 1 else "piper")
+            if count == 3:
+                config["devices"].append(dict(config["devices"][0], id="third"))
+            if not configured:
+                config.pop("motion_checks")
+            bench = Bench()
+            cell = Workcell(config, cal, backend=bench)
+            session = ToolSession(cell, journal=self.db)
+            self.assertFalse(session.resolve("check_inter_arm_collision")["bound"])
+            self.assertEqual(cell.inventory.dispatch_configuration_gap(),
+                             "active_arm_configuration" if count == 1 else "inter_arm_configuration")
+            for name in ("move_j", "move_l", "grip", "adjust_view"):
+                self.assertIn(cell.inventory.dispatch_configuration_gap(), session.resolve(name)["missing"])
+            for name in ("stop_motion", "enable_arm", "get_joints"):
+                self.assertTrue(session.resolve(name)["bound"])
+            for op, args in (("move_j", dict(q_rad=[0.]*6)), ("move_l", dict(T_base_tcp=np.eye(4))),
+                             ("set_gripper_width", dict(width_m=.03))):
+                with self.subTest(count=count, configured=configured, op=op), self.assertRaisesRegex(
+                        MotionCheckGap, "active_arm_configuration" if count == 1 else "inter_arm_configuration"):
+                    session.call_tool(op, arm="left", **args)
+            self.assertFalse(bench.writes)
+            self.assertFalse(bench.reads)
+            stop = session.call_tool("stop_motion")
+            self.assertEqual({arm for arm, op, _ in bench.writes if op == "stop_motion"},
+                             set(cell.inventory.candidates("arm")))
+            self.db.unlock_motion(cell.id, stop["lock_id"], "tester", "simulated dispatch complete")
+
+    def test_profile_drift_during_final_snapshot_prevents_write(self):
+        from harness.execution import NotDispatched
+        def switch(key, rows):
+            if self.db.outstanding(self.cell.id):
+                self.cell.inventory.devices["left"]["speed_percent"] = 15
+        self.bench.alter = switch
+        with self.assertRaisesRegex(NotDispatched, "execution_profile_changed"):
+            self.call("move_j", arm="left", q_rad=[0.]*6)
+        self.assertFalse(self.bench.writes)
+        self.assertEqual(self.db.actions(self.session.active_job_id)[0]["state"], "NOT_SENT")
+
+    def test_active_readiness_rechecked_after_reservation(self):
+        for profile in ("piper_left", "piper"):
+            cell = Workcell(*read_cell(profile), backend=self.bench)
+            session = ToolSession(cell, journal=self.db)
+            def alter(key, rows):
+                if key == "left" and self.db.outstanding(cell.id):
+                    rows["get_arm_drives"]["enabled"][1] = False
+            self.bench.alter = alter
+            with self.subTest(profile=profile), self.assertRaisesRegex(MotionCheckGap, "drives_not_enabled"):
+                session.call_tool("move_j", arm="left", q_rad=[0.]*6)
+            self.assertFalse(self.bench.writes)
+            self.assertEqual(self.db.actions(session.active_job_id)[0]["state"], "NOT_SENT")
+
+    def test_unsupported_piper_parameters_rejected_before_sensor_access(self):
+        for tool, extra in (("move_j", dict(q_rad=[0.]*6, speed=1)),
+                            ("move_j", dict(q_rad=[0.]*6, speed_percent=True)),
+                            ("set_gripper_width", dict(width_m=.03, effort=1)),
+                            ("set_gripper_width", dict(width_m=.03, contact_effort_nm=-1)),
+                            ("enable_arm", dict(disable=True))):
+            with self.subTest(tool=tool), self.assertRaises(ValueError):
+                self.call(tool, arm="left", **extra)
+        self.assertFalse(self.bench.reads)
+        self.assertFalse(self.bench.writes)
 
     def test_no_startup_reads_safe_motions_and_no_caller_override(self):
         self.assertFalse(self.bench.reads)
@@ -189,6 +288,142 @@ class Dispatch(unittest.TestCase):
             with self.assertRaisesRegex(MotionCheckGap, reason):
                 self.call("move_j", arm="left", q_rad=[0.]*6)
         self.assertFalse(self.bench.writes)
+
+    def test_stationary_non_arrived_peer_can_be_checked_but_not_assumed_clear(self):
+        def unarrived(key, rows):
+            if key == "left":
+                rows["get_arm_status"]["motion_status"] = 1
+        self.bench.alter = unarrived
+        self.call("move_j", arm="rear", q_rad=[0.]*6)
+        self.assertEqual(len(self.bench.writes), 1)
+        check, = [e["report"] for e in self.db.events(self.session.active_job_id) if e["kind"] == "motion_check"]
+        peer = check["peer_feedback"]
+        self.assertTrue(check["collision_checked"])
+        self.assertEqual(peer["arm"], "left")
+        self.assertEqual(peer["stable_samples"], self.cell.config["feedback_monitor"]["stable_samples"])
+        self.assertTrue(peer["stable"])
+        self.assertFalse(peer["controller_reached"])
+        self.assertEqual(peer["moving_joints"], [])
+        self.assertEqual(peer["changed_joints"], [])
+        self.bench.poses.update(left=LEFT, rear=REAR)
+        with self.assertRaisesRegex(MotionCheckGap, "inter_arm_collision"):
+            self.call("move_j", arm="rear", q_rad=REAR.tolist())
+        self.assertEqual(len(self.bench.writes), 1)
+
+    def test_unarrived_active_arm_remains_blocked_without_moving_label(self):
+        def unarrived(key, rows):
+            if key == "left":
+                rows["get_arm_status"]["motion_status"] = 1
+        self.bench.alter = unarrived
+        with self.assertRaisesRegex(MotionCheckGap, "controller_not_reached"):
+            self.call("move_j", arm="left", q_rad=[0.]*6)
+        self.assertFalse(self.bench.writes)
+        rejected, = [e for e in self.db.events(self.session.active_job_id) if e["kind"] == "inter_arm_recheck"]
+        self.assertEqual(rejected["feedback"]["left"]["motion_status"], 1)
+        self.assertEqual(rejected["feedback"]["left"]["qd_rad_s"], [0.]*6)
+        job = self.db.load(self.session.active_job_id)
+        self.assertFalse(job["last_motion_check"]["dispatch_ready"])
+        self.assertTrue(job["last_motion_check"]["reachable"])
+        self.assertEqual(job["last_dispatch"]["state"], "NOT_SENT")
+        self.assertFalse(job["last_dispatch"]["completion_confirmed"])
+
+    def test_offline_preview_does_not_claim_controller_readiness(self):
+        q = [0.] * 6
+        result = self.call("check_motion", arm="left", operation="move_j",
+                           args={"q_rad": q}, seed_rad=q, peer_q_rad=q)
+        self.assertTrue(result["reachable"])
+        self.assertIsNone(result["dispatch_ready"])
+        self.assertIsNone(result["completion_confirmed"])
+        job = self.db.load(self.session.active_job_id)
+        self.assertEqual(job["last_motion_preview"]["phase"], "preview")
+        self.assertNotIn("last_dispatch", job)
+        self.assertFalse(self.bench.reads)
+        self.assertFalse(self.bench.writes)
+
+    def test_controller_recovery_observes_real_monitor_before_guarded_retry(self):
+        self.cell.config["feedback_monitor"].update(timeout_s=.08)
+        recover = False
+        def status(key, rows):
+            if key == "left":
+                prior = self.db.actions(self.session.active_job_id)
+                arrived = recover and any(row["state"] == "NOT_SENT" for row in prior)
+                rows["get_arm_status"].update(arm_status=0, ctrl_mode=1, motion_status=0 if arrived else 1)
+        self.bench.alter = status
+        task = dict(goal="Move", steps=[dict(tool="move_j", args=dict(arm="left", q_rad=[0.]*6))],
+                    verification=dict(id="equals", value="$move_j.state", target="COMPLETED"))
+        held = self.session.run(task, wait=False, advisor=None)
+        self.assertEqual(held.status, "WAITING_INPUT", held.reason)
+        self.assertEqual([a["state"] for a in held.actions], ["NOT_SENT"])
+        self.assertFalse(self.bench.writes)
+        report = self.db.load(held.job_id)["last_controller_wait"]
+        self.assertTrue(report["stationary"])
+        self.assertFalse(report["dispatch_ready"])
+        recover = True
+        done = self.session.run(task, wait=False, advisor=None)
+        self.assertEqual(done.status, "SUCCEEDED", done.reason)
+        self.assertEqual([a["state"] for a in done.actions], ["NOT_SENT", "COMPLETED"])
+        self.assertEqual(len(self.bench.writes), 1)
+        job = self.db.load(done.job_id)
+        self.assertTrue(job["last_controller_wait"]["dispatch_ready"])
+        self.assertTrue(job["last_motion_check"]["dispatch_ready"])
+        self.assertTrue(job["last_dispatch"]["completion_confirmed"])
+
+    def test_non_arrived_peer_requires_new_packets_and_stationary_position(self):
+        for reason in ("repeated_feedback", "joint_position_changed", "moving"):
+            stamp = time.time()
+            self.bench.reads.clear()
+            def change(key, rows):
+                if key != "left":
+                    return
+                rows["get_arm_status"]["motion_status"] = 1
+                if reason == "repeated_feedback":
+                    rows["get_joints"]["packet_timestamps"] = [stamp]*3
+                elif reason == "joint_position_changed":
+                    rows["get_joints"]["q_rad"][2] += self.bench.reads.count(key)*.01
+                else:
+                    rows["get_joint_velocities"]["qd_rad_s"][4] = -.2
+            self.bench.alter = change
+            with self.assertRaisesRegex(MotionCheckGap, reason):
+                self.call("move_j", arm="rear", q_rad=[0.]*6)
+            self.assertFalse(self.bench.writes)
+            check, = [e["report"] for e in self.db.events(self.session.active_job_id) if e["kind"] == "motion_check"]
+            peer = check["peer_feedback"]
+            if reason == "joint_position_changed":
+                self.assertEqual(peer["changed_joints"], [3])
+            if reason == "moving":
+                self.assertEqual(peer["moving_joints"], [5])
+
+    def test_observer_resamples_stale_feedback_before_check(self):
+        def warming_up(key, rows):
+            if key == "left" and self.bench.reads.count(key) == 1:
+                rows["get_joints"]["packet_timestamps"][0] = 1.
+        self.bench.alter = warming_up
+        self.call("move_j", arm="rear", q_rad=[0.]*6)
+        self.assertEqual(len(self.bench.writes), 1)
+        self.assertEqual(self.bench.reads.count("left"), 3)
+
+    def test_recheck_rejects_reversed_though_not_expired_packets(self):
+        def older(key, rows):
+            if key == "left" and self.db.outstanding(self.cell.id):
+                rows["get_joints"]["packet_timestamps"][2] -= .1
+        self.bench.alter = older
+        with self.assertRaisesRegex(MotionCheckGap, "feedback_time_reversed"):
+            self.call("move_j", arm="rear", q_rad=[0.]*6)
+        self.assertFalse(self.bench.writes)
+        self.assertIsNone(self.db.outstanding(self.cell.id))
+
+    def test_recheck_rejects_active_joint_packet_older_than_planning_sample(self):
+        for profile in ("piper_left", "piper"):
+            cell = Workcell(*read_cell(profile), backend=self.bench)
+            session = ToolSession(cell, journal=self.db)
+            def older(key, rows):
+                if key == "left" and self.db.outstanding(cell.id):
+                    rows["get_joints"]["packet_timestamps"][1] -= .2
+            self.bench.alter = older
+            with self.subTest(profile=profile), self.assertRaisesRegex(MotionCheckGap, "feedback_time_reversed"):
+                session.call_tool("move_j", arm="left", q_rad=[0.]*6)
+            self.assertFalse(self.bench.writes)
+            self.assertEqual(self.db.actions(session.active_job_id)[0]["state"], "NOT_SENT")
 
     def test_snapshot_change_after_reservation_never_sends_or_leaves_unknown(self):
         for arm in ("left", "rear"):

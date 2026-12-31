@@ -73,7 +73,7 @@ class VirtualSkillTests(TestCase):
         def contact_port(arm):
             return {"contact": next(readings), "virtual": True}
 
-        task = dict(goal="采集试探与释放样本",
+        task = dict(goal="Collect probing and release samples.",
                     steps=[{"tool": "probe_sim", "args": dict(self.probe, contact="contact_port")}],
                     verification={"id": "equals", "value": "$probe_sim.release_observed", "target": True})
         first = self.session.run_task(task)
@@ -92,7 +92,7 @@ class VirtualSkillTests(TestCase):
             raise OSError("lost receipt")
 
         self.backend.call = disconnect
-        result = self.session.run_task(dict(goal="试探", steps=[{"tool": "probe_sim", "args": self.probe}]))
+        result = self.session.run_task(dict(goal="Probe.", steps=[{"tool": "probe_sim", "args": self.probe}]))
         self.assertEqual(result.status, "RECONCILE")
         self.assertEqual(len(self.backend.writes), 1)
 
@@ -143,7 +143,7 @@ class VirtualSkillTests(TestCase):
         self.assertEqual(len(self.backend.writes), 3)
 
     def test_reentry_after_exhausted_candidates_does_not_repeat_probe(self):
-        task = dict(goal="等待有效反馈", steps=[dict(tool="probe_sim", args=dict(
+        task = dict(goal="Wait for valid feedback.", steps=[dict(tool="probe_sim", args=dict(
             self.probe, max_lateral_n=.001, candidate_poses=[target(.007, .013)]))])
         first = self.session.run_task(task)
         self.assertEqual(first.status, "WAITING_INPUT")
@@ -162,7 +162,7 @@ class VirtualSkillTests(TestCase):
             ("contact_port", {"budget": {"calls": 5}}),
             ("contact_port", {"constraints": {"quality_before_motion": {"criteria": {"min_pixels": 10}}}}),
         ):
-            result = self.session.run_task(dict(goal="受限试探", **extra, steps=[
+            result = self.session.run_task(dict(goal="Probe within the limits.", **extra, steps=[
                 {"tool": "probe_sim", "args": dict(self.probe, contact=contact)}]))
             self.assertEqual(result.status, "WAITING_INPUT")
             self.assertFalse(result.actions)
@@ -179,7 +179,7 @@ class VirtualSkillTests(TestCase):
             info = session.call_tool("get_workcell")
             self.assertNotIn("probe_sim", info["motion_tools"])
             self.assertIn("simulation", info["unbound_motion_tools"]["probe_sim"])
-            with self.assertRaisesRegex(ValueError, "仅支持仿真"):
+            with self.assertRaisesRegex(ValueError, "supports simulation only"):
                 session.call_tool("probe_sim", **self.probe)
             self.assertFalse(cell.backend._open)
 

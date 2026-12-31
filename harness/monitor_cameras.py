@@ -40,7 +40,7 @@ class CameraMonitor:
 
     def __init__(self, cell, fps=5):
         if not isfinite(fps) or not 0 < fps <= 30:
-            raise ValueError("监控帧率须大于 0 且不超过 30")
+            raise ValueError("The preview frame rate must be greater than 0 and at most 30 fps.")
         self._period = 1 / fps
         self._stale = max(2., 3 * self._period)
         self._backend = cell.backend
@@ -48,7 +48,7 @@ class CameraMonitor:
         if cell.config["platform"] != "piper" or not callable(getattr(cell.backend, "monitor_rgb", None)):
             for frame in self._frames.values():
                 frame.state = "unsupported"
-                frame.error = "该后端不提供独立监控画面"
+                frame.error = "This backend does not provide a separate camera preview."
         self._lock = Lock()
         self._stop = Event()
         self._workers = []
@@ -57,7 +57,7 @@ class CameraMonitor:
     def start(self):
         with self._lock:
             if self._stop.is_set():
-                raise RuntimeError("监控已关闭")
+                raise RuntimeError("The monitor is closed.")
             if self._started is None:
                 self._started = monotonic()
                 for camera, frame in self._frames.items():

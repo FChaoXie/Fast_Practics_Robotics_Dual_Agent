@@ -59,13 +59,13 @@ class CameraMonitorTests(unittest.TestCase):
 
         model = Mock(side_effect=[
             {"steps": [{"tool": "capture", "args": {"camera": "fixed"}, "as": "task_frame"},
-                       {"tool": "replan"}], "outline": ["使用 capture 取得固定相机图像"], "estimated_rounds": 2},
+                       {"tool": "replan"}], "outline": ["Use capture to obtain a fixed camera image"], "estimated_rounds": 2},
             {"verification": {"id": "measured", "value": "$task_frame"}},
         ])
         db = Journal(":memory:")
         self.addCleanup(db.close)
         session = ToolSession(self.cell, journal=db, planner=ModelPlanner(model))
-        task = dict(goal="拍照", constraints={"allow_image_upload": True}, budget={"captures": 1})
+        task = dict(goal="Capture an image", constraints={"allow_image_upload": True}, budget={"captures": 1})
         result = session.run_task(task)
         self.assertEqual(result.status, "SUCCEEDED", result.reason)
         self.assertEqual(self.factory.call_count, 3)
@@ -91,14 +91,14 @@ class CameraMonitorTests(unittest.TestCase):
         model = Mock(side_effect=[
             {"steps": [{"tool": "capture", "args": {"camera": "fixed"}, "as": "frame"},
                        {"tool": "inspect_image", "args": {"image": "$frame"}, "as": "photo"}],
-             "outline": ["使用 capture 采集图像", "使用 inspect_image 查看工件"], "estimated_rounds": 2},
+             "outline": ["Use capture to obtain an image", "Use inspect_image to check the part"], "estimated_rounds": 2},
             {"assessment": {"success": True, "checks": [
-                {"criterion": 0, "satisfied": True, "evidence": ["$photo"], "reason": "工件可见"}]}},
+                {"criterion": 0, "satisfied": True, "evidence": ["$photo"], "reason": "The part is visible"}]}},
         ])
         db = Journal(":memory:")
         self.addCleanup(db.close)
         session = ToolSession(self.cell, journal=db, planner=ModelPlanner(model))
-        result = session.run_task(dict(goal="检查工件是否可见", constraints={"allow_image_upload": True}))
+        result = session.run_task(dict(goal="Check whether the part is visible", constraints={"allow_image_upload": True}))
         self.assertEqual(result.status, "SUCCEEDED", result.reason)
         images = model.call_args.args[1]["history"]["images"]
         self.assertEqual(len(images), 1)

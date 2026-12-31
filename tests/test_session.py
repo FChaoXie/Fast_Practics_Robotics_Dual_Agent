@@ -41,8 +41,8 @@ class SessionTests(unittest.TestCase):
         bench.bad_frames = 1
         steps = [jaw_steps("left", .016)[0], dict(tool="measure", args=dict(camera="fixed"))]
         s.planner = ModelPlanner(lambda system, data: dict(steps=steps, estimated_rounds=2,
-                outline=["使用 set_gripper_width 调节开度，使用 measure 复测深度"]))
-        result = s.run_task(dict(goal="观察开度变化", verification={"id": "measured"}))
+                outline=["Adjust the opening with set_gripper_width and remeasure depth with measure"]))
+        result = s.run_task(dict(goal="Observe changes in gripper width", verification={"id": "measured"}))
         self.assertEqual(result.status, "SUCCEEDED", result.reason)
         self.assertEqual(result.version, 2)
         self.assertEqual(len(bench.writes), 1)
@@ -53,7 +53,7 @@ class SessionTests(unittest.TestCase):
         s = self.session()
         s.cell.backend = FaultBench(*read_cell("sim"))
         s.cell.backend.holding = True
-        r = s.run_task(dict(goal="夹持", steps=[
+        r = s.run_task(dict(goal="Grasp", steps=[
             dict(tool="get_gripper_feedback", args={"arm": "left"}, **{"as":"old"}),
             jaw_steps("left", .04)[0]], verification={"id": "grasp", "value": "$old"}))
         self.assertEqual(r.status, "REVIEW")
@@ -79,11 +79,11 @@ class SessionTests(unittest.TestCase):
         def model(prompt, data):
             inputs.append(data)
             if not data["history"]["facts"]:
-                return dict(outline=["用 get_joints 读关节", "用 get_end_pose 核实末端位姿"],
+                return dict(outline=["Read joint angles with get_joints", "Verify the end effector pose with get_end_pose"],
                             estimated_rounds=2, steps=[dict(tool="get_joints"), dict(tool="replan")])
             return dict(steps=[dict(tool="get_end_pose", args={"arm": "$get_joints.arm"})])
         s = self.session(planner=ModelPlanner(model))
-        result = s.run_task(dict(goal="查看同一臂", verification={"id": "present", "value": "$get_end_pose.T_base_tcp"}))
+        result = s.run_task(dict(goal="Inspect the same arm", verification={"id": "present", "value": "$get_end_pose.T_base_tcp"}))
         self.assertEqual(result.status, "SUCCEEDED", result.reason)
         self.assertEqual(len(inputs), 2)
         self.assertEqual(inputs[1]["history"]["facts"]["get_joints"]["arm"], "left")
@@ -92,11 +92,11 @@ class SessionTests(unittest.TestCase):
     def test_one_shot_advice_reaches_r_and_does_not_verify_by_itself(self):
         def model(prompt, context):
             if not context["history"]["advice"]:
-                return {"question": "哪台相机？"}
-            return {"outline":["用 measure 测量指定相机的深度"], "estimated_rounds":2,
+                return {"question": "Which camera?"}
+            return {"outline":["Use measure to read depth from the selected camera"], "estimated_rounds":2,
                     "steps": [{"tool":"measure","args":{"camera":context["history"]["advice"]}}]}
         s = self.session(planner=ModelPlanner(model))
-        first = s.run_task(dict(goal="测量", verification={"id": "measured"}))
+        first = s.run_task(dict(goal="Measure", verification={"id": "measured"}))
         self.assertEqual(first.status, "WAITING_INPUT")
         self.db.advise(first.job_id, first.version, first.question_id, "fixed")
         last = s.resume(first.job_id)
@@ -129,7 +129,7 @@ class SessionTests(unittest.TestCase):
             ctx.session.log.signal(ctx.job["id"], "pause")
             return {}
         steps = jaw_steps("left", .016)
-        task = dict(goal="夹爪开度", steps=[steps[0], {"tool": "pause_here"}, steps[1]],
+        task = dict(goal="Gripper width", steps=[steps[0], {"tool": "pause_here"}, steps[1]],
                     verification={"id":"equals","value":"$reading.width_m","target":.016})
         r = s.run_task(task)
         self.assertEqual(r.status, "PAUSED")

@@ -2,7 +2,7 @@
 
 2026 年 12 月 29 日核对 GitHub [main · 9674f16](https://github.com/FChaoXie/Fast_Practics_Robotics_Dual_Agent/tree/9674f163c5e043094610d3ec128e39468840f5ab)。本地对照资料为同一提交的 `TOOL_REFERENCE.md`、`TASK_RECOVERY.md`、`RECOVERY.md`、`AUTONOMY.md`、`dual_agent/` 和 `portable_demo/main.csv`。
 
-**原有 63 个名称都在新目录中。** 新项目使用独立实现，共 116 个内置名称，含别名。六个工位都可以查询这些名称。能否执行取决于设备、输入、模型与动作状态。真机尚需逐项验收。
+**原有 63 个名称都在新目录中。** 新项目使用独立实现，共 118 个内置名称，含别名。六个工位都可以查询这些名称。能否执行取决于设备、输入、模型与动作状态。真机尚需逐项验收。
 
 | 核对范围 | 原有名称 | 已注册且有处理函数 |
 |---|---:|---:|
@@ -40,7 +40,7 @@
 | 预演与停止 | MuJoCo 的 `preview_motion(action,arm,target)` 在独立状态逐步检查环境、自碰和臂间接触。离散结果见 `contact_check`，不能证明连续路径无碰撞。其他后端的 `geometry_only` 只检查几何路径。双 PiPER 的执行层另外进行[臂间胶囊检测](inter_arm.md)。`stop_motion` 锁定同台账下整工位的后续写入，无参数时向全部已配置臂发出停止请求，`arm` 可限定目标臂。PiPER 请求不证明实际静止，处置与解锁见[硬件说明](hardware.md)。 |
 | 工具创建 | `create_skill` 支持条件分支与多项输出。子步骤报告证据缺口时停止后续步骤。`create_tool` 支持声明式表达式和 `compute(s,a)` 数值子集，可通过 `get_rgb`、`get_depth` 绑定已有帧。`package_call` 可临时解析、安装并在隔离进程调用二进制 Python 包。详见[四级扩展](autonomy.md)。 |
 | 复用与发布 | `publish_tool(definition=...)` 仅保留候选。命名发布用 `name` 和 1 至 5 组 `args/expect` 样例，在无设备的目录验证。即使测试跳过某分支，其中含设备操作也不能通过纯计算发布。版本切换与历史任务互相独立。 |
-| 模型复核 | `inspect_image` 最多为一次规划请求附加三张 RGB 图。PiPER 工位默认不发送原始图像，明确设置 `constraints.allow_image_upload=true` 才会附图。只在本机验证可选 `--planner local`。 |
+| 模型复核 | 每轮 RGB 图片无固定张数上限。默认允许 `inspect_image` 和分割失败后自动附图，任务可设置 `constraints.allow_image_upload=false` 禁用。服务拒绝过大请求时在模型预算内[压缩或分批](learned_vision.md#模型服务拒绝过大请求时)。只在本机验证可选 `--planner local`。 |
 
 ## 任务恢复
 

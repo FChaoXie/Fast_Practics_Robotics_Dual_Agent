@@ -140,6 +140,34 @@ def _protocol_ints(values):
 class Piper:
     """Convert SI joint/TCP commands to PiPER V2 protocol units."""
 
+    # Public write parameters, including fields consumed by the motion planner
+    # or feedback monitor before/after the SDK command.
+    command_fields = {
+        "move_j": {"q_rad", "speed_percent"},
+        "move_l": {"T_base_tcp", "speed_percent", "nearby"},
+        "set_gripper_width": {"width_m", "effort_nm", "grip_effort_mNm", "contact_effort_nm"},
+        "enable_arm": set(),
+        "stop_motion": set(),
+    }
+
+    @classmethod
+    def validate_options(cls, operation, args):
+        unexpected = args.keys() - cls.command_fields[operation]
+        if unexpected:
+            hint = " Use speed_percent for PiPER." if "speed" in unexpected else ""
+            raise ValueError(f"Unsupported PiPER {operation} parameters: {sorted(unexpected)}.{hint}")
+        if "speed_percent" in args:
+            cls._validate_speed(args["speed_percent"])
+        load = args.get("contact_effort_nm")
+        if load is not None and (isinstance(load, bool) or not isinstance(load, Real)
+                                 or not np.isfinite(load) or load <= 0):
+            raise ValueError("contact_effort_nm must be a positive finite measured torque threshold")
+
+    @staticmethod
+    def _validate_speed(speed):
+        if isinstance(speed, bool) or not isinstance(speed, Integral) or not 0 <= speed <= 100:
+            raise ValueError("speed_percent must be an integer from 0 to 100")
+
     def __init__(self, device, calibration):
         piper_sdk = _load_sdk("piper_sdk")
         self.device = device
@@ -218,9 +246,11 @@ class Piper:
                         faults.append(f"joint_{i+1}_communication")
                     if error & (1 << (8+i)):
                         faults.append(f"joint_{i+1}_limit")
+            extra = {name: int(getattr(state, name)) for name in ("teach_status", "trajectory_num")
+                     if getattr(state, name, None) is not None}
             return dict(meta, arm_status=code, err_code=error, ctrl_mode=int(state.ctrl_mode),
                         motion_status=int(state.motion_status), mode_feed=int(state.mode_feed),
-                        faults=faults)
+                        faults=faults, **extra)
         if operation == "get_arm_drives":
             packet = bus.GetArmLowSpdInfoMsgs()
             meta = _sample(packet)
@@ -280,6 +310,9 @@ class Piper:
                 "sent_at_s": time(), **evidence}
 
     def _messages(self, operation, args):
+        self.validate_options(operation, args)
+        if "nearby" in args:
+            raise ValueError("nearby must be resolved by the motion planner before dispatch")
         bus = self.bus
         params = {**self.device, **args}
         if operation == "stop_motion":
@@ -289,8 +322,7 @@ class Piper:
             return [(bus.EnableArm, (7,))]
         if operation in ("move_j", "move_l"):
             speed = params["speed_percent"]
-            if isinstance(speed, bool) or not isinstance(speed, Integral) or not 0 <= speed <= 100:
-                raise ValueError("speed_percent must be an integer from 0 to 100")
+            self._validate_speed(speed)
         if operation == "move_j":
             q = np.asarray(args["q_rad"]).reshape(6)
             millidegrees = np.rad2deg(q - self.offset) * 1000

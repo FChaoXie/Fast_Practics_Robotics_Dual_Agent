@@ -13,21 +13,21 @@ from .feedback_monitor import _validate
 def _poses(first, additional):
     goals = [np.asarray(t, dtype=float) for t in [first, *additional]]
     if len(goals) > 4:
-        raise ValueError("最多提供四个不同候选位姿")
+        raise ValueError("Supply at most four distinct candidate poses")
     for i, pose in enumerate(goals):
         if (pose.shape != (4, 4) or not np.isfinite(pose).all() or
                 not np.allclose(pose[3], [0, 0, 0, 1]) or
                 not np.allclose(pose[:3, :3].T @ pose[:3, :3], np.eye(3), atol=1e-6) or
                 np.linalg.det(pose[:3, :3]) < 0):
-            raise ValueError("候选目标须为有限的 4×4 刚体变换")
+            raise ValueError("Candidate poses must be finite 4×4 rigid transforms")
         if any(np.array_equal(pose, previous) for previous in goals[:i]):
-            raise ValueError("重复候选位姿")
+            raise ValueError("Duplicate candidate pose")
     return goals
 
 
 def _limit(value):
     if value is not None and (not np.isscalar(value) or not np.isfinite(value) or value < 0):
-        raise ValueError("验收阈值必须为非负有限值")
+        raise ValueError("Acceptance thresholds must be finite and nonnegative")
 
 
 def _attempt(ctx, index):
@@ -68,8 +68,9 @@ def _observe(ctx, camera, selector, target_px, receipt=None):
 
 def reframe_sim(ctx, camera, T_base_camera, selector=None, target_px=None,
                 candidate_poses=(), max_center_error_px=None, **options):
-    """按显式 T_base_camera 调腕机并重拍。target_px 默认图像中心。
-    真机和仿真均可追加至多三个 candidate_poses，按顺序尝试直至满足 max_center_error_px 和深度要求。
+    """Reposition the wrist camera using T_base_camera and capture a fresh image. target_px defaults
+    to the image centre. On hardware or in simulation, supply up to three additional candidate_poses.
+    Try them in order until the view meets max_center_error_px and the depth requirements.
     """
     goals = _poses(T_base_camera, candidate_poses)
     _limit(max_center_error_px)
@@ -80,7 +81,7 @@ def reframe_sim(ctx, camera, T_base_camera, selector=None, target_px=None,
     centered = first["center_error_px"] is not None and first["center_error_px"] <= tolerance
     prior = ctx.job.setdefault("view_trials", {}).setdefault(ctx.path, [])
     if len(prior) >= len(goals):
-        raise ValueError("视角候选与原任务不一致")
+        raise ValueError("Candidate views differ from the original task")
     for index in range(len(prior), len(goals)):
         attempt = _attempt(ctx, index)
         receipt = None
@@ -147,7 +148,7 @@ def _sample(ctx, arm, contact, phase, receipt):
 def _reserve_pair(ctx, required):
     remaining = limits(ctx.job)["calls"]
     if remaining is not None and ctx.job.get("calls", 0) + required > remaining:
-        raise BudgetSpent("调用预算不足以完成试探和配对回退，请用 /extend 追加额度")
+        raise BudgetSpent("Insufficient tool calls for a probe and its paired retreat. Use /extend to increase the budget.")
 
 
 def _pair(ctx, arm, T_base_probe, T_base_retreat, contact, options):
@@ -180,17 +181,18 @@ def _result(probe, pressed, retreat, returned, T_base_retreat):
 
 def probe_sim(ctx, arm, T_base_probe, T_base_retreat, contact, candidate_poses=(),
               min_normal_n=None, max_lateral_n=None, **options):
-    """探触、采样、回退和复核释放。contact 可用只读接触工具或仿真弹簧参数。
-    仿真可另给至多三个 candidate_poses。仅确认释放后，按侧向反馈从未试位置中重选。
-    min_normal_n 与 max_lateral_n 分别验收法向力与侧向力模长。
+    """Probe, sample contact, retreat and verify release. Supply a read-only tool or simulated spring
+    parameters for contact. In simulation, supply up to three additional candidate_poses.
+    Once release is confirmed, select an untried pose using lateral feedback. Check normal force
+    against min_normal_n and lateral force magnitude against max_lateral_n.
     """
     if not providers(ctx.cell.inventory, ctx.cell.backend, "simulation"):
-        raise ValueError("probe_sim 仅支持仿真。真机需要同步接触反馈和专用回退控制器")
+        raise ValueError("probe_sim supports simulation only. Hardware requires synchronised contact feedback and a dedicated retreat controller.")
     if ctx.job["task"].get("constraints", {}).get("quality_before_motion"):
-        raise ValueError("接触期间无法保证回退前重新拍照验收，不能执行 probe_sim")
+        raise ValueError("Cannot run probe_sim because a fresh image for verification before retreat is not guaranteed during contact")
     if isinstance(contact, str):
         if ctx.session.resolve(contact)["writes"] or contact not in ctx.session.catalog.pure:
-            raise ValueError("接触反馈必须来自无嵌套调用的只读采样函数")
+            raise ValueError("Contact feedback requires a read-only sampling function without nested calls")
     else:
         # Reject incomplete models before the first command.
         if not np.isscalar(contact["plane_z_m"]) or not np.isfinite(contact["plane_z_m"]):
@@ -243,8 +245,9 @@ def _guarded_pair(ctx, arm, goal, retreat):
 
 def probe_contact(ctx, arm, T_base_probe, T_base_retreat, candidate_poses=(),
                   min_normal_n=None, max_lateral_n=None):
-    """真机受控探触、回退并实测释放。需工位独立保护控制器和标定力传感器。
-    只接受显式候选位姿。min_normal_n、max_lateral_n 是验收阈值，不能替代控制器限值。
+    """Probe under controlled contact on hardware, retreat and measure release. Requires an independent
+    protective controller and a calibrated force sensor. Supply explicit candidate poses only.
+    The acceptance thresholds min_normal_n and max_lateral_n do not replace controller limits.
     """
     inv = ctx.cell.inventory
     key = inv.choose("arm", arm)
@@ -252,12 +255,12 @@ def probe_contact(ctx, arm, T_base_probe, T_base_retreat, candidate_poses=(),
         return dict(gaps=["missing_guarded_contact"], arm=key)
     task = ctx.job["task"]
     if task.get("constraints", {}).get("quality_before_motion") is not None:
-        raise ValueError("接触期间无法保证回退前重新拍照验收，不能执行 probe_contact")
+        raise ValueError("Cannot run probe_contact because a fresh image for verification before retreat is not guaranteed during contact")
     policy = ctx.cell.config.get("feedback_monitor", {})
     if (ctx.cell.config.get("motion_checks", {}).get("enabled") is not True
             or policy.get("enabled") is not True
             or any(policy.get(k) != v for k, v in task.get("feedback_monitor", {}).items())):
-        raise ValueError("probe_contact 需要工位运动检查和未被任务覆盖的到位监测策略")
+        raise ValueError("probe_contact requires workcell motion checks and the original workcell feedback policy without task overrides")
     _validate(policy, "move_l")
     return _trials(ctx, T_base_probe, T_base_retreat, candidate_poses, min_normal_n, max_lateral_n,
                    lambda attempt, goal, retreat: _guarded_pair(attempt, key, goal, retreat))

@@ -7,6 +7,7 @@ import tempfile
 
 import numpy as np
 
+from tests.piper_fixture import read_test_cell
 from harness import ToolSession, Workcell, Journal, read_cell
 from harness.adapters.synthetic import Sim
 from harness.cell import ROOT
@@ -57,7 +58,7 @@ class Autonomy(unittest.TestCase):
                     session.call_tool("run_recipe", task="../configs/piper")
 
     def test_generate_when_missing_then_verify_locally_and_review_once(self):
-        plan = Mock(return_value=dict(outline=["使用 measure 读取并检查深度"], estimated_rounds=1,
+        plan = Mock(return_value=dict(outline=["Use measure to read and check the depth"], estimated_rounds=1,
                                       steps=[{"tool":"measure"}], verification={"id":"measured"}))
         self.session.planner = ModelPlanner(plan)
         review = Mock(return_value={"advice": "test"})
@@ -82,7 +83,7 @@ class Autonomy(unittest.TestCase):
         self.assertEqual(len(r.actions),1)
 
     def test_model_cannot_replace_supplied_verdict(self):
-        plan = Mock(return_value=dict(outline=["使用 measure 读取并检查深度"], estimated_rounds=1,
+        plan = Mock(return_value=dict(outline=["Use measure to read and check the depth"], estimated_rounds=1,
                                       steps=[{"tool":"measure"}], verification={"id":"measured"}))
         self.session.planner = ModelPlanner(plan)
         r = self.session.run(dict(goal="grasp",verification=dict(id="grasp")),wait=False)
@@ -98,7 +99,7 @@ class Autonomy(unittest.TestCase):
              dict(id="present", value="$set_gripper_width")),
         ]:
             with self.subTest(step=step):
-                plan = Mock(return_value=dict(outline=[f"使用 {step['tool']} 记录结果作为验收依据"],
+                plan = Mock(return_value=dict(outline=[f"Use {step['tool']} to record evidence for verification"],
                                               estimated_rounds=1, steps=[step], verification=rule))
                 self.session.planner = ModelPlanner(plan)
                 r = self.session.run("grasp", advisor=None, wait=False)
@@ -110,7 +111,7 @@ class Autonomy(unittest.TestCase):
         for field in ("as", "step_id"):
             with self.subTest(field=field):
                 plan = Mock(side_effect=[
-                    dict(outline=["用 set_gripper_width 重复开合，读 get_gripper_feedback 核实开度"],
+                    dict(outline=["Cycle the gripper with set_gripper_width and verify the opening with get_gripper_feedback"],
                          estimated_rounds=2, steps=[{**close, field:"first"}, dict(tool="set_gripper_width",
                           args=dict(arm="left", width_m=.06)), dict(tool="replan")]),
                     dict(steps=[{**close,field:"second"}, dict(tool="get_gripper_feedback", args=dict(arm="left"))])])
@@ -169,7 +170,7 @@ class Autonomy(unittest.TestCase):
     @unittest.skipUnless((ROOT/".vendor/wheels/idna-3.10-py3-none-any.whl").is_file(),"optional vendor bundle")
     def test_offline_package_result_returns_to_model(self):
         plan=Mock(side_effect=[
-            {"outline":["用 package_call 解码域名并核对输出"], "estimated_rounds":2,
+            {"outline":["Use package_call to decode the domain name and check the output"], "estimated_rounds":2,
              "steps":[{"tool":"package_call","as":"out","args":dict(packages=["idna==3.10"],
                       entrypoint="idna:decode", args=["xn--bcher-kva.de"])}]},
             {"steps":[], "verification":dict(id="equals",value="$out.result",target="bücher.de")}])
@@ -181,7 +182,7 @@ class Autonomy(unittest.TestCase):
         self.assertFalse(r.actions)
 
     def test_nearby_only_uses_selected_pose(self):
-        config,cal=read_cell("piper")
+        config,cal=read_test_cell("piper")
         spy=Mock(spec=["call","close"])
         q=[0.,3.,-2.8,0.,.5,0.]
         def reply(device,op,**kw):
@@ -205,6 +206,16 @@ class Autonomy(unittest.TestCase):
             session.call_tool("set_gripper_width",arm="left",width_m=.015,grip_effort_mNm=800)
             self.assertEqual(spy.call.call_args.kwargs["effort_nm"],.8)
 
+    def test_unqualified_feedback_reads_the_configured_operator(self):
+        spy = Mock(spec=["call", "close"])
+        spy.call.return_value = dict(q_rad=[0.] * 6)
+        with Workcell(*read_cell("piper"), backend=spy) as cell:
+            session = ToolSession(cell, journal=self.db)
+            self.assertEqual(session.call_tool("get_joints")["arm"], "rear")
+            self.assertEqual(session.call_tool("get_joints", arm="observer")["arm"], "left")
+            self.assertEqual([c.args for c in spy.call.call_args_list],
+                             [("rear", "get_joints"), ("left", "get_joints")])
+
     def test_feedback_completion_monitored_before_progress(self):
         cfg,cal=read_cell("piper")
         spy=Mock(spec=["call","close"])
@@ -221,7 +232,8 @@ class Autonomy(unittest.TestCase):
         with Workcell(cfg,cal,backend=spy) as cell:
             session=ToolSession(cell,journal=self.db)
             result=session.run_task(dict(goal="observe",feedback_monitor=policy,
-                     steps=[dict(tool="move_j",args=dict(arm="left",q_rad=[0.]*6)),dict(tool="get_joints")],
+                     steps=[dict(tool="move_j",args=dict(arm="left",q_rad=[0.]*6)),
+                            dict(tool="get_joints",args=dict(arm="left"))],
                      verification=dict(id="present",value="$get_joints.q_rad")))
             self.assertEqual(result.status,"SUCCEEDED",result.reason)
             self.assertEqual(result.actions[0]["state"],"COMPLETED")
@@ -273,7 +285,7 @@ class Autonomy(unittest.TestCase):
 
     def test_only_selected_arm_checked_and_no_write_on_fault_or_limit(self):
         for case in ("controller_fault","joint_limits_exceeded","joint_step_exceeded"):
-            config,cal=read_cell("piper")
+            config,cal=read_test_cell("piper")
             spy=Mock(spec=["call","close"])
             q=[0.,.5,-.8,0.,0.,0.]
             def reply(device,op,**kw):
@@ -311,7 +323,8 @@ class Autonomy(unittest.TestCase):
         with Workcell(config,cal,backend=spy) as cell:
             s=ToolSession(cell,journal=self.db)
             task=dict(goal="feedback", steps=[dict(tool="move_j",args={"arm":"left","q_rad":q}),
-                      {"tool":"get_joints"}],verification=dict(id="near",target=q,value="$get_joints.q_rad",atol=.001))
+                      {"tool":"get_joints","args":{"arm":"left"}}],
+                      verification=dict(id="near",target=q,value="$get_joints.q_rad",atol=.001))
             with patch("harness.action_feedback.confirm_action", side_effect=[
                 {"state":"IN_FLIGHT","feedback":{"stable":False,"gaps":["feedback_timeout"]}},
                 {"state":"COMPLETED","feedback":{"stable":True,"gaps":[]}}]):

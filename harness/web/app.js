@@ -8,22 +8,25 @@ function el(tag, cls, value) {
   if (value !== undefined) n.textContent = value;
   return n;
 }
-const names = {fixed:'固定相机', left_wrist:'左腕相机', rear_wrist:'后腕相机', left:'左臂', rear:'后臂'};
-const statuses = {RUNNING:'执行中', WAITING_INPUT:'等待人工', PAUSED:'已暂停', CANCELLED:'已取消',
-  RECONCILE:'等待对账', REVIEW:'待复核', SAFETY_HOLD:'工位锁停', SUCCEEDED:'已完成', FAILED:'失败',
-  RETURNED:'已返回', RECOVERING:'恢复中', IN_FLIGHT:'等待反馈', COMPLETED:'动作完成', PENDING:'待确认',
-  NOT_SENT:'未发出', UNKNOWN:'回执未知'};
-const labels = {start:'开始',tool:'工具',plan:'规划',failure:'异常',control:'调度',advice:'人工',
-  reasoning_request:'请求 R',reasoning_estimate:'预估',probe_selected:'试探',probe_revision:'修订',
-  model_assessment:'R 复核',verification:'验收',result:'状态',verification_generated:'条件',
-  human_request:'求助',recovery:'恢复',recovery_state:'恢复',completion_criteria:'目标',
-  quality_gate:'质量',budget_exhausted:'额度',extend:'追加',motion_check:'运动检查'};
-const conditions = {live:'已连接', stale:'反馈过期', idle:'等待任务连接', error:'读取异常'};
-const cameraStates = {starting:'正在连接',error:'连接异常',stale:'画面已过期',closed:'已关闭',off:'未开启预览',unsupported:'无独立预览'};
-const paces = {plan:'正常推进',reuse:'复用有效观测',act:'推进实际操作',unblock:'处理关键阻塞',finish:'收尾与验收',unlimited:'按现场证据推进'};
+const names = {fixed:'Fixed camera', left_wrist:'Left wrist', rear_wrist:'Rear wrist', left:'Left arm', rear:'Rear arm'};
+const statuses = {RUNNING:'Running', WAITING_INPUT:'Awaiting input', PAUSED:'Paused', CANCELLED:'Cancelled',
+  RECONCILE:'Reconciliation pending', REVIEW:'Review pending', SAFETY_HOLD:'Workcell locked', SUCCEEDED:'Succeeded', FAILED:'Failed',
+  RETURNED:'Returned', RECOVERING:'Recovering', IN_FLIGHT:'Awaiting feedback', COMPLETED:'Action completed', PENDING:'Pending',
+  NOT_SENT:'Not sent', UNKNOWN:'Unknown receipt'};
+const labels = {start:'Start',tool:'Tool',plan:'Plan',failure:'Issue',control:'Control',advice:'Operator',
+  reasoning_request:'R request',reasoning_estimate:'Estimate',probe_selected:'Probe',probe_revision:'Revision',
+  model_assessment:'R review',verification:'Verification',result:'Status',verification_generated:'Criteria',
+  human_request:'Help request',recovery:'Recovery',recovery_state:'Recovery',completion_criteria:'Goal',
+  sam3_search:'Search',sam3_review:'SAM3 archive',sam3_review_error:'Archive error',
+  search_recovery:'Region review',tool_request:'Tool request',
+  stationary_feedback:'Stability',inter_arm_recheck:'Arm check',
+  quality_gate:'Quality',budget_exhausted:'Budget',extend:'Extension',motion_check:'Motion check'};
+const conditions = {live:'Connected', stale:'Stale feedback', idle:'Awaiting task', error:'Read error'};
+const cameraStates = {starting:'Connecting',error:'Connection error',stale:'Stale frame',closed:'Closed',off:'Preview off',unsupported:'No separate preview'};
+const paces = {plan:'On track',reuse:'Reuse valid observations',act:'Proceed with actions',unblock:'Resolve blockers',finish:'Finish and verify',unlimited:'Follow observed evidence'};
 const stateClass = s => ['SUCCEEDED','COMPLETED','RUNNING','RETURNED'].includes(s) ? 'ok' :
   ['FAILED','UNKNOWN','SAFETY_HOLD'].includes(s) ? 'bad' : 'warn';
-const fmtTime = t => new Date(t).toLocaleTimeString('zh-CN',{hour12:false});
+const fmtTime = t => new Date(t).toLocaleTimeString('en-GB',{hour12:false});
 const finalStates = ['SUCCEEDED','CANCELLED','FAILED','RETURNED'];
 let data = null, selected = '', view = 'steps', filter = 'events', connected = false;
 let busy = false, stopping = false, activePrompt = '', pollTimer, noticeTimer, dialogRequest, serial = 0;
@@ -72,7 +75,7 @@ async function refreshFeed(card) {
   card.loading = true;
   try {
     const response = await fetch('/camera/' + encodeURIComponent(card.id), {signal:AbortSignal.timeout(1600)});
-    if (response.status !== 200) throw Error('等待新帧');
+    if (response.status !== 200) throw Error('Waiting for next frame');
     const blob = await response.blob();
     if (!card.live || !connected || stopping) return;
     const old = card.url;
@@ -86,7 +89,7 @@ async function refreshFeed(card) {
     }
     if (old) URL.revokeObjectURL(old);
   } catch (_) {
-    blankFeed(card, '正在重连');
+    blankFeed(card, 'Reconnecting');
   } finally {
     card.loading = false;
   }
@@ -99,14 +102,14 @@ function cameras(cams) {
     }
   }
   by('feeds').classList.toggle('single', cams.length === 1);
-  text('cam-count', cams.filter(c => c.state === 'live').length + ' / ' + cams.length + ' 在线');
+  text('cam-count', cams.filter(c => c.state === 'live').length + ' / ' + cams.length + ' online');
   for (const c of cams) {
     const card = cards.get(c.id) || createFeed(c.id);
-    card.node.title = c.error || ((names[c.id] || c.id) + ' · 点击放大');
+    card.node.title = c.error || ((names[c.id] || c.id) + ' · Click to enlarge');
     card.node.classList.toggle('error', c.state === 'error');
     card.node.querySelector('small').textContent = c.state === 'live' ? c.width + ' × ' + c.height : c.id;
     card.live = c.state === 'live';
-    if (!card.live) blankFeed(card, cameraStates[c.state] || '等待画面');
+    if (!card.live) blankFeed(card, cameraStates[c.state] || 'Waiting for video');
     else if (card.img.hidden) refreshFeed(card);
   }
 }
@@ -119,7 +122,7 @@ function arms(rows) {
     head.append(el('b','',names[a.id] || a.id),el('span','small mono',a.id),el('span','spacer'),
       el('span','led '+a.state,conditions[a.state]));
     const vals = [...(a.xyz || [null,null,null]),a.width,a.effort];
-    ['X','Y','Z','开度 mm','力矩 N·m'].forEach((label,i) => {
+    ['X','Y','Z','Gap (mm)','Torque (N·m)'].forEach((label,i) => {
       const n = el('div');
       n.append(el('div','small',label), el('div','value',Number.isFinite(vals[i]) ? vals[i].toFixed(i===4?3:2) : '—'));
       grid.append(n);
@@ -127,19 +130,19 @@ function arms(rows) {
     box.append(head,grid);
     if (a.joints) {
       const info = el('details'); info.dataset.id = a.id; info.open = opened.has(a.id);
-      info.append(el('summary','','关节角度'),el('div','mono',a.joints.map((v,i) => 'J'+(i+1)+' '+v+'°').join('   ')));
+      info.append(el('summary','','Joint angles'),el('div','mono',a.joints.map((v,i) => 'J'+(i+1)+' '+v+'°').join('   ')));
       box.append(info);
     }
     host.append(box);
   }
-  if (!rows.length) host.append(el('div','empty','当前工位没有机械臂'));
+  if (!rows.length) host.append(el('div','empty','No arms at this workcell'));
 }
 function updateJobs(d) {
   const jobs = d.jobs;
   const key = JSON.stringify([jobs,d.active_id,selected]);
   if (key === by('history').dataset.key) return;
   const select = by('history'); select.dataset.key = key;
-  select.replaceChildren(new Option(d.active_id ? '当前任务' : '最近任务',''));
+  select.replaceChildren(new Option(d.active_id ? 'Current task' : 'Latest task',''));
   for (const j of jobs) {
     if (j.id !== d.active_id) select.add(new Option(j.id.slice(0,7) + ' · ' + j.goal, j.id));
   }
@@ -149,20 +152,20 @@ function taskInfo(d) {
   const j = d.task;
   const isHistory = Boolean(j && d.active_id && d.active_id !== j.id);
   if (!j) {
-    badge('status', d.mode === 'preview' ? '独立预览' : '等待任务','');
-    text('goal', d.mode === 'preview' ? '本机相机预览' : '当前工位暂无任务记录');
+    badge('status', d.mode === 'preview' ? 'Standalone preview' : 'Waiting for task','');
+    text('goal', d.mode === 'preview' ? 'Local camera preview' : 'No task history for this workcell');
   } else {
     badge('status', statuses[j.status] || j.status, stateClass(j.status)); text('goal',j.goal);
   }
-  text('mode', isHistory ? '历史任务' : d.mode === 'task' ? '任务监控' : d.mode === 'preview' ? '预览模式 · 任务记录只读' : '任务记录 · 只读');
+  text('mode', isHistory ? 'Past task' : d.mode === 'task' ? 'Task monitor' : d.mode === 'preview' ? 'Preview · Read-only history' : 'Read-only task history');
   text('job-id',j ? j.id.slice(0,12) : ''); by('job-id').title = j ? j.id : '';
   show('more', by('goal').classList.contains('open') || by('goal').scrollHeight > by('goal').clientHeight + 1);
   const warnings = [];
-  if (d.locked) warnings.push('工位已锁停，请在执行终端核实。');
-  if (d.outstanding) warnings.push('工位有 '+d.outstanding+' 条动作回执待确认。');
-  if (isHistory) warnings.push('下方相机和机械臂显示当前工位实况，不属于该历史任务。');
-  if (j && d.controls && j.signal && j.status !== 'PAUSED') warnings.push(j.signal==='pause'?'暂停请求已提交。':'取消请求已提交。');
-  if (d.finished) warnings.push('本次监控已结束，保留最后一次任务记录。');
+  if (d.locked) warnings.push('Workcell locked. Check the task terminal.');
+  if (d.outstanding) warnings.push('Pending action receipts at this workcell · '+d.outstanding);
+  if (isHistory) warnings.push('Camera and arm panels show the live workcell, even when you view a past task.');
+  if (j && d.controls && j.signal && j.status !== 'PAUSED') warnings.push(j.signal==='pause'?'Pause requested.':'Cancellation requested.');
+  if (d.finished) warnings.push('Monitoring has ended. The last task record remains visible.');
   text('warning',warnings.join(' ')); show('warning',warnings.length);
 }
 function controls(d) {
@@ -185,24 +188,28 @@ function controls(d) {
 }
 function progress(j) {
   const counts = j && j.budgets;
-  text('revision', j ? '计划 v'+j.version : '');
-  text('stepNo', j ? '已执行 '+j.position+' / '+j.steps.length : '');
+  text('revision', j ? 'Plan v'+j.version : '');
+  text('stepNo', j ? 'Completed '+j.position+' / '+j.steps.length : '');
   const step = j && j.steps[j.position];
-  const title = !j ? '暂无执行任务' : finalStates.includes(j.status) ? statuses[j.status] :
-    j.planning === 'model' ? 'R 正在规划或复核' : step ? step.name : '等待规划或验收';
+  const title = !j ? 'No active task' : finalStates.includes(j.status) ? statuses[j.status] :
+    j.planning === 'model' ? 'R is planning or reviewing' : step ? step.name : 'Awaiting plan or verification';
   text('current',title);
   const reason = j && j.status !== 'RUNNING' ? j.reason : j && j.probe_guidance ? j.probe_guidance.instruction : '';
   text('taskNote',reason || '');
   const box = by('metrics'); box.replaceChildren();
-  for (const [key,label] of [['requests','模型请求'],['calls','工具调用'],['human','人工协助']]) {
+  for (const [key,label] of [['rounds','Main rounds'],['requests','Model requests'],['calls','Tool calls'],['human','Operator requests']]) {
     const row = el('div','row'), metric = el('div','metric');
-    const item = counts && counts[key];
+    const item = key==='rounds' && j && counts && !counts.rounds
+      ? {used:j.main_rounds ?? counts.requests.used, limit:j.rounds_limit} : counts && counts[key];
     const labelNode = el('span','',label);
-    if (key==='requests' && j && j.expected_rounds) labelNode.append(el('em','','  预计 '+j.expected_rounds+' 轮'));
+    if (key==='rounds' && j && j.expected_rounds) {
+      const rounds = j.expected_rounds;
+      labelNode.append(el('em','',' · '+rounds+(rounds===1?' round':' rounds')+' planned'));
+    }
     const nums = el('b','mono', item ? item.used+' / '+(item.limit == null ? '∞' : item.limit) : '—');
     row.append(labelNode,nums);
     const bar = el('progress');
-    bar.setAttribute('aria-label', label + '已用');
+    bar.setAttribute('aria-label', label + ' used');
     bar.max = item && item.limit ? item.limit : 1;
     bar.value = item && item.limit ? item.used : 0;
     metric.append(row,bar); box.append(metric);
@@ -212,7 +219,7 @@ function progress(j) {
   if (hasReminder) {
     by('reminder').classList.toggle('strict',j.severity==='strict');
     text('severity',j.severity.toUpperCase());
-    text('pace', (j.remaining_percent == null ? '' : '含当轮剩余 '+j.remaining_percent+'% · ') + paces[j.pace]);
+    text('pace', (j.remaining_percent == null ? '' : j.remaining_percent+'% left including this round · ') + paces[j.pace]);
     text('instruction',j.reminder); by('instruction').parentElement.hidden=!j.reminder;
   }
 }
@@ -231,7 +238,7 @@ function plan(j) {
   const list = j ? j[view] : [];
   const key = JSON.stringify([view,list,j && j.position,j && j.status,j && j.pending]);
   listContent(box,key,() => {
-    if (!list.length) box.append(el('div','empty',j ? '暂无相关记录' : '等待任务开始'));
+    if (!list.length) box.append(el('div','empty',j ? 'No records to show' : 'Waiting for task to start'));
     list.forEach((item,i) => {
       const step = view === 'steps';
       const achieved = step ? i < j.position : view==='criteria' && !j.pending.includes(item);
@@ -242,18 +249,19 @@ function plan(j) {
       if (step) {
         content.append(el('div','step-name',item.name));
         if (item.args && Object.keys(item.args).length) {
-          const info = details('参数', item.args); info.className='small'; info.dataset.id='s'+i; content.append(info);
+          const info = details('Arguments', item.args); info.className='small'; info.dataset.id='s'+i; content.append(info);
         }
-        if (current) row.append(el('span','tag ok','当前'));
+        if (current) row.append(el('span','tag ok','Current'));
       } else content.textContent = item;
       box.append(row);
     });
     if (view==='outline' && j && j.reference.length && JSON.stringify(j.reference)!==JSON.stringify(j.outline)) {
-      const initial = details('首轮参考大纲',j.reference); initial.dataset.id='initial'; box.append(initial);
+      const initial = details('Initial outline',j.reference); initial.dataset.id='initial'; box.append(initial);
     }
   });
 }
 const issue = e => e.error || (e.gaps && e.gaps.length) || ['failure','recovery','recovery_state','budget_exhausted','assessment_rejected'].includes(e.kind);
+const candidateCount = n => n === 1 ? '1 candidate' : n + ' candidates';
 function events(j) {
   const box = by('events');
   let entries = !j ? [] : filter === 'actions' ? j.actions : j.events;
@@ -261,12 +269,21 @@ function events(j) {
   if (filter==='issues') entries = entries.filter(issue);
   const key = JSON.stringify([filter,entries.map(e=>e.seq || [e.id,e.state])]);
   listContent(box,key,() => {
-    if (!entries.length) box.append(el('div','empty',j ? '暂无相关记录' : '等待任务写入事件'));
+    if (!entries.length) box.append(el('div','empty',j ? 'No records to show' : 'Waiting for task events'));
     for (const e of entries) {
       const item = details('', e), row = item.querySelector('summary'), act = filter==='actions';
       item.className='event'; item.dataset.id=String(e.seq||e.id);
       const label = act ? (statuses[e.state]||e.state) : (labels[e.kind]||e.kind);
       const title = act ? e.intent.device+' · '+e.intent.operation :
+        e.kind==='advice' ? (e.matched ? 'Received · ' : 'Unmatched · ')+e.text :
+        e.kind==='tool_request' ? [e.effect, 'Tried '+e.tried.join(', ')].join(' · ') :
+        e.kind==='search_recovery' ? [e.target_id || (typeof e.target === 'string' ? e.target : e.tool), e.fallback, e.regions?candidateCount(e.regions.candidates.length):e.fallback_skipped||e.fallback_error].join(' · ') :
+        e.kind==='sam3_search' ? [e.box_xyxy?'Box prompt':e.advice_id?'Operator hint':'Standard search', names[e.camera]||e.camera,
+          e.prompt, e.roi_xyxy ? '['+e.roi_xyxy.join(', ')+']' : 'Full frame',
+          e.gaps?.length ? e.gaps.join(', ') : e.selected_index==null ? 'None selected' : 'Candidate #'+e.selected_index].join(' · ') :
+        e.kind==='sam3_review' ? [e.prompt, e.purpose==='proposal'?'Crop proposal only':candidateCount(e.instances)].join(' · ') :
+        e.kind==='stationary_feedback' ? [names[e.arm]||e.arm, e.phase==='before'?'Before capture':'After capture',
+          e.report?.stable?'Stationary':e.report?.gaps?.join(', ')].join(' · ') :
         e.name || e.error || e.reason || e.strategy || e.instruction || e.goal || e.round_instruction ||
         e.status || e.phase || e.value || e.probe || (e.version ? 'v'+e.version : e.kind);
       row.append(el('time','',fmtTime((e.time||e.updated)*1000)),
@@ -283,9 +300,9 @@ function render(d) {
     lastJob = id;
     by('events')._key = by('steps')._key = '';
     by('events').scrollTop = by('steps').scrollTop = 0;
-    by('goal').classList.remove('open'); text('more','展开目标');
+    by('goal').classList.remove('open'); text('more','Show full goal');
   }
-  text('station',d.cell); text('connection',d.finished?'监控结束':'本机已连接');
+  text('station',d.cell); text('connection',d.finished?'Monitoring ended':'Connected locally');
   by('connection').className = d.finished ? 'led' : 'led live';
   show('error',false);
   updateJobs(d); taskInfo(d); controls(d); cameras(d.cameras); arms(d.arms);
@@ -293,12 +310,12 @@ function render(d) {
 }
 function disconnect(finished=false) {
   connected = false;
-  for (const card of cards.values()) blankFeed(card,finished?'监控已结束':'连接已断开');
-  text('cam-count','离线');
+  for (const card of cards.values()) blankFeed(card,finished?'Monitoring ended':'Disconnected');
+  text('cam-count','Offline');
   if (data) { controls(data); arms(data.arms.map(a=>({id:a.id,state:'idle'}))); }
   if (!finished) {
-    text('connection','连接中断'); by('connection').className='led error';
-    text('error','无法连接监控服务。已隐藏现场画面，任务记录可能已过期，正在重连。');
+    text('connection','Connection lost'); by('connection').className='led error';
+    text('error','Monitor disconnected. Live feeds are hidden and task history may be stale. Reconnecting…');
     show('error',true);
   }
 }
@@ -308,7 +325,7 @@ async function poll() {
   try {
     const r = await fetch('/api/state' + (selected?'?job='+encodeURIComponent(selected):''),{signal:AbortSignal.timeout(2500)});
     if (ticket!==serial) return;
-    if (!r.ok) { if (r.status===404) selected=''; throw Error('无法获取工位状态'); }
+    if (!r.ok) { if (r.status===404) selected=''; throw Error('Could not read workcell status'); }
     const snapshot = await r.json();
     if (ticket!==serial) return;
     if (snapshot.instance !== document.querySelector('[name=fpma-instance]').content) {
@@ -330,17 +347,17 @@ async function control(payload) {
       'X-FPMA-Token':document.querySelector('[name=fpma-token]').content},body:JSON.stringify(payload),signal:AbortSignal.timeout(5000)});
     const response = await r.json();
     if (!response.ok) throw Error(response.error);
-    notice('请求已提交'); by('advice').value='';
-  } catch (e) { notice(e.message || '请求失败，请核对任务状态'); }
+    notice('Request submitted'); by('advice').value='';
+  } catch (e) { notice(e.message || 'Request failed. Check task status.'); }
   finally { busy=false; poll(); }
 }
 function request(action, reply) {
   const j = data.task;
   const payload = {action, job:j.id, version:j.version, question:j.question, text:reply};
   if (action==='pause') { control(payload); return; }
-  const tips = {cancel:['取消当前任务','取消后无法继续该任务。已下发的运动仍可能继续。'],
-    resume:['继续执行','任务将从暂停处恢复，可能驱动机械臂。'],
-    advise:['提交人工建议','答复后任务可能继续执行并驱动机械臂。']};
+  const tips = {cancel:['Cancel this task?','You cannot resume a cancelled task. Motion commands already sent can still run.'],
+    resume:['Resume task?','The task will resume where it paused. The arms may move.'],
+    advise:['Send your reply?','The task may resume and move the arms after you reply.']};
   const dialog=by('confirm');
   dialogRequest=payload;
   dialog.querySelector('h3').textContent=tips[action][0];
@@ -356,7 +373,7 @@ by('resume').onclick=()=>request('resume');
 by('reply').onsubmit=e=>{ e.preventDefault(); const value=by('advice').value.trim(); if (value) request('advise',value); };
 by('retry').onclick=()=>request('advise','/retry');
 by('extend').onclick=()=>request('advise','/extend');
-by('more').onclick=()=>{const open=by('goal').classList.toggle('open');text('more',open?'收起':'展开目标');};
+by('more').onclick=()=>{const open=by('goal').classList.toggle('open');text('more',open?'Show less':'Show full goal');};
 by('history').onchange=()=>{selected=by('history').value; controls({...data,controls:false});poll();};
 by('fullscreen').onclick=()=>document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen();
 for (const id of ['views','filters']) {

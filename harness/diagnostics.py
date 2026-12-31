@@ -15,17 +15,17 @@ from .planning import JsonModel
 def model_access(client):
     """An authenticated GET checks model availability without sending a task."""
     if client.endpoint.rstrip("/") != client.OPENAI_ENDPOINT:
-        return "仅支持默认 OpenAI 地址的只读验证"
+        return "Read-only verification supports only the default OpenAI endpoint"
     try:
         req = Request("https://api.openai.com/v1/models/" + quote(client.model, safe=""))
         req.add_unredirected_header("Authorization", "Bearer " + client.api_key)
         with urlopen(req, timeout=12) as response:
-            return "可访问" if json.load(response).get("id") == client.model else "返回的模型 ID 不匹配"
+            return "accessible" if json.load(response).get("id") == client.model else "model ID mismatch"
     except HTTPError as exc:
-        return f"访问失败 HTTP {exc.code}"
+        return f"request failed with HTTP {exc.code}"
     except Exception as exc:
         kind = type(getattr(exc, "reason", exc)).__name__
-        return "未验证，当前环境无法解析 API 域名" if kind == "gaierror" else f"未验证，{kind}"
+        return "unverified, unable to resolve the API hostname" if kind == "gaierror" else f"unverified, {kind}"
 
 
 def diagnose(platform, catalog, verify_api=False):

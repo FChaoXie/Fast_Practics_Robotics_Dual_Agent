@@ -134,7 +134,7 @@ sim.close()
         session = ToolSession(Workcell(self.cfg, backend=original), journal=journal)
         with patch.object(original, "_capture", side_effect=RuntimeError("camera offline")):
             paused = session.run_task({
-                "goal": "采集移动后的腕部图像",
+                "goal": "Capture a wrist image after the motion.",
                 "steps": [
                     {"tool": "adjust_view", "args": {"camera": "wrist", "T_base_camera": goal.tolist()}},
                     {"tool": "capture_after_move", "args": {"camera": "wrist", "receipt": "$adjust_view"}}

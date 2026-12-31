@@ -14,7 +14,7 @@ from tests.test_recovery import FaultBench, jaw_steps, width_task
 
 
 def measurement():
-    return {"goal": "测量", "verification": {"id": "measured"},
+    return {"goal": "Measure", "verification": {"id": "measured"},
             "steps": [{"tool":"measure", "as":"reading", "args":{"camera":"fixed"}}]}
 
 
@@ -70,7 +70,7 @@ class Supervision(unittest.TestCase):
     def test_advice_resolves_planner_question(self):
         self.bench.bad_frames = 2
         advisor = Mock(spec=["plan"])
-        advisor.plan.side_effect = [{"question":"哪台相机？"}, {"steps":measurement()["steps"]}]
+        advisor.plan.side_effect = [{"question":"Which camera?"}, {"steps":measurement()["steps"]}]
         self.s.on_pause = lambda r: self.db.advise(r.job_id,r.version,r.question_id,"fixed")
         result = self.s.run(measurement(), advisor=advisor)
         self.assertEqual(result.status,"SUCCEEDED")
@@ -86,7 +86,7 @@ class Supervision(unittest.TestCase):
         self.assertEqual(self.stages(result), ["local_refresh","model_revision"])
 
     def test_nested_write_is_not_duplicated_during_model_revision(self):
-        task = dict(goal="夹持", verification={"id":"grasp"}, steps=[
+        task = dict(goal="Grasp", verification={"id":"grasp"}, steps=[
             {"tool":"grasp_object","args":{"width_m":.017,"arm":"left"}}])
         advisor = Mock(spec=["plan"])
         advisor.plan.return_value = {"steps":task["steps"]}
@@ -121,7 +121,7 @@ class Supervision(unittest.TestCase):
         self.assertEqual(len(self.bench.writes),1)
 
     def test_explicit_inspect_image_reaches_replan_only(self):
-        task = dict(goal="观察",steps=[{"tool":"capture"},{"tool":"inspect_image","args":{"image":"$capture"}},
+        task = dict(goal="Observe",steps=[{"tool":"capture"},{"tool":"inspect_image","args":{"image":"$capture"}},
                                        {"tool":"replan"}],verification={"id":"measured"})
         with patch("harness.planning.urlopen") as send:
             send.return_value.__enter__.return_value.read.return_value = json.dumps({
@@ -174,7 +174,7 @@ class Supervision(unittest.TestCase):
         steps = [{"tool":"measure"}, {"tool":"replan"}]
         advisor = Mock(spec=["plan"])
         advisor.plan.return_value = {"steps":steps}
-        result = self.s.run({"goal":"看图", "steps":steps}, advisor=advisor, wait=False)
+        result = self.s.run({"goal":"Inspect the image", "steps":steps}, advisor=advisor, wait=False)
         self.assertEqual(result.status,"WAITING_INPUT")
-        self.assertIn("新步骤",result.reason)
+        self.assertIn("new steps",result.reason)
         advisor.plan.assert_called_once()

@@ -21,6 +21,16 @@ def trajectory(status="SUCCEEDED"):
 
 
 class AnalysisTests(unittest.TestCase):
+    def test_count_legacy_repeats_without_double_counting_their_cache_event(self):
+        events = [dict(kind="failure", same_error=1, error="missing"),
+                  dict(kind="failure", same_error=2, error="missing"),
+                  dict(kind="repeated_failure", name="test", reason="invalid"),
+                  dict(kind="failure", same_error=3, error="invalid"),
+                  dict(kind="result", status="WAITING_INPUT")]
+        metrics = critic.analyze(events)["metrics"]
+        self.assertEqual(metrics["repeated_failures"], 2)
+        self.assertEqual(metrics["failed_computation_hits"], 1)
+
     def test_recovered_trace(self):
         report = critic.analyze(trajectory())
         self.assertEqual(report["first_deviation"]["index"], 2)
@@ -55,6 +65,36 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(result["baseline"]["labeled_runs"], 1)
         self.assertEqual(result["candidate"]["mean_captures"], 2)
         self.assertIsNone(result["candidate"]["false_passes"])
+
+    def test_refreshes_and_operator_handoffs_do_not_inflate_recovery_count(self):
+        events = [
+            dict(kind="plan"), dict(kind="recovery", strategy="refresh_input"),
+            dict(kind="fact_refresh"), dict(kind="frame_restored"),
+            dict(kind="reasoning_request", request_kind="main"),
+            dict(kind="recovery", strategy="local_refresh"), dict(kind="recovery", strategy="model_revision"),
+            dict(kind="reasoning_request", request_kind="repair"), dict(kind="plan"),
+            dict(kind="recovery", strategy="human"), dict(kind="human_request"),
+            dict(kind="advice", matched=False), dict(kind="advice", matched=True, text="use a different view"),
+        ]
+        m = critic.analyze(events)["metrics"]
+        self.assertEqual((m["main_rounds"], m["reasoning_requests"], m["plan_revisions"]), (1, 2, 1))
+        self.assertEqual((m["upstream_refreshes"], m["frame_restores"]), (2, 1))
+        self.assertEqual((m["local_recoveries"], m["model_recoveries"], m["recoveries"]), (1, 1, 2))
+        self.assertEqual((m["human_escalations"], m["human_requests"], m["human_interventions"]), (1, 1, 1))
+        self.assertIsNone(critic.analyze([dict(kind="reasoning_request")])["metrics"]["main_rounds"])
+
+    def test_structured_motion_cause_survives_timeout_and_cancel_but_not_success(self):
+        failure = dict(kind="failure", seq=42, error="controller_not_reached", recovery_stage="motion",
+                       origin=dict(tool="move_l", action_id="a", dispatch_state="NOT_SENT"),
+                       step=dict(tool="probe_view"))
+        events = [failure, dict(kind="controller_wait", report=dict(
+            gaps=["feedback_timeout", "controller_not_reached"], stationary=True, controller_reached=False)),
+            dict(kind="result", status="CANCELLED", reason="cancel")]
+        blocker = critic.analyze(events)["final_blocker"]
+        self.assertEqual((blocker["seq"], blocker["tool"], blocker["state"]), (42, "move_l", "NOT_SENT"))
+        self.assertIn("feedback_timeout", blocker["wait_result"])
+        events[-1]["status"] = "SUCCEEDED"
+        self.assertIsNone(critic.analyze(events)["final_blocker"])
 
 
 class ReleaseTests(unittest.TestCase):

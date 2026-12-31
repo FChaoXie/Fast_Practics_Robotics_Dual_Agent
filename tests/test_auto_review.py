@@ -199,3 +199,45 @@ class AutomaticReview(unittest.TestCase):
         self.assertEqual(summary["verified_lift_rate"], .5)
         self.assertTrue(summary["recovered"])
         self.assertIsNone(summary["false_pass"])
+
+    def test_long_legacy_journal_keeps_unsent_leafs_recovery_and_scrubbed_guidance(self):
+        from harness.review import _context
+        job = self.job()
+        jid = job["id"]
+        def add(kind, **fields):
+            self.log.event(jid, kind, **fields)
+        for _ in range(50):
+            add("progress")
+        for _ in range(17):
+            add("recovery", strategy="local_refresh")
+        reason = "MotionCheckGap: inter_arm_feedback:left:controller_not_reached"
+        for uid in ("one", "two"):
+            add("inter_arm_recheck", reason=reason, feedback={"left": dict(
+                motion_status=1, controller_reached=False, speed_rad_s=0., rgb="RAW_PIXELS")})
+            add("action", receipt=dict(action_id=uid, path="v8/0.1", state="NOT_SENT",
+                                       details=dict(error=reason, secret="SENSITIVE", image="RAW_PIXELS")))
+            add("tool", name="move_l", path="v8/0.1", error=reason, args={"password": "SENSITIVE"})
+            add("tool", name="probe_view", path="v8/0", error=reason)
+            add("failure", step=dict(tool="probe_view"), recovery_stage="vision", error=reason)
+            add("recovery", strategy="local_refresh" if uid == "one" else "human", stage="vision")
+        add("advice", matched=True, text="Change view. authorization=Bearer SENSITIVE /home/private/file")
+        for _ in range(80):
+            add("progress")
+        add("clarification", reason="The controller is still not ready.")
+        add("result", status="CANCELLED", reason="cancel")
+        events = self.log.events(jid, with_seq=True)
+        report = critic.analyze(events)
+        context = _context(job, events, report)
+        self.assertEqual(context["report"]["first_deviation"]["reason"], "missing_depth")
+        self.assertEqual(report["metrics"]["not_sent"], 2)
+        block = context["report"]["final_blocker"]
+        self.assertEqual((block["tool"], block["parent"], block["cause_stage"]), ("move_l", "probe_view", "motion"))
+        self.assertEqual((block["state"], block["action_id"]), ("NOT_SENT", "two"))
+        self.assertGreater(len(context["report"]["failure_chain"]), 16)
+        self.assertGreater(context["events_omitted"], 0)
+        receipts = [row["receipt"] for row in context["timeline"] if row["kind"] == "action"]
+        self.assertEqual([row["action_id"] for row in receipts], ["one", "two"])
+        self.assertEqual(sum(row.get("name") == "move_l" for row in context["timeline"]), 2)
+        self.assertIn("Change view.", json.dumps(context))
+        for secret in ("SENSITIVE", "RAW_PIXELS", "/home/private", "DO_NOT_SEND"):
+            self.assertNotIn(secret, json.dumps(context))

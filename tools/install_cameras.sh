@@ -28,7 +28,7 @@ root = Path(sys.argv[1]).resolve()
 for pkg, module, expected in (("pyrealsense2", rs, "2.59.2.11152"), ("pyorbbecsdk2", ob, "2.1.4")):
     print(pkg, version(pkg), module.__file__)
     if version(pkg) != expected or not Path(module.__file__).resolve().is_relative_to(root):
-        raise SystemExit(f"{pkg} 加载路径或版本与项目要求不一致")
+        raise SystemExit(f"Unexpected import path or version for {pkg}")
 
 # Check class descriptors and enum attributes only. Never construct a camera or pipeline.
 for module, required in ((rs, """
@@ -50,6 +50,6 @@ for module, required in ((rs, """
     for path in required.split():
         owner, attr = path.split(".")
         if not hasattr(getattr(module, owner, None), attr):
-            raise SystemExit(f"{module.__name__} 缺少接口 {path}")
+            raise SystemExit(f"{module.__name__} does not provide {path}")
     print(module.__name__, len(required.split()), "API attributes OK")
 PY

@@ -10,17 +10,17 @@ from harness.progress import reasoning
 READ = {"tool": "measure", "as": "reading"}
 OPEN = {"tool": "set_gripper_width", "args": {"width_m": .02}}
 WIDTH = {"tool": "get_gripper_feedback", "as": "feedback"}
-GOAL = "将工件插入指定槽，并确认两端卡扣锁紧。"
+GOAL = "Insert the part into the specified slot and confirm that the latches at both ends are locked."
 
 
 def initial(*steps, **options):
     return dict(steps=list(steps), estimated_rounds=3, outline=[
-        "用 measure 获取工件定位", "用 move_l 移入指定位置", "用 capture_multi 复核最终状态"], **options)
+        "Use measure to locate the part", "Use move_l to reach the specified position", "Use capture_multi to verify the final state"], **options)
 
 
 def verdict(*refs, success=True):
     return dict(assessment=dict(success=success, checks=[
-        dict(criterion=i, satisfied=True, evidence=[ref], reason="现场读数与目标一致")
+        dict(criterion=i, satisfied=True, evidence=[ref], reason="The observed reading matches the target.")
         for i, ref in enumerate(refs)]))
 
 
@@ -47,13 +47,13 @@ class CompletionTests(unittest.TestCase):
     def test_unknown_predicate_uses_r_without_repeating_writes(self):
         planner = Mock(return_value=verdict("$feedback.width_m", "$feedback.width_m"))
         session = ToolSession(self.cell, journal=self.db)
-        r = session.run(dict(goal="打开夹爪至 20 mm", steps=[OPEN, WIDTH],
-            verification={"id":"fixture_readback"}, completion_criteria=["夹爪宽度 20 mm"]),
+        r = session.run(dict(goal="Open the gripper to 20 mm", steps=[OPEN, WIDTH],
+            verification={"id":"fixture_readback"}, completion_criteria=["Gripper width is 20 mm"]),
             advisor=ModelPlanner(planner), wait=False)
         self.assertEqual(r.status, "SUCCEEDED", r.reason)
         self.assertEqual(len(r.actions), 1)
         self.assertEqual(planner.call_count, 1)
-        self.assertIn("禁止下发", planner.call_args.args[0])
+        self.assertIn("Do not issue steps", planner.call_args.args[0])
         history = planner.call_args.args[1]["history"]
         self.assertTrue(history["completion"]["review_only"])
         self.assertEqual(history["completion"]["unimplemented"], ["fixture_readback"])
@@ -62,7 +62,7 @@ class CompletionTests(unittest.TestCase):
 
     def test_known_failure_in_combination_is_binding(self):
         model = Mock(return_value=verdict("$feedback"))
-        r = ToolSession(self.cell, journal=self.db).run(dict(goal="质量检查", steps=[OPEN, WIDTH],
+        r = ToolSession(self.cell, journal=self.db).run(dict(goal="Quality check", steps=[OPEN, WIDTH],
             verification={"id":"all","rules":[{"id":"unknown"}, {"id":"equals",
             "value":"$feedback.width_m", "target":.06}]}), advisor=ModelPlanner(model), wait=False)
         self.assertNotEqual(r.status, "SUCCEEDED")
@@ -72,22 +72,22 @@ class CompletionTests(unittest.TestCase):
 
     def test_no_rules_and_explicit_replan_consume_only_one_assessment(self):
         r = self.session(initial(READ, {"tool":"replan"}), verdict("$reading.median_m")).run_task(
-            dict(goal="判断深度读数是否合理"))
+            dict(goal="Determine whether the depth reading is plausible."))
         self.assertEqual(r.status, "SUCCEEDED", r.reason)
         self.assertEqual(self.model.call_count, 2)
 
     def test_criteria_survive_revisions_and_cannot_be_replaced_by_a_single_check(self):
-        criteria = ["夹爪已打开", "开度 20 mm"]
+        criteria = ["The gripper is open", "Opening is 20 mm"]
         plan = initial(OPEN, {"tool":"replan"}, completion_criteria=criteria, verification={"id":"model"})
-        correction = dict(steps=[WIDTH], completion_criteria=["有读数"])
-        r = self.session(plan, correction, verdict("$feedback", "$feedback")).run_task(dict(goal="打开夹爪至 20 mm"))
+        correction = dict(steps=[WIDTH], completion_criteria=["A reading is available"])
+        r = self.session(plan, correction, verdict("$feedback", "$feedback")).run_task(dict(goal="Open the gripper to 20 mm"))
         self.assertEqual(r.status, "REVIEW", r.reason)
         self.assertIn("incomplete_goal_coverage", r.reason)
         self.assertEqual(self.db.load(r.job_id)["pending_criteria"], criteria[1:])
         history = self.model.call_args.args[1]["history"]
         self.assertEqual(history["completion"]["criteria"][1:], criteria)
         self.assertEqual(history["progress"]["batch_completed"], 1)
-        self.assertIn("开度 20 mm", history["progress"]["round_instruction"])
+        self.assertIn("Opening is 20 mm", history["progress"]["round_instruction"])
 
     def test_cannot_sign_a_command_or_invent_a_field_or_reuse_old_data(self):
         for ref in ("$old", "$set_gripper_width", "$feedback.invented", "$claim", "$also", "$frame", "$pose"):
@@ -98,22 +98,22 @@ class CompletionTests(unittest.TestCase):
                     {"tool":"remember","as":"also","args":{"name":"claim","value":True}},
                     {"tool":"relative_pose","as":"pose","args":{"T_base_tcp":[[1,0,0,0],[0,1,0,0],
                         [0,0,1,0],[0,0,0,1]], "delta_m":[0,0,0]}}, verification={"id":"model"})
-                r = self.session(plan, verdict(ref)).run_task(dict(goal="判断最终状态"))
+                r = self.session(plan, verdict(ref)).run_task(dict(goal="Determine the final state"))
                 self.assertEqual(r.status, "REVIEW", r.reason)
                 self.assertIn("invalid_or_stale_evidence", r.reason)
 
     def test_disallow_forged_and_unguarded_assessments_and_dispatch(self):
-        for reply in ({"assessment": "成功"}, {"assessment":{"success":True}}, verdict("$reading", success=False),
+        for reply in ({"assessment": "Success"}, {"assessment":{"success":True}}, verdict("$reading", success=False),
                       dict(verdict("$reading"), steps=[OPEN]), verdict("$reading", "$reading")):
             with self.subTest(reply=reply):
-                r = self.session(initial(READ), reply).run_task(dict(goal="检查工件状态"))
+                r = self.session(initial(READ), reply).run_task(dict(goal="Check the state of the part"))
                 self.assertEqual(r.status,"REVIEW",r.reason)
                 self.assertFalse(r.actions)
                 self.assertEqual(self.model.call_count, 2)
 
     def test_model_budget_includes_final_review_and_extension_resumes_no_repeat(self):
         s = self.session(initial(OPEN, WIDTH, verification={"id":"model"}), verdict("$feedback.width_m"))
-        r = s.run(dict(goal="打开夹爪到 20 mm",budget={"requests":1}), wait=False)
+        r = s.run(dict(goal="Open the gripper to 20 mm",budget={"requests":1}), wait=False)
         self.assertEqual(r.status, "WAITING_INPUT")
         self.assertEqual(self.model.call_count,1)
         self.assertTrue(self.db.advise(r.job_id, r.version, r.question_id, "/extend"))
@@ -128,7 +128,7 @@ class CompletionTests(unittest.TestCase):
                 {"tool":"measure_region", "as":"area","args":{"frame":"$frame"}},
                 {"tool":"inspect_image", "as":"picture","args":{"image":"$frame"}})
             r = self.session(plan, verdict("$picture")).run_task(
-                dict(goal="检查指定区域的颜色", constraints={"allow_image_upload":allow}))
+                dict(goal="Check the color of the selected region", constraints={"allow_image_upload":allow}))
             history = self.model.call_args.args[1]["history"]
             self.assertIn("area", history["completion"]["evidence"])
             self.assertEqual("picture" in history["completion"]["evidence"],allow)
@@ -140,7 +140,7 @@ class CompletionTests(unittest.TestCase):
             ToolSession(self.cell,journal=self.db).call_tool("set_gripper_width", width_m=.05)
             return verdict("$reading")
         s.planner.model.side_effect = change_scene
-        r = ToolSession(self.cell, journal=self.db).run(dict(goal="工件状态", steps=[READ],
+        r = ToolSession(self.cell, journal=self.db).run(dict(goal="Part state", steps=[READ],
                     budget={"replans":0}), advisor=s.planner, wait=False)
         self.assertEqual(r.status, "WAITING_INPUT")
         self.assertIn("invalid_or_stale_evidence",r.reason)
@@ -150,23 +150,23 @@ class CompletionTests(unittest.TestCase):
         def cancel(*args):
             self.db.signal(self.db.jobs()[0]["job_id"],"cancel")
             return verdict("$reading")
-        r = ToolSession(self.cell,journal=self.db).run(dict(goal="工件状态",steps=[READ]),
+        r = ToolSession(self.cell,journal=self.db).run(dict(goal="Part state",steps=[READ]),
             advisor=ModelPlanner(cancel), wait=False)
         self.assertEqual(r.status, "CANCELLED")
 
     def test_no_extra_action_just_to_check_an_existing_state(self):
         r = self.session(initial(READ), verdict("$reading.median_m")).run_task(
-            dict(goal="测量已插入工件的高度"))
+            dict(goal="Measure the height of the inserted part"))
         self.assertEqual(r.status, "SUCCEEDED", r.reason)
         self.assertFalse(r.actions)
         r = self.session(initial(READ), verdict("$reading.median_m")).run_task(
-            dict(goal="检查是否空闲，然后将目标放置到槽口"))
+            dict(goal="Check that the slot is clear, then place the target at the slot opening."))
         self.assertIn("missing_confirmed_operation", r.reason)
 
     def test_weak_local_rule_cannot_override_negative_assessment(self):
         advisor=ModelPlanner(Mock(return_value=dict(verdict("$reading",success=False),
                                                    verification={"id":"measured"})))
-        r=ToolSession(self.cell, journal=self.db).run(dict(goal="测量工件",steps=[READ],
+        r=ToolSession(self.cell, journal=self.db).run(dict(goal="Measure the part",steps=[READ],
              budget={"replans":0}), advisor=advisor, wait=False)
         self.assertEqual(r.status, "WAITING_INPUT", r.reason)
         self.assertIn("goal_not_confirmed",r.reason)
@@ -177,11 +177,11 @@ class CompletionTests(unittest.TestCase):
                   "args":{"frame":{"frame_id":"$c.frame_id","rgb":[[[1,1,1]]],"depth":[[123456.]]}}}
         plan = initial({"tool":"capture","as":"c"}, forged, READ, WIDTH)
         for ref in ("$fake", "$reading.frame_id", "$feedback.arm", "$reading.time_s"):
-            r = self.session(plan,verdict(ref)).run_task(dict(goal="核对工件状态"))
+            r = self.session(plan,verdict(ref)).run_task(dict(goal="Verify the state of the part"))
             self.assertEqual(r.status,"REVIEW",r.reason)
             self.assertIn("invalid_or_stale_evidence",r.reason)
         plan = initial(WIDTH, verification={"id":"present","value":"$feedback"})
-        r = self.session(plan,verdict("$feedback.arm")).run_task(dict(goal="测量红色工件的深度"))
+        r = self.session(plan,verdict("$feedback.arm")).run_task(dict(goal="Measure the depth of the red part"))
         self.assertNotEqual(r.status,"SUCCEEDED")
 
     def test_only_gripper_or_joint_state_cannot_prove_transfer(self):
@@ -206,10 +206,10 @@ class CompletionTests(unittest.TestCase):
         self.cell.backend = bench = Bench()
         task = example_task()
         transfer = {**task["steps"][0], "as": "transfer"}
-        plan = initial(transfer, completion_criteria=["工件在指定位置"],
+        plan = initial(transfer, completion_criteria=["The part is at the specified position"],
                        verification={**task["verification"], "value": "$transfer"})
         r = self.session(plan, verdict("$transfer.placed", "$transfer.destination_m")).run_task(
-            dict(goal="将红色物体放到指定位置", budget=task["budget"]))
+            dict(goal="Place the red object at the specified position", budget=task["budget"]))
         self.assertEqual(r.status, "SUCCEEDED", r.reason)
         self.assertEqual(len(bench.writes), 9)
         self.assertEqual(len(r.actions), len(bench.writes))
@@ -219,28 +219,28 @@ class CompletionTests(unittest.TestCase):
 
     def test_capture_task_can_verify_acquisition_but_not_image_contents(self):
         plan = initial({"tool": "capture", "as": "image"}, verification={"id": "measured"})
-        acquired = self.session(plan).run_task(dict(goal="拍照"))
+        acquired = self.session(plan).run_task(dict(goal="Take a photo"))
         self.assertEqual(acquired.status, "SUCCEEDED", acquired.reason)
         self.assertEqual(self.model.call_count, 1)
-        inspected = self.session(plan).run_task(dict(goal="拍照判断工件是否到位"))
+        inspected = self.session(plan).run_task(dict(goal="Take a photo to check whether the part is in position."))
         self.assertIn("missing_fresh_observation", inspected.reason)
 
     def test_review_after_cloud_estimate(self):
         s = self.session(initial({"tool":"capture","as":"f"},
             {"tool":"point_cloud","args":{"frame":"$f"}},
             {"tool":"estimate_obb","args":{"cloud":"$point_cloud"}}),verdict("$estimate_obb.center"))
-        r = s.run_task(dict(goal="核对目标框中心"))
+        r = s.run_task(dict(goal="Verify the center of the bounding box"))
         self.assertEqual(r.status,"SUCCEEDED",r.reason)
 
     def test_missing_usable_evidence_skips_futile_review(self):
         s = self.session(initial({"tool":"capture"}), dict(steps=[READ]), verdict("$reading"))
-        r = s.run(dict(goal="判断工件状态",budget={"requests":3}),wait=False)
+        r = s.run(dict(goal="Determine the state of the part",budget={"requests":3}),wait=False)
         self.assertEqual(r.status,"SUCCEEDED",r.reason)
         self.assertEqual([c.args[1]["history"]["completion"]["review_only"]
                           for c in self.model.call_args_list], [False,False,True])
 
     def test_local_only_unimplemented_rule_does_not_call_model(self):
-        r = ToolSession(self.cell, journal=self.db).run(dict(goal="检查工件", steps=[READ],
+        r = ToolSession(self.cell, journal=self.db).run(dict(goal="Inspect the part", steps=[READ],
             verification={"id":"arbitrary"}), advisor=None, wait=False)
         self.assertEqual(r.status, "WAITING_INPUT")
         self.assertEqual(self.db.load(r.job_id).get("requests",0),0)

@@ -108,6 +108,7 @@ def compute(tree, args):
 
 def install(catalog, definition):
     @catalog.register(definition["name"], definition["effect"], version=definition["version"],
+                      replace=True, category=definition.get("category", "extensions"), recovery_stage="compute",
                       description=definition.get("description", str(definition["expression"])))
     def evaluate(**args):
         with np.errstate(divide="raise", invalid="raise", over="raise"):

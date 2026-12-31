@@ -53,7 +53,10 @@ class AlignmentTests(TestCase):
         self.device = MarkerBench()
         self.db = Journal(":memory:")
         self.addCleanup(self.db.close)
-        cell = Workcell(*read_cell("sim"), backend=self.device)
+        config, calibration = read_cell("sim")
+        # The synthetic triad is bolted to the tool, not a grasped object.
+        config["devices"][0]["rigid_markers"] = [selector(ORIGIN)]
+        cell = Workcell(config, calibration, backend=self.device)
         self.session = ToolSession(cell, journal=self.db)
         self.args = dict(target=selector(ORIGIN), destination=[.01, 0., .5], tolerance_m=.0005,
                          target_markers=[selector(X)], R_base_goal=rigid([0]*3, [0, 0, 90])[:3, :3].tolist(),
@@ -97,6 +100,18 @@ class AlignmentTests(TestCase):
         proof = self.db.load(out.job_id)["evidence"][result["observation_id"]]
         self.assertEqual(proof["rotation_mode"], "yaw")
         self.assertLessEqual(proof["rotation_error_rad"], .02)
+
+    def test_held_offset_rotates_with_the_gripper(self):
+        self.session.cell.inventory.devices["left"].pop("rigid_markers")
+        call = self.session.call_tool
+        args = dict(target=selector(ORIGIN), arm="left", camera="fixed", tolerance_m=.0005)
+        self.assertTrue(call("probe_grasp", **args, grasp_offset_m=[-.01, 0, 0])["candidate"])
+        self.assertTrue(call("probe_lift", **args, lift_m=.02)["held"])
+        aligned = call("align_objects", **dict(self.args, arm="left", camera="fixed"))
+        self.assertTrue(aligned["aligned"], aligned["gaps"])
+        recheck = call("check_holding", **args)
+        self.assertTrue(recheck["held"], recheck["gaps"])
+        np.testing.assert_allclose(recheck["measurement"]["grasp_offset_m"], [0., -.01, 0.], atol=.0002)
 
     def test_aligned_rule_demands_requested_orientation_from_journal(self):
         out = self.task()

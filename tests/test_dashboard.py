@@ -16,7 +16,7 @@ class DashboardTests(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.db = Journal(Path(tmp.name) / "任务 #1.sqlite3")
+        self.db = Journal(Path(tmp.name) / "Task #1.sqlite3")
         self.addCleanup(self.db.close)
         self.backend = Mock(spec=["close", "monitor_feedback", "monitor_rgb"])
         self.backend.monitor_feedback.return_value = {}
@@ -25,9 +25,9 @@ class DashboardTests(unittest.TestCase):
         self.ui = Dashboard(self.db, self.cell, 8765, session=self.session)
         self.ui.url = "http://127.0.0.1:8765"
         self.job = dict(id="active", cell=self.cell.id, status="RUNNING", version=2,
-                        task=dict(goal="测量工件", budget=dict(requests=30, calls=120, human=3)),
+                        task=dict(goal="Measure the part", budget=dict(requests=30, calls=120, human=3)),
                         requests=21, captures=2, position=1,
-                        outline=["使用 capture 获取观测"], completion_criteria=["有有效观测"],
+                        outline=["Use capture to observe the part"], completion_criteria=["A valid observation is available"],
                         steps=[{"tool": "capture", "args": {"camera": "fixed"}}])
         self.db.create(self.job)
         self.db.create(dict(self.job, id="older", version=1))
@@ -62,6 +62,8 @@ class DashboardTests(unittest.TestCase):
     def test_page_and_camera_stream_are_separate_and_local(self):
         code, headers, html = self.request("/")
         self.assertEqual(code, 200)
+        self.assertIn(b'<html lang="en">', html)
+        self.assertIn(b'Workcell monitor', html)
         self.assertIn(self.ui.token.encode(), html)
         self.assertNotIn(b"__TOKEN__", html)
         self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
@@ -77,7 +79,7 @@ class DashboardTests(unittest.TestCase):
         self.backend.monitor_rgb.assert_not_called()
 
     def test_state_is_station_scoped_and_excludes_pixels(self):
-        self.db.event("active", "reasoning_request", round_instruction="下一步")
+        self.db.event("active", "reasoning_request", round_instruction="Next step")
         self.db.event("active", "tool", result={"rgb": [[["private"]]], "depth": ["private"],
                       "headers": {"Authorization": "private"}, "frame_id": "f"})
         self.db.event("other", "tool", result="private")
@@ -96,7 +98,7 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(task["actions"][0]["state"], "IN_FLIGHT")
         self.assertEqual(task["severity"], "strict")
         self.assertEqual(task["budgets"]["requests"], {"used": 21, "limit": 30})
-        self.assertEqual(task["reminder"], "下一步")
+        self.assertEqual(task["reminder"], "Next step")
         self.assertEqual(self.request("/api/state?job=other")[0], 404)
         state = json.loads(self.request("/api/state?job=older")[2])
         self.assertEqual(state["task"]["id"], "older")
@@ -128,11 +130,11 @@ class DashboardTests(unittest.TestCase):
 
     def test_advise_requires_current_question_and_rejects_arbitrary_steps(self):
         self.db.save(dict(self.job, status="WAITING_INPUT", question="q2"))
-        self.assertEqual(self.submit("advise", text="补充观测", question="q1"), 409)
+        self.assertEqual(self.submit("advise", text="Collect another observation", question="q1"), 409)
         self.assertEqual(self.submit("advise", text="/steps []", question="q2"), 409)
-        self.assertEqual(self.submit("advise", text="补充观测", question="q2"), 200)
+        self.assertEqual(self.submit("advise", text="Collect another observation", question="q2"), 200)
         self.assertEqual(self.submit("advise", text="/retry", question="q2"), 409)
-        self.assertEqual(self.db.load("active")["advice"], "补充观测")
+        self.assertEqual(self.db.load("active")["advice"], "Collect another observation")
 
     def test_pause_resume_cancel_only_signal_bound_session(self):
         self.assertEqual(self.submit("pause"), 200)
@@ -173,7 +175,7 @@ class DashboardTests(unittest.TestCase):
         cli = parser()
         self.assertFalse(cli.parse_args(["dashboard"]).cameras)
         self.assertTrue(cli.parse_args(["dashboard", "--cameras"]).cameras)
-        for command in (["run", "--goal", "测量"], ["resume", "abc"]):
+        for command in (["run", "--goal", "Measure"], ["resume", "abc"]):
             self.assertFalse(cli.parse_args(command).dashboard)
             args = cli.parse_args([*command, "--dashboard", "--dashboard-port", "8989"])
             self.assertTrue(args.dashboard)
@@ -185,7 +187,7 @@ class DashboardTests(unittest.TestCase):
         with Workcell(*read_cell("sim")) as cell:
             session = ToolSession(cell, journal=self.db)
             ui = Dashboard(self.db, cell, 8765, session=session)
-            task = dict(goal="调整左臂夹爪", steps=[
+            task = dict(goal="Adjust the left gripper", steps=[
                 dict(tool="set_gripper_width", args={"arm": "left", "width_m": .02}),
                 dict(tool="get_gripper_feedback", args={"arm": "left"}, **{"as": "reading"})],
                 verification=dict(id="equals", value="$reading.width_m", target=.02))

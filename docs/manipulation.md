@@ -125,7 +125,7 @@ R 给出目标、容差、可选动作和所需关键帧。E 在同一任务内�
 
 观察臂与执行臂不同时，程序同时读取两臂，使用已标定的基座间变换。调用 `capture_keyframe(save=True)` 或 `capture(stable=True, save=True)` 可将当前帧写入 `runs/keyframes/<JOB_ID>/` 下的一个 NPZ 文件。自定义技能库时，目录位于该库的同级。保存内容包括 RGB、米制原始深度、可用的内外参、TCP 位姿和 `metadata_json`。元数据含前后姿态、可用的设备帧号、标定版本和关联动作。用 `numpy.load(path, allow_pickle=False)` 读取。
 
-其他技能默认只在本地内存处理图像。抓放的 `save_keyframes` 可选 `localize`、`approach`、`grasp`、`test_lift`、`after_place`。不会自动调用 `inspect_image` 或上传相机流。复测时分别比较同一相机的彩色和深度帧号。无帧号时，若 SDK 有对应流的设备时戳，则用它识别重复或倒退的帧。不同设备之间不直接比较时钟。
+其他技能在本地处理图像，SAM3 搜索失败进入 R 重规划时默认附带失败帧 RGB，可设置 `constraints.allow_image_upload=false` 关闭。抓放的 `save_keyframes` 可选 `localize`、`approach`、`grasp`、`test_lift`、`after_place`。不会自动调用 `inspect_image` 或上传相机流。复测时分别比较同一相机的彩色和深度帧号。无帧号时，若 SDK 有对应流的设备时戳，则用它识别重复或倒退的帧。不同设备之间不直接比较时钟。
 
 ## 主动观察与恢复
 

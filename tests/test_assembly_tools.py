@@ -1,3 +1,5 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 import numpy as np
@@ -38,8 +40,9 @@ class AssemblyTests(TestCase):
         self.addCleanup(journal.close)
         cell = Workcell(*read_cell("sim"))
         self.addCleanup(cell.backend.close)
-        self.session = ToolSession(cell, journal=journal)
-        assembly.register(self.session.catalog)
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.session = ToolSession(cell, journal=journal, library=Path(temporary.name) / "library")
         self.call = self.session.call_tool
 
     def test_peg_and_lpeg_use_reference_coordinates(self):
@@ -130,7 +133,7 @@ class AssemblyTests(TestCase):
         # Reuse the current sim devices. No task geometry, model or hardware.
         frames["left_wrist"] = dict(frames.pop("rear_wrist"), camera="left_wrist")
         self.session.cell.backend.call = lambda device, operation, **kwargs: frames[device]
-        result = self.session.run_task(dict(goal="复测两端高度差", steps=[
+        result = self.session.run_task(dict(goal="Remeasure the height difference between the two ends.", steps=[
             {"tool": "capture_multi", "as": "views"},
             {"tool": "check_ram_edges", "args": {"views": "$views"}, "as": "edges"},
             {"tool": "remember", "args": {"name": "observed", "value": "$edges.difference_mm"}}],
@@ -159,7 +162,7 @@ class AssemblyTests(TestCase):
         steps.append({"tool": "check_ram_edges", "as": "edges",
                       "args": {"views": "$views", "masks": {k: v["pick"] for k, v in masks.items()}}})
         rule = {"id": "near", "value": "$edges.difference_mm", "target": 2., "atol": 1e-4}
-        result = self.session.run_task(dict(goal="测量两端高度差", steps=steps, verification=rule))
+        result = self.session.run_task(dict(goal="Measure the height difference between the two ends.", steps=steps, verification=rule))
         self.assertEqual(result.status, "SUCCEEDED", result.reason)
         self.assertFalse(result.actions)
 

@@ -13,18 +13,45 @@ import cv2
 import numpy as np
 
 from .cell import ROOT, Inventory
-from .journal import compact
+from .observations import ImagePixels, exposure_groups, frame_metadata
+from .vision import binary_mask
 
-_FRAME_FIELDS = ("frame_id", "camera", "time_s", "clock", "sync", "sync_id",
-                 "calibration_version", "last_action_id")
+
+def image_upload_allowed(job, cell):
+    """Apply the task's explicit image policy at both queuing and delivery."""
+    default = cell.config.get("allow_image_upload", True)
+    return job["task"].get("constraints", {}).get("allow_image_upload", default) is True
+
+
+def stage_search_failure(ctx, frame, target, gaps):
+    """Retain just the current failed exposure, never a camera stream or a depth map."""
+    if (ctx is None or ctx.path.split(".")[0] == "direct" or ctx.job.get("planner_mode") == "local"
+            or not isinstance(frame, dict)):
+        return
+    rgb = frame.get("rgb")
+    if not isinstance(rgb, np.ndarray) or rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] != 3 or not rgb.size:
+        return
+    record = dict(camera=frame.get("camera"), frame_id=frame.get("frame_id"), target=target,
+                  gaps=list(gaps), source="sam3_failure")
+    if image_upload_allowed(ctx.job, ctx.cell):
+        record.update(id=uuid4().hex, kind="image", shape=list(rgb.shape), dtype="uint8", rgb=rgb.copy())
+    ctx.session.search_failures[ctx.job["id"]] = record
 
 
 def _frames(session, obj):
     if isinstance(obj, dict):
-        if obj.get("frame_id"):
-            yield {k: obj[k] for k in _FRAME_FIELDS if k in obj}
+        metadata = frame_metadata(obj)
+        if metadata:
+            yield metadata
+            # A camera or replay provider can reuse its pixel buffer across exposures.
+            # The frame wrapper identifies this exposure. Array identity is a fallback
+            # for detached masks, RGB, depths and clouds, not a second camera stamp.
+            if "rgb" in obj or "depth" in obj:
+                return
         for value in obj.values():
             yield from _frames(session, value)
+    elif isinstance(obj, ImagePixels):
+        yield from obj.frames
     elif isinstance(obj, (tuple, list)):
         for item in obj:
             yield from _frames(session, item)
@@ -47,10 +74,19 @@ def _arrays(value):
 
 def validate_frame_sources(session, name, args):
     """A mask from a different exposure is not aligned just because its shape matches."""
-    if name in ("cloud", "point_cloud", "depth_stats"):
-        sources = {f["frame_id"] for f in _frames(session, args)}
-        if len(sources) > 1:
-            raise ValueError("mixed_frame: use mask, depth and calibration from one exposure")
+    # Direct diagnostic calls may intentionally compare historical captures, e.g. a
+    # two-view overlay. Preserve both source IDs and refuse to measure that overlay.
+    if name not in ("get_camera", "evaluate_view", "get_rgb", "get_depth", "render_overlay"):
+        for group in exposure_groups(name, args):
+            sources = list(_frames(session, group))
+            if len({f["frame_id"] for f in sources}) > 1:
+                raise ValueError("mixed_frame: use pixels, mask, depth and calibration from one exposure")
+            if sources:
+                epoch = session.log.latest_action(session.cell.id) or ""
+                for frame in sources:
+                    if (frame.get("stale") or frame.get("last_action_id", epoch) != epoch or
+                            frame.get("calibration_version", session.cell.revision) != session.cell.revision):
+                        raise ValueError(f"stale_frame: reacquire {frame.get('camera')} after action or calibration change")
     if name in ("measure_assembly", "measure_end_levels", "check_ram_edges"):
         views = args.get("views")
         if views is None:
@@ -58,8 +94,8 @@ def validate_frame_sources(session, name, args):
             if "rgb" in views or "depth" in views:
                 views = {views.get("camera"): views}
         for camera, frame in views.items():
-            if (frame.get("stale") or "last_action_id" in frame
-                    and frame["last_action_id"] != getattr(session, "last_action_id", "")):
+            if (frame.get("stale") or frame.get("calibration_version", session.cell.revision) != session.cell.revision
+                    or "last_action_id" in frame and frame["last_action_id"] != (session.log.latest_action(session.cell.id) or "")):
                 raise ValueError(f"stale_frame: reacquire {camera} after the latest action")
             masks = (args.get("masks") or {}).get(frame.get("camera", camera))
             sources = {f["frame_id"] for f in _frames(session, (frame, masks))}
@@ -71,6 +107,15 @@ def record_artifacts(session, name, args, output):
     """Associate array identity with its sources without keeping whole frames alive."""
     lineage = session.__dict__.setdefault("_lineage", {})
     frames = None
+    if name in ("measure_region", "mask_stats", "segment", "locate", "discover_regions") and isinstance(output, dict):
+        # The task fact store also tracks these paths across journal checkpoints.
+        # Direct calls and nested declarative skills pass detached lists instead.
+        frames = list({f["frame_id"]: f for f in _frames(session, (output, args))}.values())
+        if frames:
+            for region in (output, *output.get("objects", ()), *output.get("candidates", ())):
+                for key in ("centroid_px", "center_uv", "bbox_px", "box", "box_xyxy", "roi_xyxy"):
+                    if isinstance(region.get(key), list):
+                        region[key] = ImagePixels(region[key], frames)
     for arr in _arrays(output):
         key = id(arr)
         if key in lineage:
@@ -89,7 +134,7 @@ def render_overlay(image, mask=None, boxes=(), points=()):
     """Draw an RGB copy with a mask, xyxy boxes, and (u,v) points."""
     rgb = _rgb(image).copy()
     if mask is not None:
-        selected = np.asarray(mask, dtype=bool)
+        selected = binary_mask(mask, rgb.shape[:2])
         rgb[selected] = (rgb[selected].astype(float) + [30, 230, 100]) * .5
     for x1, y1, x2, y2 in np.rint(boxes).astype(int):
         cv2.rectangle(rgb, (x1, y1), (x2, y2), (255, 180, 0), 2)
@@ -235,10 +280,16 @@ def register(catalog):
         """Read the measured opening in metres."""
         return ctx.call("get_gripper_feedback", arm=arm)["width_m"]
 
-    @catalog.register("grip", context=True, dependencies=("set_gripper_width",))
-    def grip(ctx, width, arm=None, **options):
-        """Command total jaw width in metres. PiPER requires effort_nm."""
-        return ctx.call("set_gripper_width", arm=arm, width_m=width, **options)
+    @catalog.register("grip", "set_gripper_width", context=True, dependencies=("set_gripper_width",))
+    def grip(ctx, width=None, arm=None, *, width_m=None, **options):
+        """Command total jaw width in metres with width_m (legacy width). PiPER requires effort_nm."""
+        if width is not None and width_m is not None and width != width_m:
+            raise ValueError("width and width_m disagree")
+        if width_m is None:
+            width_m = width
+        if width_m is None:
+            raise ValueError("grip requires width_m or width")
+        return ctx.call("set_gripper_width", arm=arm, width_m=width_m, **options)
 
     @catalog.register("get_robot_state", context=True, requires=("arm",))
     def state(ctx, arm=None):
@@ -285,7 +336,7 @@ def register(catalog):
         if depth is not None and np.size(depth):
             d = np.asarray(depth)
             valid = float(np.mean(np.isfinite(d) & (d > 0)))
-        stale = (frame["last_action_id"] != getattr(ctx.session, "last_action_id", "")
+        stale = (frame["last_action_id"] != (ctx.session.log.latest_action(ctx.cell.id) or "")
                  if "last_action_id" in frame else None)
         return {"frame_id": frame.get("frame_id"), "valid_fraction": valid,
                 "contrast": float(np.std(frame["rgb"])), "stale": stale}
@@ -299,16 +350,28 @@ def register(catalog):
 
     @catalog.register("inspect_image", context=True)
     def inspect(ctx, image):
-        """Attach an RGB image to the next planner turn for this job."""
-        pending = ctx.session.pending_images.setdefault(ctx.job["id"], [])
-        if len(pending) >= 3:
-            raise ValueError("At most three images per planning request")
+        """Queue an RGB image for planning when permitted. Identical pixels in this queue share an attachment ID."""
         rgb = _rgb(image).copy()
         if rgb.ndim != 3 or rgb.shape[-1] != 3 or not rgb.size:
             raise ValueError("Expected an RGB image")
         item = {"id": uuid4().hex, "kind": "image", "shape": list(rgb.shape),
                 "dtype": str(rgb.dtype), "rgb": rgb}
-        pending.append(item)
+        if not image_upload_allowed(ctx.job, ctx.cell):
+            ctx.job["images_withheld"] = True
+            return dict(item, upload_status="withheld", reason="allow_image_upload=false")
+        pending = ctx.session.pending_images.setdefault(ctx.job["id"], [])
+        sources = {f["frame_id"]: f for f in _frames(ctx.session, image)}
+        if sources:
+            item["source_frames"] = list(sources.values())
+        for queued in pending:
+            if np.array_equal(queued["rgb"], rgb):
+                # Keep per-observation provenance separate from shared transport bytes.
+                for frame in sources.values():
+                    if frame not in queued.setdefault("source_frames", []):
+                        queued["source_frames"].append(frame)
+                return dict(item, id=queued["id"], upload_status="queued", duplicate=True)
+        item["upload_status"] = "queued"
+        pending.append(dict(item, source_frames=list(sources.values())))
         return item
 
     @catalog.register("artifact_source", context=True)
@@ -326,9 +389,9 @@ def register(catalog):
         return _save(ref, ROOT / "runs" / "artifacts", fmt)
 
     @catalog.register("search_tools", context=True)
-    def search(ctx, query="", limit=5, *, effect=None, equivalent_to=None):
-        """按中英文 query 检索，或用 effect 精确匹配作用、equivalent_to 按原工具的作用和读写/观测属性查找。
-        精确查询返回本工位可绑定的 matches（含签名）和缺依赖的 unbound，仅查询，不执行。
+    def search(ctx, query="", limit=5, *, effect=None, equivalent_to=None, category=None):
+        """Filter by category and search by keyword, exact effect, or equivalent_to for a matching read/write and observation contract.
+        Exact lookups return available signatures in matches and missing dependencies in unbound. No tool is executed.
         """
         if type(limit) is not int or not 1 <= limit <= 16:
             raise ValueError("limit must be an integer in [1,16]")
@@ -336,17 +399,16 @@ def register(catalog):
             if query:
                 raise ValueError("Use query or exact effect matching, not both")
             result = ctx.session.catalog.effect_providers(
-                ctx.cell.inventory, backend=ctx.cell.backend, effect=effect, equivalent_to=equivalent_to)
+                ctx.cell.inventory, backend=ctx.cell.backend, effect=effect, equivalent_to=equivalent_to,
+                category=category)
             result["matches"] = result["matches"][:limit]
             return result
         terms = set(query.lower().split())
-        synonyms = {"点云": "cloud", "深度": "depth", "拟合": "fit", "抓取": "grasp",
-                    "位姿": "pose", "夹爪": "gripper", "相机": "camera", "图像": "image",
-                    "高度": "height", "分位数": "percentile", "视角": "view", "关节": "joint",
-                    "测量": "measure", "末端": "tcp", "移动": "move", "技能": "skill"}
-        terms.update(v for k, v in synonyms.items() if k in query)
+        synonyms = {"pointcloud": "cloud", "viewpoint": "view", "jaw": "gripper",
+                    "grasping": "grasp", "measurement": "measure", "end-effector": "tcp"}
+        terms.update(synonyms[t] for t in terms.intersection(synonyms))
         matches = []
-        for spec in ctx.session.catalog.search():
+        for spec in ctx.session.catalog.search(category=category):
             text = f"{spec.effect} {spec.description} {spec.kind}".lower()
             score = sum(10 * (t == spec.name) + 3 * (t in spec.name) + (t in text) for t in terms)
             if not terms or score:
@@ -370,9 +432,11 @@ def register(catalog):
 
     @catalog.register("remember", context=True)
     def remember(ctx, name, value):
-        """Bind value to a session variable referenced with $name."""
-        ctx.session.memory[name] = value
-        ctx.job["facts"][name] = compact(value)
+        """Bind a task-local $name at a top-level step. Within a skill use the step's 'as' binding."""
+        # Only FactStore.publish may replace a task fact and retire its evidence.
+        # Interactive calls have no task plan and expose the value in memory.
+        if ctx.path == "direct":
+            ctx.session.memory[name] = value
         return value
 
     @catalog.register("create_skill", context=True)

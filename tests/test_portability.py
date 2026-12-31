@@ -61,7 +61,7 @@ class Portability(TestCase):
         def other(ctx, camera, **kwargs):
             return ctx.call("measure", camera=camera)
         s = ToolSession(self.cell, catalog=c, journal=self.log)
-        r = s.run_task(dict(goal="另一种取样方法", steps=[
+        r = s.run_task(dict(goal="Try another sampling method.", steps=[
             {"tool":"measure", "alternatives":["other"],
              "args":{"selector":{"roi":[0,0,1,1]},"camera":"fixed"}}],
             verification={"id":"measured"}))
@@ -83,7 +83,7 @@ class Portability(TestCase):
     def test_numeric_budget_is_only_from_task(self):
         with Workcell(*read_cell("replay")) as cell:
             s = ToolSession(cell, journal=self.log)
-            req = dict(goal="取深度", required_effects=["region_depth_statistics"],
+            req = dict(goal="Read the depth.", required_effects=["region_depth_statistics"],
                        verification={"id":"measured"}, budget={"captures":1})
             result = s.run_task(req)
             self.assertEqual(result.status, "WAITING_INPUT")

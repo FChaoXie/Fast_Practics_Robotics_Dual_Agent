@@ -1,5 +1,5 @@
 {
-  "goal": "仿真中先核实红色参考面的深度，满足要求后调节夹爪并复核开度",
+  "goal": "Verify the depth of the red reference surface in simulation. If it meets the criteria, adjust the gripper and verify its opening.",
   "constraints": {
     "quality_before_motion": {
       "camera": "fixed",

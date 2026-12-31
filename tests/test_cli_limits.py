@@ -21,7 +21,7 @@ class CliLimits(unittest.TestCase):
         self.task.write_text(json.dumps(dict(goal="measure", steps=[dict(tool="measure")],
             verification={"id": "measured"}, budget={"requests": 7, "calls": 20, "captures": 3})))
         self.prefix = ["--database", str(self.path), "--library", root.name]
-        self.plan = {"outline": ["使用 measure 获取目标深度并检查测量缺口"],
+        self.plan = {"outline": ["Use measure to get target depth and check for measurement gaps."],
                      "steps": [{"tool": "measure"}], "estimated_rounds": 1,
                      "verification": {"id": "measured"}}
 
@@ -31,6 +31,19 @@ class CliLimits(unittest.TestCase):
     def load(self, result):
         with closing(Journal(self.path)) as db:
             return db.load(result.job_id)
+
+    def test_catalog_filters_by_category_before_comparing_profiles(self):
+        rows = self.cli("catalog", "--platform", "piper", "--category", "viewpoint")
+        self.assertIn("aim_camera", [row["name"] for row in rows])
+        self.assertEqual({row["category"] for row in rows}, {"viewpoint"})
+        comparison = self.cli("catalog", "--platform", "piper", "--category", "视角计算与主动观察",
+                              "--compare-with", "piper_left")
+        self.assertTrue(comparison["effects"])
+        names = {row["name"] for row in rows}
+        for effect in comparison["effects"]:
+            self.assertTrue(set(effect["source_tools"]).intersection(names))
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.cli("catalog", "--category", "typo")
 
     def test_reject_negative_non_integer_limits(self):
         for flag in ("--max-model-requests", "--max-tool-calls", "--max-human-requests"):

@@ -1,5 +1,5 @@
 {
-  "goal":"读取当前执行臂的关节位置及其末端在基座系下的姿态",
+  "goal":"Read the active arm's joint positions and end-effector pose in its base frame.",
   "steps":[
     {"tool":"get_joints","as":"joints","roles":{"worker":{"kind":"arm"}},"args":{"arm":"$roles.worker"}},
     {"tool":"get_end_pose","as":"pose","args":{"arm":"$joints.arm"}}

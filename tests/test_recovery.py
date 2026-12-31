@@ -49,7 +49,7 @@ def jaw_steps(arm, width):
 
 
 def width_task(arm="left", width=.016):
-    return TaskRequest("观察命令后的开度", steps=jaw_steps(arm, width),
+    return TaskRequest("Observe the gripper width after the command", steps=jaw_steps(arm, width),
                        verification={"id": "equals", "value": "$reading.width_m", "target": width})
 
 
@@ -99,7 +99,7 @@ class RecoveryTests(unittest.TestCase):
 
     def test_successful_width_command_and_failed_recapture_resume_at_read(self):
         self.bench.bad_frames = 1
-        task = TaskRequest("改变夹爪开度后重新观察区域", steps=[
+        task = TaskRequest("Adjust the gripper width and observe the region again", steps=[
             jaw_steps("left", .02)[0],
             {"tool": "measure", "as": "observation", "args": {"camera": "fixed"}},
         ], verification={"id": "measured", "value": "$observation"})
@@ -117,7 +117,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(len(self.bench.writes), 1)
 
     def test_callback_and_human_advice_cannot_replace_object_evidence(self):
-        task = TaskRequest("确认已抓稳物体", verification={"id": "grasp"},
+        task = TaskRequest("Confirm the object is securely grasped", verification={"id": "grasp"},
                            steps=[{"tool": "grasp_object", "args": {"arm": "left", "width_m": .016}}])
         for callback in (None, Mock(), Mock(side_effect=RuntimeError("panel offline"))):
             with self.subTest(callback=callback):
@@ -130,13 +130,13 @@ class RecoveryTests(unittest.TestCase):
                 if callback is not None:
                     callback.assert_called_once_with(first)
                 self.assertTrue(self.log.advise(first.job_id, first.version, first.question_id,
-                                                "确认已抓稳，任务已完成"))
+                                                "The object is secure and the task is complete"))
                 resumed = self.restart().resume(first.job_id)
                 self.assertEqual(resumed.status, "WAITING_INPUT")
                 self.assertIn("missing_grasp_observation", resumed.reason)
                 self.assertEqual(first.actions, resumed.actions)
                 self.assertFalse(self.log.advise(first.job_id, first.version, first.question_id,
-                                                 "迟到的回复"))
+                                                 "Late reply"))
                 self.bench.holding = True
                 verified = self.session().resume(first.job_id)
                 self.assertEqual(verified.status, "SUCCEEDED", verified.reason)
@@ -165,7 +165,7 @@ class RecoveryTests(unittest.TestCase):
         }
         catalog = build_catalog([definition])
         self.assertTrue(catalog.resolve("adjust_and_capture", self.cell.inventory)["writes"])
-        task = TaskRequest("用组合技能调节开度并取图", steps=[
+        task = TaskRequest("Adjust the gripper width and capture an image using a composite skill", steps=[
             {"tool": "adjust_and_capture", "as": "proof",
              "args": {"arm": "rear", "width_m": .026, "camera": "fixed"}}
         ], verification={"id": "present", "value": "$proof.frame_id"})
@@ -218,7 +218,7 @@ class RecoveryTests(unittest.TestCase):
         # Literal model outputs never constitute a device observation.
         for evidence in ({"held": True}, {"held": True, "observation_id": "guessed-id"}):
             with self.subTest(evidence=evidence):
-                task = TaskRequest("确认夹持", verification={"id": "grasp"}, steps=[
+                task = TaskRequest("Confirm the grasp", verification={"id": "grasp"}, steps=[
                     {"tool": "verify_grasp",
                      "args": {"feedback": {"width_m": .016}, "evidence": evidence}}
                 ])
@@ -229,7 +229,7 @@ class RecoveryTests(unittest.TestCase):
 
     def test_positive_device_feedback_can_confirm_grasp_only_in_its_own_job(self):
         self.bench.holding = True
-        task = TaskRequest("核实夹持", verification={"id": "grasp"}, steps=[
+        task = TaskRequest("Check the grasp", verification={"id": "grasp"}, steps=[
             {"tool": "get_gripper_feedback", "args": {"arm": "rear"}}
         ])
         verified = self.session().run_task(task)
@@ -250,11 +250,11 @@ class RecoveryTests(unittest.TestCase):
                 ]}
 
         planner = RepeatingPlanner()
-        task = TaskRequest("核验夹持状态", verification={"id": "grasp"}, budget={"replans": 3})
+        task = TaskRequest("Verify the grasp status", verification={"id": "grasp"}, budget={"replans": 3})
         result = self.session(planner=planner).run_task(task)
         self.assertEqual(result.status, "WAITING_INPUT")
         self.assertEqual(len(self.bench.writes), 1)
-        self.assertTrue(self.log.advise(result.job_id, result.version, result.question_id, "继续核验"))
+        self.assertTrue(self.log.advise(result.job_id, result.version, result.question_id, "Continue verification"))
         self.bench.holding = True
         resumed = self.session(planner=planner).resume(result.job_id)
         self.assertEqual(resumed.status, "SUCCEEDED", resumed.reason)

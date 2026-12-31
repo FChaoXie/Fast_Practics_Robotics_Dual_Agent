@@ -8,7 +8,7 @@
 
 | 工具 | 输入 | 能判断的内容 |
 |---|---|---|
-| `check_arm_status` | `arm`，可单独指定 `max_age_s`、`timeout_s`、`poll_s` | PiPER 控制模式、运动状态、控制器错误、驱动故障、各轴使能、反馈新鲜度。仿真返回关节状态能否读取，驱动故障和使能留空 |
+| `check_arm_status` | `arm`，可单独指定 `max_age_s`、`timeout_s`、`poll_s`、`wait_for_reached` | PiPER 控制模式、运动状态、控制器错误、驱动故障、各轴使能、反馈新鲜度。仿真返回关节状态能否读取，驱动故障和使能留空 |
 | `check_joint_limits` | `arm, q_rad` | 六轴关节距 SDK 名义上下限的余量及超限关节编号 |
 | `check_trajectory` | `arm, path_rad`，可选相邻关节步长、时间、速度和加速度 | 逐样本关节范围、最大关节变化量、超限位置和带时间的运动统计 |
 | `check_inter_arm_collision` | `arm, path_rad, peer_q_rad` | 双臂工位，完全离线，按静止对臂计算一个姿态或一段关节路径的胶囊净距 |
@@ -41,6 +41,32 @@ with Workcell(*read_cell("piper")) as cell:
 ```
 
 该样例中，名义路径第一个中间点逆解失败。首个可行候选相对目标沿 X 偏移 −7 mm。它保留 Y、Z 和姿态，不能据此断言原任务已完成。抓放或装配仍需用对象和目标之间的实际误差独立验收。
+
+## 如何区分未到位和实际运动
+
+PiPER 的 `motion_status=1` 表示控制器尚未报告到达指定点。它与六轴实测速度分别记录为 `controller_reached` 和 `qd_rad_s`。仅有未到位标记不会产生 `moving`。拍摄前后及双臂检查使用已有工位反馈参数，未添加启动预检。
+
+默认调用 `check_arm_status` 时，`timeout_s` 限制获取新鲜状态和驱动反馈的等待时间。收到首组新鲜包便返回。单次读取不包含完整的静止窗口，`stationary` 为 `null`。控制器状态缺包、过期或未定义时，`controller_reached` 为 `null`，不会沿用旧值。
+
+显式设置 `wait_for_reached=true` 后，系统只读观察状态、驱动、速度和关节角。只有连续新鲜包同时满足控制器到位、驱动使能、CAN 控制模式、无故障和静稳条件，才会报告 `dispatch_ready=true`。此处 `readiness_scope=controller_only`，只代表本臂反馈允许再次进入完整检查。持续静止又未到位时，可同时看到 `stationary=true`、`controller_reached=false` 和 `dispatch_ready=false`。仿真缺少控制器信号时会明确返回不可用。
+
+控制器在双臂发令前拒绝动作时，恢复流程只在该动作回执明确为 `NOT_SENT` 且等待成功后，才重新走原有检查并尝试下发。等待不会启用、复位、停止机械臂或确认在途动作。任务中的暂停、取消、工位锁止或未对账动作会中断等待。
+
+任务快照分别记录 `last_motion_preview`（几何候选）、`last_motion_check`（发令前检查）、`last_controller_wait`（只读观察）和 `last_dispatch`（动作回执）。`reachable=true` 与 `NOT_SENT` 可以同时成立。对已发动作，只有原回执更新到 `COMPLETED` 才会报告 `completion_confirmed=true`。
+
+以下命令只读打开任务日志，列出各臂最早及最后观测、静稳未到位次数、几何预演、发令前拒绝及动作回执。它不会连接工位或改写 SQLite 数据。历史记录不能说明此刻的真机状态，也不能还原日志中缺失的控制器目标。
+
+```bash
+./run.sh python -m tools.motion_history JOB_ID
+```
+
+| 场景 | 处理方式 |
+|---|---|
+| 关键帧拍摄 | 前后分别读取新鲜的状态、关节、速度和位姿。速度达标且窗口内关节变化在原有容差内时，未到位也可判为静止。原有拍摄前后位姿比较仍生效 |
+| 双臂检查的对臂 | 已到位时沿用原有单次读取。未到位时按既有 `stable_samples` 等待连续新反馈，稳定后用实际关节角做胶囊测距。发令前仍复读两臂并核对漂移 |
+| 本次发令的主动臂与已下发运动 | 主动臂发令前的到位要求保留。先前运动的完成确认仍要求控制器到位、实测误差和稳定窗口均符合原要求。未到位单独报告 `controller_not_reached` |
+
+复盘时看 `stationary_feedback` 的 `before` 和 `after`、`motion_check` 或 `gripper_collision_check` 的 `report.peer_feedback`，以及发令前被拒时的 `inter_arm_recheck`。速度超限对应 `moving_joints`，窗口关节漂移对应 `joint_position_changed` 和 `changed_joints`，关节号从 1 开始。分包过期、重复、时间倒退和数据不全分开记录。仅有历史状态码无法反推当时速度。
 
 ## 连续性、速度与加速度
 

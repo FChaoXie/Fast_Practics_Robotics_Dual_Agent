@@ -1,24 +1,25 @@
 {
-  "说明": [
-    "左臂（left，piper_new）即新臂，后臂（rear，piper_old）即旧臂。两臂按安装位置命名。usb_can_serial 是 USB-CAN 转接器序列号，不是机械臂本体编号。",
-    "相机 alias 为采集设备名。左臂单臂部署时，模型输入槽 gemini305 对应左腕 0F，采集设备名为 gemini305_2。配对以相机序列号为准。",
-    "Gemini 336L 仅用于监控，未参与标定。",
-    "角度单位为度，平移单位为米，内参单位为像素。",
-    "零位补偿按 J1 至 J6 排列。校正角 = 设备原始角 + 补偿量。已校正的反馈不再叠加。J1、J6 固定为零，未独立估计。",
-    "T_A_B 将 B 系齐次列向量转换到 A 系。left 为左臂，rear 为后臂，base 为各臂基座，link6 为末端法兰，wrist 与 fixed 为腕部与固定相机彩色光学系。",
-    "两臂 TCP 均沿法兰局部 Z 正向平移 0.1425 米，方向不变。使用 TCP 外参时无需再加法兰偏移。",
-    "内参与畸变适用于 640×480 原始彩色图像。采用 OpenCV 畸变系数顺序。"
+  "notes": [
+    "The newer arm is on the left (left, piper_new). The older arm is at the rear (rear, piper_old). Arm IDs refer to installation positions. usb_can_serial identifies the USB-CAN adapter. The arm serial number is separate.",
+    "Camera aliases are acquisition device names. In the left-arm-only setup, the gemini305 model input uses the left wrist camera (serial ending in 0F), whose acquisition name is gemini305_2. Match cameras by serial number.",
+    "The Gemini 336L is used only for monitoring and was excluded from calibration.",
+    "Angles are in degrees, translations in meters and camera intrinsics in pixels.",
+    "Joint zero offsets are ordered from J1 to J6. Corrected angle = raw angle + offset. Apply each offset only once. The J1 and J6 offsets were fixed at zero during estimation.",
+    "T_A_B maps homogeneous column vectors from frame B to frame A. The arm IDs are left and rear. Each arm has a base frame and a link6 flange frame. The wrist and fixed camera frames are the respective color optical frames.",
+    "Both tool center points (TCPs) are translated 0.1425 m along the positive local Z axis of the flange, with unchanged orientation. TCP extrinsics already include this offset.",
+    "Intrinsics and distortion coefficients apply to raw 640 x 480 color images. Distortion coefficients follow the OpenCV order.",
+    "The fixed camera is mounted on a stand independent of both arms."
   ],
   "arms": {
     "left": {
-      "name": "左臂",
+      "name": "Left arm",
       "model": "PiPER",
       "alias": "piper_new",
       "usb_can_serial": "0023001F4648570B20303731",
       "wrist_camera": "left_wrist"
     },
     "rear": {
-      "name": "后臂",
+      "name": "Rear arm",
       "model": "PiPER",
       "alias": "piper_old",
       "usb_can_serial": "003300285246571220393733",
@@ -45,7 +46,7 @@
   },
   "cameras": {
     "left_wrist": {
-      "name": "左臂腕部相机",
+      "name": "Left wrist camera",
       "model": "Orbbec Gemini 305",
       "serial": "CV2B9610000F",
       "mounted_on": "left",
@@ -94,7 +95,7 @@
       ]
     },
     "rear_wrist": {
-      "name": "后臂腕部相机",
+      "name": "Rear wrist camera",
       "model": "Orbbec Gemini 305",
       "serial": "CV2B9610004M",
       "mounted_on": "rear",
@@ -143,10 +144,10 @@
       ]
     },
     "fixed": {
-      "name": "固定相机",
+      "name": "Fixed camera",
       "model": "Intel RealSense D435i",
       "serial": "337122072504",
-      "mounted_on": "固定支架，独立于两臂",
+      "mounted_on": "fixed_stand",
       "alias": "d435i",
       "size": [
         640,
@@ -370,9 +371,9 @@
       ]
     ]
   },
-  "五折交叉验证": {
-    "说明": "标定板中心位置差（mm）和姿态角差（deg）。单腕按机械臂姿态留出，跨相机按板位留出。未测实际抓取误差。",
-    "左腕": {
+  "five_fold_cross_validation": {
+    "notes": "Differences in calibration board center position (mm) and orientation (deg). Single-wrist folds hold out arm poses. Cross-camera folds hold out board positions. Actual grasping error was not measured.",
+    "left_wrist": {
       "median_mm": 1.4673,
       "p90_mm": 1.9922,
       "max_mm": 3.8639,
@@ -380,7 +381,7 @@
       "p90_deg": 0.4781,
       "max_deg": 0.7154
     },
-    "后腕": {
+    "rear_wrist": {
       "median_mm": 1.552,
       "p90_mm": 2.7248,
       "max_mm": 6.0147,
@@ -388,7 +389,7 @@
       "p90_deg": 0.4437,
       "max_deg": 1.213
     },
-    "双腕": {
+    "both_wrists": {
       "median_mm": 2.5271,
       "p90_mm": 3.7505,
       "max_mm": 7.9,
@@ -396,7 +397,7 @@
       "p90_deg": 1.0155,
       "max_deg": 1.394
     },
-    "左腕与固定": {
+    "left_wrist_and_fixed": {
       "median_mm": 1.5622,
       "p90_mm": 2.4589,
       "max_mm": 3.1876,
@@ -404,7 +405,7 @@
       "p90_deg": 0.626,
       "max_deg": 0.8381
     },
-    "后腕与固定": {
+    "rear_wrist_and_fixed": {
       "median_mm": 1.8152,
       "p90_mm": 3.3241,
       "max_mm": 5.221,

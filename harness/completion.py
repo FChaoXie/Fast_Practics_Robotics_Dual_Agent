@@ -5,6 +5,8 @@ import re
 
 from .catalog import substitute
 from .verification import LOCAL_RULES, gaps_of, verify
+from .observations import current, references
+from .tool_contracts import DERIVED
 
 
 def criteria(job):
@@ -14,7 +16,7 @@ def criteria(job):
 
 def set_criteria(job, items):
     if not isinstance(items, list) or not all(isinstance(x, str) and x.strip() for x in items):
-        raise ValueError("completion_criteria 须为非空条件组成的字符串数组")
+        raise ValueError("completion_criteria must be an array of nonempty strings.")
     job["completion_criteria"] = list(dict.fromkeys(x.strip() for x in items))
     job["pending_criteria"] = criteria(job)
 
@@ -38,50 +40,87 @@ def local_checks(rule, verifiers, facts, last, evidence):
 
 # Only a limited set of simple acquisition/computation requests may use an
 # R-proposed predicate alone. Unclassified goals receive a separate review.
-_READ = re.compile(r"^(?:请)?(?:测量|读取|观察|拍照|采集|查看|measure\b|read\b|inspect\b|capture\b)", re.I)
-_CAPTURE_ONLY = re.compile(r"(?:请)?(?:拍照|拍一张照片|采集一帧图像|capture(?: (?:an? )?(?:image|frame))?)[。.]?", re.I)
-_COMPUTE = re.compile(r"^(?:请)?(?:计算|解码|求解|decode\b|calculate\b|compute\b|solve\b)", re.I)
-_TRANSFER = re.compile(
-    r"抓起|夹起|拿起|提起|拾取|搬运|放入|放置|放到|装入|安装|安放|装配|插入|插到|插进|推入|拔出|"
-    r"\b(?:pick|lift|place|insert|assemble|install|push|pull)\b", re.I)
-_ACTION = re.compile(r"抓取|夹持|锁紧|移[至动到]|撤离|松开|释放|闭合|打开|旋转|拧紧|按压|"
-                     r"\b(?:grasp|lock|move|release|rotate|press|open|close)\b", re.I)
-_SPLIT = re.compile(r"并且?|然后|之后|再|[，、,;；。]|\b(?:then|and)\b", re.I)
-_QUERY = re.compile(r"^(?:请)?(?:检查|确认|判断|识别|检测|核实|验证|inspect\b|check\b|verify\b)", re.I)
-_FEEDBACK = {"get_joints", "get_joint_velocities", "get_end_pose", "get_tcp", "get_gripper",
-             "get_gripper_feedback", "get_robot_state", "check_arm_status"}
-_FRAMES = {"capture", "capture_keyframe", "capture_multi", "capture_after_move"}
-_DERIVED = {"measure_region", "measure_assembly", "measure_end_levels", "check_ram_edges",
-            "locate", "segment", "depth_stats", "mask_stats", "inspect_image", "get_depth", "get_rgb",
-            "color_mask", "point_cloud", "cloud", "crop_cloud", "filter_cloud", "merge_clouds",
-            "triangulate", "to_world", "cross_section", "estimate_obb", "fit_plane", "fit_line", "fit_circle", "cloud_stats", "height_profile"}
-_ARRAYS = {"get_depth", "get_rgb", "color_mask", "point_cloud", "cloud", "crop_cloud", "filter_cloud",
-           "merge_clouds", "cross_section"}
-_SKILLS = {"grasp_object", "probe_grasp", "probe_lift", "pick_object", "place_object",
-           "pick_and_place", "align_objects", "probe_alignment", "check_holding"}
+_READ = re.compile(r"^(?:please\s+)?(?:measure|read|observe|inspect|capture|take a photo)\b", re.I)
+_CAPTURE_ONLY = re.compile(r"(?:please\s+)?(?:take a photo|capture(?: (?:an? )?(?:image|frame|photo))?)\.?", re.I)
+_COMPUTE = re.compile(r"^(?:please\s+)?(?:decode|calculate|compute|solve)\b", re.I)
+_ASSEMBLY = re.compile(r"\b(?:install|insert|assemble|mount)\b|安装|插入|插到|插好|装配|装到|装入|装上", re.I)
+_TRANSFER = re.compile(r"\b(?:pick|lift|carry|transfer|place|insert|assemble|install|mount|push|pull)\b|"
+                       r"拾取|拿起|抓取|提起|搬运|移至|放置|放入|放到|推入|拉出", re.I)
+_ACTION = re.compile(r"\b(?:grasp|grip|lock|move|withdraw|retract|release|rotate|tighten|press|open|close)\b|"
+                     r"抓住|夹持|夹紧|松开|张开|闭合|移动|旋转|锁紧|按下|打开|关闭|撤离|对齐", re.I)
+_SPLIT = re.compile(r"[,;，。；]|\.(?=\s+\S)|\b(?:then|and|afterwards)\b|然后|随后|接着|再(?=将|把|安装|插|放|拿|抓)|并且|并", re.I)
+_QUERY = re.compile(r"^(?:(?:please\s+)?(?:inspect|check|verify|confirm|determine|identify|detect|"
+                    r"do not|don't|never)\b|(?:请|帮我|只|仅|先)*(?:检查|确认|检测|测量|读取|观察|拍摄|"
+                    r"判断|查看|验证|识别|计算|查询|禁止|勿|别|不要|无需|不需要))", re.I)
 
 
 def _operations(job):
-    # A conservative backstop for explicit commands, not a semantic verifier.
-    # In particular, observing an already installed part does not require moving it.
+    # Explicit task intent belongs to the caller. Never take it from an R revision.
     for clause in _SPLIT.split(job["task"]["goal"]):
-        clause = clause.strip()
-        if not (_READ.match(clause) or _COMPUTE.match(clause) or _QUERY.match(clause)):
+        clause = (clause or "").strip()
+        if clause and not (_READ.match(clause) or _COMPUTE.match(clause) or _QUERY.match(clause)):
             yield clause
 
 
+def intent(job):
+    supplied = job["task"].get("intent")
+    if supplied:
+        return supplied
+    clauses = list(_operations(job))
+    for kind, pattern in (("assembly", _ASSEMBLY), ("transfer", _TRANSFER), ("action", _ACTION)):
+        if any(pattern.search(x) for x in clauses):
+            return kind
+    return "observe"
+
+
 def requires_action(job):
-    return any(_TRANSFER.search(x) or _ACTION.search(x) for x in _operations(job))
+    return intent(job) != "observe"
+
+
+_PLACE = re.compile(r"\b(?:place|transfer|deposit|drop|put down)\b|放置|放入|放到|放下|搬运", re.I)
+_PICK = re.compile(r"\b(?:lift|pick|grasp)\b|抓取|拿起|拾取|提起", re.I)
+_JAW = re.compile(r"\b(?:open|close)\b.{0,25}\b(?:jaw|gripper)s?\b|(?:开|闭合|松开|合上)夹爪|夹爪.{0,8}(?:打开|闭合|松开)", re.I)
+
+
+def _outcome(job):
+    clauses = list(_operations(job))
+    if any(_PLACE.search(x) for x in clauses):
+        return "placed"
+    if any(_PICK.search(x) for x in clauses):
+        return "held"
+    return None
+
+
+def _has_rule(rule, kind):
+    if rule.get("id") == "all":
+        return any(_has_rule(child, kind) for child in rule.get("rules", ()))
+    return rule.get("id") == kind
 
 
 def prerequisites(job, actions):
-    if requires_action(job) and not job.get("confirmed_actions"):
+    operation = intent(job)
+    if operation != "observe" and not job.get("confirmed_actions"):
         return ["missing_confirmed_operation"]
-    if any(_TRANSFER.search(x) for x in _operations(job)):
+    if operation != "observe" and any(_JAW.search(x) for x in _operations(job)):
+        if not any(a["state"] == "COMPLETED" and a["intent"]["operation"] == "set_gripper_width"
+                   for a in actions):
+            return ["missing_gripper_operation"]
+    if operation in ("transfer", "assembly"):
         if not any(a["state"] == "COMPLETED" and a["intent"]["operation"] in ("move_j", "move_l")
                    for a in actions):
             return ["missing_transfer_motion"]
     return []
+
+
+def require_assembly_criteria(job):
+    """No model-supplied one-line test can remove the physical outcome checks."""
+    if intent(job) != "assembly" or job.get("assembly_criteria"):
+        return
+    mandatory = ["Identify the requested part and its intended destination.",
+                 "Verify the measured final position at that destination.",
+                 "Verify the requested assembled state including any required locks or seating."]
+    job["assembly_criteria"] = mandatory
+    set_criteria(job, [*job.get("completion_criteria", ()), *mandatory])
 
 
 def _key(job, rule):
@@ -89,9 +128,40 @@ def _key(job, rule):
     return job.get("last") if name == "last" and name not in job["facts"] else name
 
 
+def freshness_gaps(session, job, rule):
+    """Only final observations must be live. Targets can refer to historical baselines."""
+    if rule.get("id") == "all":
+        return [gap for sub in rule.get("rules", ()) for gap in freshness_gaps(session, job, sub)]
+    epoch = session.log.latest_action(job["cell"])
+    nodes = job.get("fact_nodes", {})
+    roots = list(references(rule["value"])) if "value" in rule else [job.get("last")]
+    seen = set()
+    while roots:
+        name = roots.pop()
+        if name == "last" and name not in nodes:
+            name = job.get("last")
+        if name in seen or name not in nodes:
+            continue
+        seen.add(name)
+        node = nodes[name]
+        spec = session.catalog.specs.get(node["tool"])
+        if (node.get("frames") or node.get("observation_derived") or spec and (spec.evidence or spec.observation)):
+            if (node.get("stale_input") or not current(job, name) or node.get("epoch") != epoch
+                    or node.get("calibration") != session.cell.revision):
+                return [f"stale_final_observation:{name}"]
+        roots.extend(k for k in node.get("deps", {}) if k not in node.get("identity_deps", ()))
+    return []
+
+
 def needs_review(job, rule, missing, available):
     if not rule or missing or job["task"].get("completion_criteria"):
         return True
+    if intent(job) == "assembly":
+        return True
+    if intent(job) == "transfer":
+        required = {"placed": "placed", "held": "grasp"}.get(_outcome(job))
+        if not required or not _has_rule(rule, required):
+            return True
     if rule != job.get("generated_rule"):
         return False
     if job.get("completion_criteria"):
@@ -102,10 +172,10 @@ def needs_review(job, rule, missing, available):
     if _CAPTURE_ONLY.fullmatch(goal) and not job.get("confirmed_actions"):
         return not (rule["id"] == "measured" and
                     job.get("observation_sources", {}).get(_key(job, rule), {}).get("kind") == "frame")
-    if _SPLIT.search(goal) or re.search(r"确认|确保|是否|检查|whether|verify", goal, re.I):
+    if _SPLIT.search(goal) or re.search(r"\b(?:confirm|ensure|whether|check|verify)\b", goal, re.I):
         return True
     key = _key(job, rule)
-    if re.fullmatch(r"(?:open|close)(?: (?:the )?gripper)?|(?:打开|闭合)夹爪", goal, re.I):
+    if re.fullmatch(r"(?:open|close)(?: (?:the )?gripper)?", goal, re.I):
         tool = available.get(key, {}).get("tool")
         width = tool == "get_gripper" or (tool == "get_gripper_feedback" and
                                           rule.get("value", "").endswith(".width_m"))
@@ -142,6 +212,12 @@ def _derived_source(args, ledger, epoch, calibration):
             refs.extend(value)
         else:
             refs.append(value)
+    # Literal coordinates are allowed as a requested sample location. If
+    # calculated, their source (including the pose) must also be current.
+    for field in ("uv", "uv_left", "uv_right", "pixel", "pixel_a", "pixel_b",
+                  "T_world_camera", "T_reference_camera"):
+        refs.extend("$" + key for key in references(args.get(field)))
+
     def valid_masks(mapping):
         if isinstance(mapping, dict):
             return all(valid_masks(v) for v in mapping.values())
@@ -151,34 +227,60 @@ def _derived_source(args, ledger, epoch, calibration):
             and (args.get("masks") is None or valid_masks(args["masks"])))
 
 
+def supplemental(tool, args):
+    """A proposal or unsegmented scene statistic cannot verify an object outcome."""
+    if tool in ("preview", "discover_regions", "depth_stats", "mask_stats", "measure_end_levels"):
+        return True
+    if tool in ("probe_view", "activate_observe", "find_object"):
+        return not args.get("target")
+    if tool in ("measure", "inspect", "measure_region"):
+        selector = args.get("selector")
+        bounds = {**(selector if isinstance(selector, dict) else {}), **args}
+        lower, upper = bounds.get("lower"), bounds.get("upper")
+        return (lower is None or upper is None or
+                (isinstance(lower, list) and isinstance(upper, list)
+                 and lower == [0, 0, 0] and upper == [255, 255, 255]))
+    return False
+
+
 def record(session, job, key, step, tool, value):
     """Bind trusted results to the action epoch and calibration, including through frame references."""
     ledger = job.setdefault("observation_sources", {})
     args = step.get("args", {})
     epoch = session.log.latest_action(job["cell"])
     metadata = dict(tool=tool, after_action=epoch, calibration=session.cell.revision)
-    kind = None
-    if tool in _FRAMES:
-        kind = "frame"
-    elif tool in _FEEDBACK:
-        kind = "feedback"
-    elif tool in _DERIVED:
-        if _derived_source(args, ledger, epoch, session.cell.revision):
-            kind = "image" if tool == "inspect_image" else "array" if tool in _ARRAYS else "visual"
-            if kind == "image":
-                metadata["image_id"] = value["id"]
-            if session.catalog.specs[tool].effect == "measure_end_levels":
+    node = job.get("fact_nodes", {}).get(key)
+    if node:
+        metadata.update(version=node["version"], dependencies=dict(node["deps"]), frames=list(node["frames"]))
+    spec = session.catalog.specs[tool]
+    kind = spec.evidence
+    if tool in DERIVED:
+        if not (_derived_source(args, ledger, epoch, session.cell.revision) and current(job, key)):
+            kind = None
+        elif kind == "image":
+            metadata["image_id"] = value["id"]
+        if any(ledger.get(parent, {}).get("supplemental") for parent in references(args)):
+            metadata["supplemental"] = True
+    elif kind == "skill":
+        proof = job["evidence"].get(value.get("observation_id")) if isinstance(value, dict) else None
+        if not proof:
+            kind = None
+        else:
+            metadata["outcome"] = next((flag for flag in ("placed", "aligned", "held") if proof.get(flag) is True), None)
+            if not metadata["outcome"]:
                 metadata["supplemental"] = True
-    elif tool in _SKILLS:
-        if isinstance(value, dict) and value.get("observation_id") in job["evidence"]:
-            kind = "skill"
-    elif ((tool not in session.catalog.definitions and session.catalog.specs[tool].observation)
-          or tool in ("probe_view", "activate_observe", "run_recipe")):
-        kind = "visual"
-    # A global, unsegmented depth summary alone cannot verify a manipulation.
-    if tool in ("measure", "measure_color_region_v1", "inspect", "inspect_region", "measure_region") and not any(
-            args.get(k) is not None for k in ("selector", "lower", "upper", "roi", "component", "mask")):
+    elif kind == "recipe":
+        fields = value.get("evidence_fields", {})
+        selected = fields.get("result", {})
+        kind = selected.get("kind")
+        metadata.update(evidence_fields=fields, supplemental=selected.get("supplemental", True))
+    if node and node.get("stale_input"):
+        kind = None
+    if supplemental(spec.canonical, args):
         metadata["supplemental"] = True
+    if isinstance(value, dict) and isinstance(value.get("selection"), dict):
+        if value["selection"].get("selected_index") is None:
+            metadata["supplemental"] = True
     ledger.pop(key, None)
     if kind and value is not None and not gaps_of(value):
         ledger[key] = dict(metadata, kind=kind)
@@ -193,7 +295,10 @@ def available(session, job, images=()):
     epoch = session.log.latest_action(job["cell"])
     delivered = {item["id"] for item in images}
     return {key: dict(row) for key, row in job.get("observation_sources", {}).items()
-            if key in job["facts"] and row["after_action"] == epoch
+            if current(job, key) and row["after_action"] == epoch
+            and not job.get("fact_nodes", {}).get(key, {}).get("stale_input")
+            and row.get("version") == job.get("fact_versions", {}).get(key)
+            and row.get("dependencies", {}) == job.get("fact_nodes", {}).get(key, {}).get("deps", {})
             and row["calibration"] == session.cell.revision and row["kind"] not in ("frame", "array")
             and (row["kind"] != "image" or row["image_id"] in delivered)}
 
@@ -217,7 +322,7 @@ def current_effects(job, available):
 _METADATA = {"arm", "camera", "frame_id", "frame_ids", "time_s", "stamp", "sdk_timestamp", "clock",
              "observation_id", "action_id", "last_action_id", "receipt", "calibration_version", "sync",
              "sync_id", "id", "shape", "array", "dtype", "gaps", "target", "destination", "offset_m",
-             "R_base_goal", "source", "hints", "unknown", "selection", "status", "method", "frame"}
+             "T_camera_candidate", "T_base_camera", "T_world_camera", "R_base_goal", "source", "hints", "unknown", "selection", "selection_status", "status", "method", "frame"}
 
 
 def _reference(ref, facts, sources):
@@ -234,7 +339,47 @@ def _reference(ref, facts, sources):
         return None
     if isinstance(value, (list, dict, str)) and not value:
         return None
-    return sources[name]
+    row = sources[name]
+    if row["kind"] == "image" and fields:
+        return None  # Queue flags, filenames and dimensions are not the delivered image.
+    if row["kind"] == "assembled" and fields not in ([], ["assembled"]):
+        return None
+    if "evidence_fields" in row:
+        # Do not allow .verified, .task or .facts (the entire container) to
+        # inherit the type of the last result. Only actual child outputs count.
+        path = ".".join(fields[:2] if fields[:1] == ["facts"] else fields[:1]) or "result"
+        source = row["evidence_fields"].get(path)
+        if not source or source.get("kind") not in ("visual", "feedback"):
+            return None
+        row = {**row, **source}
+    return row
+
+
+def _object_outcome(job, row, ref, criterion):
+    if row.get("supplemental"):
+        return False
+    if row["kind"] == "image":
+        return True
+    if row["kind"] == "assembled":
+        # Only a trusted Python provider can declare this evidence category.
+        value = job["facts"][ref[1:].split(".", 1)[0]]
+        return isinstance(value, dict) and value.get("assembled") is True
+    if job.get("assembly_criteria") and criterion == job["assembly_criteria"][-1]:
+        # Pose/depth alone does not show engagement or a closed latch.
+        return False
+    required = _outcome(job)
+    if row["kind"] == "skill":
+        outcome = row.get("outcome")
+        return (outcome == required if required else bool(outcome)) and (
+            "." not in ref or ref.split(".", 1)[1] == outcome)
+    if row["kind"] != "visual":
+        return False
+    value = substitute(ref, job["facts"])
+    if required:
+        # A single measured region cannot prove release at a particular destination or a lift.
+        return False
+    return isinstance(value, dict) and row["tool"] in (
+        "measure_assembly", "find_object", "locate", "segment", "measure", "inspect", "measure_region")
 
 
 def assessment_gaps(job, assessment, sources):
@@ -246,7 +391,7 @@ def assessment_gaps(job, assessment, sources):
     gaps = []
     if assessment.get("success") is not True:
         gaps.append("goal_not_confirmed")
-    transfer = any(_TRANSFER.search(x) for x in _operations(job))
+    transfer = intent(job) in ("transfer", "assembly")
     covered = set()
     for check in assessment["checks"]:
         index = check.get("criterion") if isinstance(check, dict) else None
@@ -264,8 +409,8 @@ def assessment_gaps(job, assessment, sources):
         used = [_reference(ref, job["facts"], sources) for ref in refs]
         if not all(used):
             gaps.append(f"invalid_or_stale_evidence:{index}")
-        elif index == 0 and transfer and not any(
-                row["kind"] in ("skill", "image", "visual") and not row.get("supplemental") for row in used):
+        elif transfer and (index == 0 or goals[index] in job.get("assembly_criteria", ())) and not any(
+                _object_outcome(job, row, ref, goals[index]) for row, ref in zip(used, refs)):
             gaps.append("missing_object_outcome_observation")
         else:
             covered.add(index)

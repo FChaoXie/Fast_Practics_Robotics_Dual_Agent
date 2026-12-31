@@ -1,6 +1,7 @@
 {
   "workcell_id": "casia-piper-bench",
   "platform": "piper",
+  "allow_image_upload": true,
   "calibration": "calibration_results.json",
   "kinematics_file": "piper_kinematics.json",
   "motion_checks": {
@@ -32,5 +33,5 @@
     {"id": "left_wrist", "kind": "camera", "driver": "orbbec", "mounted_on": "left"},
     {"id": "rear_wrist", "kind": "camera", "driver": "orbbec", "mounted_on": "rear"}
   ],
-  "aliases": {"operator": "left", "observer": "rear"}
+  "aliases": {"operator": "rear", "observer": "left"}
 }

@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import numpy as np
 
+from .advice import remember_advice
 from .cell import ROOT
 
 
@@ -76,6 +77,19 @@ class MotionLocked(Exception):
     """A cell-wide software hold. Only an explicit operator action can release it."""
 
 
+INTERRUPTED_STATES = ("ABORTED", "PARTIAL")
+RECONCILIATION_OUTCOMES = ("COMPLETED", "NOT_SENT", *INTERRUPTED_STATES)
+
+
+class ActionInterrupted(RuntimeError):
+    """A previously sent action was stopped before it achieved the requested effect."""
+
+    def __init__(self, receipt):
+        self.receipt = receipt
+        super().__init__(f"{receipt.state} action {receipt.action_id}. "
+                         "Reobserve the workcell and plan a new step. The old action cannot be retried.")
+
+
 class Journal:
     def __init__(self, path=None):
         path = path or ROOT / "runs" / "tasks.sqlite3"
@@ -108,9 +122,11 @@ class Journal:
             self.db.execute("INSERT INTO events(job,event) VALUES(?,?)",
                             (job, encode(dict(time=time.time(), kind=kind, **fields))))
 
-    def events(self, job):
-        return [json.loads(row[0]) for row in self.db.execute(
-            "SELECT event FROM events WHERE job=? ORDER BY seq", (job,))]
+    def events(self, job, *, with_seq=False, through=None):
+        """Optionally attach durable event numbers and stop at the terminal review snapshot."""
+        rows = self.db.execute("SELECT seq,event FROM events WHERE job=? AND (? IS NULL OR seq<=?) ORDER BY seq",
+                               (job, through, through))
+        return [dict(json.loads(raw), seq=seq) if with_seq else json.loads(raw) for seq, raw in rows]
 
     def jobs(self):
         results = []
@@ -150,10 +166,11 @@ class Journal:
                        and job.get("status") == "WAITING_INPUT")
             record = dict(kind="advice", time=time.time(), version=version,
                           question=question, matched=matched, text=text)
-            self.db.execute("INSERT INTO events(job,event) VALUES(?,?)", (job_id, encode(record)))
             if matched:
                 job["advice"] = text
+                remember_advice(job, record)
                 self.db.execute("UPDATE jobs SET document=? WHERE id=?", (encode(job), job_id))
+            self.db.execute("INSERT INTO events(job,event) VALUES(?,?)", (job_id, encode(record)))
         return matched
 
     def actions(self, job):
@@ -174,6 +191,13 @@ class Journal:
         return self.db.execute(
             "SELECT * FROM actions WHERE cell=? AND state IN ('PENDING','UNKNOWN','IN_FLIGHT')"
             " AND (? IS NULL OR job=?) ORDER BY rowid", (cell, job, job)).fetchone()
+
+    def interrupted_action(self, job_id):
+        """Return the most recently reconciled interruption, never an active command."""
+        row = self.db.execute(
+            "SELECT * FROM actions WHERE job=? AND state IN (?,?) ORDER BY updated DESC,rowid DESC LIMIT 1",
+            (job_id, *INTERRUPTED_STATES)).fetchone()
+        return self._receipt(row) if row else None
 
     def unconfirmed(self, cell):
         rows = self.db.execute(
@@ -201,12 +225,12 @@ class Journal:
     def unlock_motion(self, cell, lock_id, operator, evidence):
         """Clear only the software hold, without commanding a reset or enable."""
         if not operator.strip() or not evidence.strip():
-            raise ValueError("需提供核对人和现场核对依据")
+            raise ValueError("Provide the operator's name and evidence from the workcell.")
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             lock = self.motion_lock(cell)
             if not lock or lock["lock_id"] != lock_id:
-                raise LookupError("工位锁编号不匹配")
+                raise LookupError("The workcell lock ID does not match.")
             row = self.db.execute(
                 "SELECT * FROM actions WHERE cell=? AND state IN ('PENDING','UNKNOWN','IN_FLIGHT')",
                 (cell,)).fetchone()
@@ -229,15 +253,17 @@ class Journal:
             if prior and prior["state"] != "NOT_SENT":
                 if prior["state"] in ("PENDING", "UNKNOWN"):
                     raise Unresolved(self._receipt(prior))
+                if prior["state"] in INTERRUPTED_STATES:
+                    raise ActionInterrupted(self._receipt(prior))
                 previous = json.loads(prior["intent"])
                 if any(previous.get(k) != intent.get(k) for k in ("device", "operation", "calibration")):
-                    raise ValueError("动作路径对应的设备、操作或标定已变化，不能复用回执")
+                    raise ValueError("The device, operation or calibration changed for this action path. You cannot reuse its receipt.")
                 # A plan revision may deliberately retain the same step. Only
                 # that revision number is bookkeeping, not a command parameter.
                 previous.pop("version", None)
                 current = action_values({k: v for k, v in intent.items() if k != "version"})
                 if not stopping and not same_action_value(previous, current):
-                    raise ValueError("动作目标或参数已变化，不能复用旧回执，请规划新的动作步骤")
+                    raise ValueError("The target or parameters changed. You cannot reuse the old receipt. Plan a new action step.")
                 return self._receipt(prior)
             if stopping:
                 # Stop requests may pass an unknown earlier motion. Keep its original
@@ -247,7 +273,7 @@ class Journal:
             else:
                 lock = self.motion_lock(cell)
                 if lock:
-                    raise MotionLocked(f"工位 {cell} 已锁停，需人工核实并解除软件锁 {lock['lock_id']}")
+                    raise MotionLocked(f"Workcell {cell} is locked. An operator must verify its state and release software lock {lock['lock_id']}.")
                 pending = self.outstanding(cell)
                 if pending:
                     raise Unresolved(self._receipt(pending))
@@ -270,6 +296,8 @@ class Journal:
         self.event(job, "action", receipt=receipt)
         if receipt.state in ("UNKNOWN", "PENDING"):
             raise Unresolved(receipt)
+        if receipt.state in INTERRUPTED_STATES:
+            raise ActionInterrupted(receipt)
         return receipt
 
     def record_feedback(self, receipt, data):
@@ -295,8 +323,8 @@ class Journal:
             return self._receipt(self.db.execute("SELECT * FROM actions WHERE id=?", (receipt.action_id,)).fetchone())
 
     def reconcile(self, uid, outcome, operator, evidence):
-        if outcome not in ("COMPLETED", "NOT_SENT") or not operator.strip() or not evidence.strip():
-            raise ValueError("需提供有效的回执结论、核对人和核对依据")
+        if outcome not in RECONCILIATION_OUTCOMES or not operator.strip() or not evidence.strip():
+            raise ValueError("Provide a valid receipt status, the operator's name and verification evidence.")
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             row = self.db.execute("SELECT * FROM actions WHERE id=?", (uid,)).fetchone()
@@ -304,7 +332,7 @@ class Journal:
                 raise LookupError(f"no outstanding action {uid}")
             record = dict(operator=operator, evidence=evidence, previous=row["state"],
                           time=time.time(), outcome=outcome)
-            data = dict(json.loads(row["details"]), reconciliation=record)
+            data = dict(json.loads(row["details"]), reconciliation=record, state=outcome)
             self.db.execute("UPDATE actions SET state=?,details=?,updated=? WHERE id=?",
                             (outcome, encode(data), time.time(), uid))
             self.db.execute("INSERT INTO events(job,event) VALUES(?,?)", (row["job"], encode(

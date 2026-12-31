@@ -5,6 +5,7 @@ from unittest import TestCase, skipUnless
 import numpy as np
 from numpy.testing import assert_allclose
 
+from tests.piper_fixture import read_test_cell
 from harness import Journal, Workcell, ToolSession, build_catalog, read_cell
 from harness.adapters.synthetic import Sim
 from harness.geometry import look_at
@@ -30,7 +31,45 @@ class MovementTools(TestCase):
             assert_allclose(self.call(name, **args), look_at(**args))
         self.assertFalse(self.s.resolve("propose_view")["writes"])
         self.assertTrue(self.s.resolve("look_at")["writes"])
+        for effect in ("look_at", "propose_view", "aim_camera", "legacy_look_at"):
+            matches = self.s.catalog.effect_providers(self.cell.inventory, effect=effect)["matches"]
+            expected = {"look_at": "propose_view", "legacy_look_at": "look_at"}.get(effect, effect)
+            self.assertEqual([row["name"] for row in matches], [expected])
         self.assertFalse(self.cell.backend.writes)
+
+    def test_conflicting_motion_arguments_do_not_dispatch(self):
+        T = np.eye(4)
+        T2 = T.copy()
+        T2[0, 3] = .001
+        for name, kw in (
+            ("move_j", dict(q_rad=[.1]*6, target=[-.1]*6)),
+            ("move_j", dict(q=[.1]*6, target=[-.1]*6)),
+            ("move_j", dict(q_rad=[0.]*6, T_base_tcp=T)),
+            ("move_l", dict(T_base_tcp=T, q=[0.]*6)),
+            ("set_gripper_width", dict(width_m=.1, width=.01)),
+            ("enable_arm", dict(disable=True)),
+            ("move_l", dict(T_base_tcp=T, base_T_tcp=T2)),
+            ("move_relative", dict(delta_m=[0, 0, .1], delta=[0, 0, -.1])),
+            ("rotate_relative", dict(rotvec_rad=[0, .1, 0], rotvec=[0, -.1, 0])),
+            ("adjust_view", dict(camera="left_wrist", arm="rear", delta_rad=.1)),
+            ("adjust_view", dict(camera="left_wrist", arm="rear", T_base_camera=T)),
+            ("adjust_view", dict(camera="left_wrist", T_base_camera=T, delta_rad=.1)),
+            ("aim_camera", dict(camera="left_wrist", arm="rear", xyz=[0., 0., .3])),
+            ("look_at", dict(camera="left_wrist", arm="rear", xyz=[0., 0., .3])),
+            ("look_at", dict(eye_m=[0., 0., 0.], target_m=[0., 0., .3], xyz=[.1, 0., .1])),
+            ("move_j", dict(arm="fixed", q_rad=[0.]*6)),
+        ):
+            with self.subTest(name=name), self.assertRaises((ValueError, LookupError)):
+                self.call(name, **kw)
+            self.assertFalse(self.db.actions(self.s.active_job_id))
+        self.assertFalse(self.cell.backend.writes)
+
+    def test_equivalent_aliases_and_explicit_aim_camera(self):
+        self.call("move_j", target={"q_rad": np.zeros(6)}, q_rad=[0]*6)
+        self.assertTrue(self.s.resolve("aim_camera")["writes"])
+        moved = self.call("aim_camera", camera="left_wrist", arm="operator", xyz=[.1, 0, .3])
+        self.assertEqual((moved["arm"], moved["state"]), ("left", "COMPLETED"))
+        self.assertEqual([entry[:2] for entry in self.cell.backend.writes], [("left", "move_j"), ("left", "move_l")])
 
     def test_stop_all_latches_new_writes_even_in_new_session(self):
         from harness.journal import MotionLocked
@@ -137,6 +176,7 @@ class MovementTools(TestCase):
 
     def test_single_wrist_binds_when_no_observer_alias(self):
         config, cal = read_cell("piper_left")
+        config["platform"] = "sim"
         config.pop("motion_checks", None)  # Test camera transforms on ports without CAN telemetry.
         sim = Sim(config, cal)
         with Workcell(config, cal, backend=sim) as cell:
@@ -148,7 +188,8 @@ class MovementTools(TestCase):
             self.assertEqual([row[0] for row in sim.writes], ["left"] * 3)
 
     def test_dual_piper_calibrated_mount_without_sdk(self):
-        config, cal = read_cell("piper")
+        config, cal = read_test_cell("piper")
+        config["platform"] = "sim"
         config.pop("motion_checks", None)  # Test camera transforms on ports without CAN telemetry.
         sim = Sim(config, cal)
         # Provide the device port only, so camera extrinsics come from the real calibration.

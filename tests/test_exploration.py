@@ -51,19 +51,36 @@ class ExplorationTests(TestCase):
         self.assertNotEqual(r.facts["first"]["median_m"], r.facts["measure"]["median_m"])
         self.assertEqual(self.selected(r), ["probe_view"])
 
-    def test_one_depth_and_one_cloud_estimate_linked_by_target_id(self):
+    def test_complementary_estimates_of_one_target_do_not_trigger_a_probe(self):
         poses = [dict(MEASURE, target_id="part"), dict(tool="capture", **{"as": "frame"}),
                  dict(tool="color_mask", args=dict(image="$frame.rgb", **RED)),
                  dict(tool="point_cloud", args=dict(frame="$frame", mask="$color_mask")),
                  dict(tool="estimate_obb", target_id="part", args=dict(cloud="$point_cloud"))]
-        r = self.run_steps(poses)
+        poses.insert(-1, dict(tool="cloud_stats", target_id="part", args=dict(cloud="$point_cloud")))
+        poses.append(dict(tool="fit_line", target_id="part", args=dict(cloud="$point_cloud")))
+        r = self.run_steps(poses, rule=dict(id="present"))
         self.assertEqual(r.status, "SUCCEEDED", r.reason)
-        self.assertEqual(self.selected(r), ["probe_view"])
-        events = self.log.events(r.job_id)
-        selected = next(i for i, e in enumerate(events) if e["kind"] == "probe_selected")
-        self.assertEqual(events[selected-1]["name"], "estimate_obb")
+        self.assertFalse(self.selected(r))
+        self.assertIn("fit_line", r.facts)
         poses[-1]["target_id"] = "different"
         self.assertFalse(self.run_steps(poses, rule=dict(id="present")).actions)
+
+    def test_candidate_selection_uses_the_default_execution_roles(self):
+        self.fixture()
+        probe = dict(GRASP, args=dict(GRASP["args"], arm="$roles.operator"))
+        r = self.run_steps([MEASURE, MEASURE], [probe])
+        self.assertEqual(r.status, "SUCCEEDED", r.reason)
+        self.assertEqual(self.selected(r), ["probe_grasp"])
+        self.assertEqual(r.actions[0]["intent"]["device"], "left")
+
+    def test_new_input_version_is_new_evidence(self):
+        from harness.exploration import observe
+        job = dict(task={}, fact_versions={"points": 1})
+        estimate = dict(tool="estimate_obb", target_id="slot", args=dict(cloud="$points"))
+        for version, expected in [(1, 1), (2, 1), (2, 2)]:
+            job["fact_versions"]["points"] = version
+            observe(job, estimate, {"center": [0, 0, .3]}, "")
+            self.assertEqual(job["pose_attempts"]["count"], expected)
 
     def test_locate_and_assembly_count_estimates_only(self):
         for name, args, output in (
@@ -113,9 +130,9 @@ class ExplorationTests(TestCase):
     def test_only_physical_planning_interrupts_another_duplicate(self):
         for physical in (False, True):
             with self.subTest(physical=physical):
-                outline = ["用 measure 估计目标位置"]
+                outline = ["Estimate the target position with measure"]
                 if physical:
-                    outline.append("用 probe_view 换视后核对目标")
+                    outline.append("Use probe_view to change the viewpoint and check the target")
                 plan = Mock(side_effect=[dict(outline=outline, estimated_rounds=2, steps=[MEASURE]*3),
                                          dict(steps=[VIEW])])
                 self.s.planner = ModelPlanner(plan)
@@ -137,7 +154,7 @@ class ExplorationTests(TestCase):
 
     def test_accept_probe_added_by_r_before_third_repeat(self):
         plan = Mock(side_effect=[
-            dict(outline=["用 measure 估计目标位置", "用 probe_view 换视后核对目标"],
+            dict(outline=["Estimate the target position with measure", "Use probe_view to change the viewpoint and check the target"],
                  estimated_rounds=2, steps=[MEASURE, MEASURE, dict(tool="replan")]),
             dict(steps=[dict(MEASURE, **{"as": "reviewed"})], probes=[VIEW])])
         self.s.planner = ModelPlanner(plan)
@@ -177,7 +194,7 @@ class ExplorationTests(TestCase):
         r = self.run_steps([MEASURE, MEASURE], rule=dict(id="measured"))
         self.assertFalse(self.selected(r))
         self.assertFalse(self.cell.backend.writes)
-        self.assertIn("回执", self.log.load(r.job_id)["probe_guidance"]["instruction"])
+        self.assertIn("receipt", self.log.load(r.job_id)["probe_guidance"]["instruction"])
 
     def test_lift_requires_successful_same_arm_trial_with_live_receipt(self):
         self.fixture()
@@ -196,7 +213,7 @@ class ExplorationTests(TestCase):
         self.assertEqual(self.selected(r), ["probe_lift"])
 
     def test_specific_missing_evidence_precedes_optional_motion(self):
-        direction = dict(tool="get_robot_state", evidence_needed="先核实末端方向")
+        direction = dict(tool="get_robot_state", evidence_needed="Check the end effector orientation first")
         r = self.run_steps([MEASURE, MEASURE, direction], rule=dict(id="present"))
         self.assertEqual(r.status, "SUCCEEDED", r.reason)
         self.assertFalse(r.actions)

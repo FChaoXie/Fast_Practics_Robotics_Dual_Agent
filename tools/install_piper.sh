@@ -9,18 +9,18 @@ pip_opts=(--only-binary=:all: --disable-pip-version-check --no-cache-dir)
 source_opts=()
 usage() {
     cat <<'HELP'
-在项目根目录运行下列命令。可设置 HARNESS_PYTHON 指定解释器。
-  bash tools/install_piper.sh                         联网安装到项目 .vendor/piper
-  bash tools/install_piper.sh --check                 离线核对已安装版本、导入路径和接口，不打开 CAN
-  bash tools/install_piper.sh --download ./wheels     用相同系统和 Python 版本下载依赖
-  bash tools/install_piper.sh --offline ./wheels      从含全部依赖的目录离线安装
+Run these commands from the project root. Set HARNESS_PYTHON to choose an interpreter.
+  bash tools/install_piper.sh                         Download and install into .vendor/piper
+  bash tools/install_piper.sh --check                 Check installed versions, imports and interfaces offline without opening CAN
+  bash tools/install_piper.sh --download ./wheels     Download dependencies on a matching OS and Python version
+  bash tools/install_piper.sh --offline ./wheels      Install offline from a directory containing all dependencies
 HELP
 }
 case "${1:-}" in
     --download)
-        "$python_bin" -m pip download "${pip_opts[@]}" --dest "${2:?缺少 wheel 保存目录}" "${packages[@]}"
+        "$python_bin" -m pip download "${pip_opts[@]}" --dest "${2:?Specify an output directory for wheels}" "${packages[@]}"
         exit 0 ;;
-    --offline) source_opts=(--no-index --find-links "${2:?缺少 wheel 所在目录}") ;;
+    --offline) source_opts=(--no-index --find-links "${2:?Specify the directory containing the wheels}") ;;
     --check) ;;
     -h|--help) usage; exit 0 ;;
     "") ;;
@@ -45,11 +45,11 @@ for wheel, expected in {
     path = root.parent / "wheels" / wheel
     if path.is_file():
         if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-            raise SystemExit(f"缓存文件 SHA-256 不符 {path}")
+            raise SystemExit(f"SHA-256 mismatch for cached file {path}")
         with ZipFile(path) as archive:
             for entry in archive.namelist():
                 if entry.endswith(".py") and archive.read(entry) != (root / entry).read_bytes():
-                    raise SystemExit(f"已安装文件与 wheel 不符 {entry}")
+                    raise SystemExit(f"Installed file {entry} differs from the wheel")
         print("SHA-256 OK", wheel)
 
 import can
@@ -59,7 +59,7 @@ api = getattr(piper_sdk, "C_PiperInterface_V2", None) or piper_sdk.C_PiperInterf
 for name, module, expected in (("piper-sdk", piper_sdk, "0.6.2"), ("python-can", can, "4.6.1")):
     print(name, version(name), module.__file__)
     if version(name) != expected or not Path(module.__file__).resolve().is_relative_to(root):
-        raise SystemExit(f"{name} 加载路径或版本与项目要求不一致")
+        raise SystemExit(f"Unexpected import path or version for {name}")
 for method in ("ConnectPort", "DisconnectPort", "GetArmJointMsgs", "GetArmHighSpdInfoMsgs",
                "GetArmEndPoseMsgs", "GetArmGripperMsgs", "EnableArm", "MotionCtrl_2",
                "JointCtrl", "EndPoseCtrl", "GripperCtrl", "EmergencyStop"):

@@ -17,8 +17,10 @@ def limits(job):
     # already granted by the operator when filling any missing limits.
     current = job.setdefault("limits", {})
     budget = job.get("task", {}).get("budget", {})
-    for key, default in (("requests", 3), ("calls", 64), ("captures", None), ("human", None)):
+    for key, default in (("requests", budget.get("rounds", 3)), ("calls", 64), ("captures", None), ("human", None)):
         current.setdefault(key, budget.get(key, default))
+    if "rounds" in budget:
+        current.setdefault("rounds", budget["rounds"])
     return current
 
 
@@ -26,8 +28,46 @@ def charge(job, key):
     maximum = limits(job)[key]
     used = job.get(key, 0)
     if maximum is not None and used >= maximum:
-        raise BudgetSpent(f"{key} 预算已用尽，请用 /extend 追加额度", key)
+        raise BudgetSpent(f"{key} budget exhausted. Use /extend to increase it.", key)
     job[key] = used + 1
+
+
+def check_request(job, purpose):
+    """Preflight an attempt before reserving its incident slot. No model call is made."""
+    if purpose not in ("main", "repair", "review", "diagnosis"):
+        raise ValueError("Unknown model request purpose")
+    current = limits(job)
+    budget = job["task"].get("budget", {})
+    if "main_rounds" not in job and job.get("requests"):
+        # Preserve the counters and any existing price ceiling of a pre-split checkpoint.
+        job["legacy_request_limit"] = True
+    used = job.get("main_rounds", job.get("requests", 0))
+    if purpose == "main" and current.get("rounds") is not None and used >= current["rounds"]:
+        raise BudgetSpent("rounds budget exhausted. Use /extend to increase it.", "rounds")
+    independent = (purpose == "repair" and "requests" not in budget and current["requests"] is not None
+                   and not job.get("legacy_request_limit"))
+    if independent and job.get("request_counts", {}).get("repair", 0) >= 15 + job.get("extended_requests", 0):
+        raise BudgetSpent("Repair request allowance exhausted. Use /extend to increase it.", "requests")
+    extra = independent and job.get("repair_credit", 0) < 15
+    if current["requests"] is not None and job.get("requests", 0) >= current["requests"] + int(extra):
+        raise BudgetSpent("requests budget exhausted. Use /extend to increase it.", "requests")
+    return extra
+
+
+def charge_request(job, purpose):
+    """Reserve exactly one model request and, only for normal planning, one round."""
+    used = job.get("main_rounds", job.get("requests", 0))
+    # Without an explicit model cap, make up to 3 x 5 extra requests available
+    # on demand for repairs only. A normal turn cannot spend unused repair credit.
+    if check_request(job, purpose):
+        current = limits(job)
+        current["requests"] += 1
+        job["repair_credit"] = job.get("repair_credit", 0) + 1
+    charge(job, "requests")
+    job["main_rounds"] = used + int(purpose == "main")
+    job["request_kind"] = purpose
+    counts = job.setdefault("request_counts", {})
+    counts[purpose] = counts.get(purpose, 0) + 1
 
 
 def extend(job, key=None):
@@ -37,7 +77,13 @@ def extend(job, key=None):
     if key is not None and current[key] is not None:
         # An interrupted composite call needs room for its parent and children.
         # Never silently purchase additional model requests for a tool-limit issue.
-        current[key] += max(8 if key == "calls" else 1, current[key])
+        extra = max(8 if key == "calls" else 1, current[key])
+        current[key] += extra
+        if key == "requests":
+            job["extended_requests"] = job.get("extended_requests", 0) + extra
+        if (key == "rounds" and "requests" not in job["task"].get("budget", {})
+                and current["requests"] is not None and not job.get("legacy_request_limit")):
+            current["requests"] += extra
 
 
 def _revision_limit(count, initial):
@@ -46,7 +92,7 @@ def _revision_limit(count, initial):
 
 
 def accepts_estimate(count, prior, value):
-    if type(value) is not int or not count <= value <= 9999:
+    if type(value) is not int or not max(1, count) <= value <= 9999:
         return False
     # A malformed first response might consume a request without establishing
     # the baseline. Its first valid replacement is not a revision.
@@ -56,78 +102,104 @@ def accepts_estimate(count, prior, value):
 def _pace(window, count):
     """Percentage uses the same inclusive window as strict mode, without rounding at boundaries."""
     if window is None:
-        return None, "unlimited", "未设轮数上限，按现场证据推进。"
+        return None, "unlimited", "No round limit is set. Proceed based on observations."
     remaining = min(window, max(0, window - count + 1))
     bands = (
-        (80, "plan", "正常规划和执行，明确各阶段的可观测结果。"),
-        (50, "reuse", "优先复用仍有效的观测，避免重复采集和计算。"),
-        (30, "act", "减少重复计算，已有大致定位时推进符合约束的操作并复测。"),
-        (10, "unblock", "逐项说明未完成条件和阻塞原因，优先解除关键阻塞。"),
-        (0, "finish", "优先完成剩余关键步骤和验收，无法继续时提出具体人工协助请求。"),
+        (80, "plan", "Plan and execute normally. State the observable result of each stage."),
+        (50, "reuse", "Reuse valid observations and avoid duplicate captures and calculations."),
+        (30, "act", "Once the target is roughly located, act within task constraints and remeasure."),
+        (10, "unblock", "Explain each unmet criterion and its cause. Resolve critical blockers first."),
+        (0, "finish", "Prioritize remaining critical steps and verification. Request specific human help if needed."),
     )
     for threshold, stage, message in bands:
         if remaining * 100 >= threshold * window and (window or not threshold):
             percent = round(remaining * 100 / window, 2) if window else 0
-            return percent, stage, f"含本轮剩余 {percent:g}%。{message}"
+            return percent, stage, f"{percent:g}% remains including this round. {message}"
 
 
 def reasoning(job, *, review_only=False):
-    count = job.get("requests", 0)
+    count = job.get("main_rounds", job.get("requests", 0))
+    kind = job.get("request_kind", "main")
     estimate = job.get("expected_rounds")
     left = max(0, estimate - count) if estimate else None
-    adjustment = _revision_limit(count, estimate)
+    adjustment = _revision_limit(count, estimate) if kind == "main" else 0
     if review_only:
-        instruction = "本轮只对照原始目标与实测证据复核，不修改计划或预计轮数。"
+        instruction = "Review only the original goal and measured evidence. Leave the plan and round estimate unchanged."
+    elif kind == "diagnosis":
+        instruction = "Diagnose the pending feedback only. Keep the plan and estimate unchanged."
+    elif kind != "main":
+        instruction = ("This request does not consume a main round. Keep the round estimate unchanged."
+                       if estimate else "Supply a first valid estimate only if replacing the initial plan.")
     elif estimate is None or count <= 1:
-        instruction = "本轮须给出预计总模型请求轮数 estimated_rounds，含已用轮次。"
+        instruction = "Supply estimated_rounds for total main planning rounds, including rounds already used."
     elif count == 2:
-        instruction = (f"本轮可根据新证据将 estimated_rounds 在 {estimate} 轮基础上增减至多 "
-                       f"{adjustment} 轮。省略或超出范围则保留原估计。")
+        instruction = (f"New evidence may justify changing estimated_rounds from {estimate} by up to "
+                       f"{adjustment} in either direction. Omitted or out-of-range values retain the original estimate.")
     else:
-        instruction = "预计总轮数已冻结，请勿再提交 estimated_rounds。"
+        instruction = "The total round estimate is fixed. Omit estimated_rounds."
     if left == 0:
-        instruction += "已达到预计轮数，优先补齐验收缺口，不能跳过验收或重发动作。"
-    instruction += "全局大纲仅供参考。进展顺利时可沿用，现场与计划不符时须据实调整后续步骤。"
-    budget = limits(job)["requests"]
-    remaining = max(0, budget-count+1) if budget is not None else None
-    # Count the current request in the ten-round window. Only use the
-    # estimate when there is no hard request cap.
+        instruction += " The estimated round count has been reached. Resolve verification gaps without skipping checks or resending actions."
+    instruction += " Use the outline for reference only. Follow it where appropriate and adapt to evidence as conditions change."
+    caps = limits(job)
+    default = caps["requests"]
+    if default is not None:
+        default -= job.get("repair_credit", 0)
+    budget = caps.get("rounds", default)
+    remaining = min(budget, max(0, budget-count+1)) if budget is not None else None
+    # Only main planning rounds advance the ten-round window.
     window = budget if budget is not None else estimate
-    urgent = window is not None and window - count + 1 <= 10
+    urgent = window is not None and window - max(1, count) + 1 <= 10
     percent, pace, reminder = _pace(window, count)
     pending = job.get("pending_criteria", job.get("completion_criteria", []))
     observed = job.get("observed_effects", {})
     blocker = job.get("failure", {}).get("error", "")
     if review_only:
-        reminder = f"含本轮剩余 {percent:g}%。" if percent is not None else ""
+        reminder = f"{percent:g}% remains including this round." if percent is not None else ""
     if observed:
-        reminder += "当前有实测依据的结果：" + "、".join(f"{key}={state}" for key, state in observed.items()) + "。"
+        reminder += " Observations confirm " + ", ".join(f"{key}={state}" for key, state in observed.items()) + "."
     if pending:
-        reminder += "尚待核实：" + "、".join(pending) + "。"
+        reminder += " Still to verify — " + ", ".join(pending) + "."
     if blocker:
-        reminder += f"最近阻塞：{blocker}。"
-    instruction = reminder + "不可降低验收标准或跳过未确认回执。" + instruction
+        reminder += f" The latest blocker was {blocker}."
+    instruction = f"{reminder} Keep verification criteria intact and resolve outstanding receipts. {instruction}"
     if remaining is not None:
-        lead = f"含本轮只剩 {remaining} 轮，请尽快完成任务。" if urgent else f"含本轮还有 {remaining} 轮，请合理安排。"
+        rounds = f"{remaining} round remains" if remaining == 1 else f"{remaining} rounds remain"
+        lead = (f"Only {rounds} including this one. Finish promptly." if urgent
+                else f"{rounds} including this one. Plan accordingly.")
         if review_only:
-            lead = f"含本轮剩余 {remaining} 轮。"
+            lead = f"{rounds} including this one."
+        elif kind != "main":
+            lead = f"Main planning round count remains at {count}. This request does not advance it."
         else:
-            lead += "鼓励按任务约束试探并根据反馈调整，避免反复预演，保留必要验收。"
-        instruction = lead + instruction
-    return dict(round=count, expected_rounds=estimate, rounds_left=left,
+            lead += " Probe within task constraints, adapt to feedback, avoid repeated previews, and retain required verification."
+        instruction = f"{lead} {instruction}"
+    paid = caps["requests"]
+    requests_left = None if paid is None else max(0, paid - job.get("requests", 0))
+    main_left = None if budget is None else max(0, budget - count)
+    effective = [x for x in (main_left, requests_left) if x is not None]
+    if requests_left is not None:
+        instruction = (f"After this request, {requests_left} model requests remain under the current cap "
+                       f"for planning, review, diagnosis and repair combined. Main-round progress follows. {instruction}")
+    return dict(round=count, request_kind=kind, model_requests=job.get("requests", 0),
+                requests_remaining=requests_left, request_counts=dict(job.get("request_counts", {})),
+                effective_main_remaining=min(effective) if effective else None,
+                request_pressure="strict" if requests_left is not None and requests_left < 10 else "normal",
+                main_rounds=count, rounds_limit=budget, expected_rounds=estimate, rounds_left=left,
                 remaining_percent=percent, pace=pace, pending_criteria=pending, observed_effects=observed,
                 blocker=blocker, batch_completed=job.get("position", 0), batch_size=len(job.get("steps", [])),
                 actions_confirmed=job.get("confirmed_actions", 0),
                 captures=job.get("captures", 0), review_only=review_only,
                 estimate_locked=count >= 3 and estimate is not None, estimate_revision_limit=adjustment,
-                remaining_including_current=remaining, remaining_after_current=None if remaining is None else max(0,remaining-1),
+                remaining_including_current=remaining, remaining_after_current=None if budget is None else max(0, budget-count),
                 overrun=max(0, count - estimate) if estimate else 0,
-                requests_limit=budget, round_instruction=instruction,
+                requests_limit=caps["requests"], round_instruction=instruction,
                 severity="strict" if urgent else "normal")
 
 
 def estimate(job, plan):
-    count = job["requests"]
+    if job.get("request_kind", "main") != "main" and job.get("expected_rounds") is not None:
+        return
+    count = job.get("main_rounds", job.get("requests", 0))
     value = plan.get("estimated_rounds")
     if accepts_estimate(count, job.get("expected_rounds"), value):
         job["expected_rounds"] = value
@@ -140,22 +212,12 @@ def stage_of(job, catalog):
     if job["position"] >= len(job["steps"]):
         return "verification"
     name = job["steps"][job["position"]]["tool"]
-    if name.startswith("capture"):
-        return "capture"
-    if name in {"get_gripper", "get_gripper_feedback", "grasp_object", "grip", "set_width",
-                "set_gripper_width", "verify_grasp", "probe_grasp", "check_holding", "pick_object",
-                "probe_lift", "pick_and_place", "place_object"}:
-        return "gripper"
-    if name in {"check_quality", "verify_view", "measure", "inspect", "preview", "measure_region",
-                "measure_assembly", "measure_end_levels", "find_object", "activate_observe", "probe_view", "check_ram_edges", "segment", "depth", "locate", "inspect_region"}:
-        return "vision"
-    if name in {"move_j", "move_l", "move_relative", "rotate_relative", "adjust_view",
-                "acquire_view", "look_at", "plan_nearby", "probe_alignment", "align_objects", "check_motion",
-                "probe_sim", "probe_contact", "reframe_sim"}:
-        return "motion"
-    if name in catalog.definitions:
-        return "compute"
-    return "geometry" if name in catalog.pure else "tool"
+    return tool_stage(catalog, job.get("tool_aliases", {}).get(name, name))
+
+
+def tool_stage(catalog, name):
+    spec = catalog.specs.get(name)
+    return spec.recovery_stage if spec else "tool"
 
 
 def calculation_key(catalog, name, args):

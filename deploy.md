@@ -82,31 +82,29 @@ PY
 ip -details link show type can
 ```
 
-## 4. 启动本地模型服务
+## 4. Configure local vision
 
-在终端一执行。等到显示 `READY` 后保持该终端运行。同一用户在同一项目启动的任务复用已加载的两个模型。重启主机后重新启动服务。
+PiPER `run` and `resume` start a private vision worker by default. SAM3 and LingBot-Depth load in the background while the task starts. The worker stays active while the command waits for input. It exits with the task command. If you previously exported `HARNESS_VISION_SERVICE=required`, restore the default in the same terminal.
 
 ```bash
-cd "$HOME/Fast_Practics_Multi_Agent"
-conda activate Robot_Agent
-./run.sh python -m tools.vision_server
+unset HARNESS_VISION_SERVICE
 ```
+
+Use `./run.sh python -m tools.vision_server --status` only to inspect an independently started shared server. A managed task leaves any such server running. See [vision service modes](docs/learned_vision.md#vision-service-modes) for shared and in-process inference.
 
 ## 5. 启动监控与任务
 
-在终端二执行以下命令，打开 [本机 Dashboard](http://127.0.0.1:8765/)，核对固定、左腕和后腕三路画面。独立预览时关闭其他相机程序。
+For an optional preview, close any other camera applications. Run the command below and open the [local Dashboard](http://127.0.0.1:8765/) to check the fixed and both wrist cameras.
 
 ```bash
 cd "$HOME/Fast_Practics_Multi_Agent"
 conda activate Robot_Agent
-./run.sh python -m tools.vision_server --status
 ./run.sh dashboard --platform piper --cameras
 ```
 
-按 `Ctrl+C` 退出独立预览。在同一终端执行以下命令，让任务只复用本地模型服务。示例只采集和检查深度，不移动机械臂。
+Press Ctrl+C to close the standalone preview. From the project directory, run this inspection task to capture a frame and check depth without moving the arms.
 
 ```bash
-export HARNESS_VISION_SERVICE=required
 ./run.sh run --platform piper --planner local --task inspect --dashboard
 ```
 

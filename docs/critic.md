@@ -4,7 +4,7 @@
 
 执行器把 `SUCCEEDED` 或 `CANCELLED`、最终事件和复盘请求放进同一个 SQLite 事务，使用任务 ID 和结束版本去重。一次人工等待、暂停、恢复、动作对账或 `call` 工具调用均不会触发终态复盘。重新打开同一已结束任务不会重发复盘请求。
 
-本地 C 从本次任务的事件中找出首次偏差、相关工具版本、重复失败、人工介入和验收结果。在线模式下，C 将脱敏后的摘要、事件序号、目标、验收条件和工具版本送给 R，要求解释原因、给出证据、复用建议、收益、风险、回退建议和候选测试。长轨迹保留首尾片段和首次偏差，并注明省略条数。不会附上原始图像。R 的响应只进入复盘和离线验证，不会提交新动作。
+本地 C 从本次任务的事件中找出首次偏差、相关工具版本、重复失败、人工介入和验收结果。在线模式下，C 将脱敏后的摘要、事件序号、目标、验收条件和工具版本送给 R，要求解释原因、给出证据、复用建议、收益、风险、回退建议和候选测试。长轨迹保留首尾片段、首次偏差以及中间的故障、底层工具、回执、恢复决策和已匹配的人工建议，并注明省略条数。不会附上原始图像。R 的响应只进入复盘和离线验证，不会提交新动作。
 
 - `--planner local` 只做本地复盘。离线结果为 `LOCAL`，不会在下次联机时自动上传。
 - 命令行的 `--planner auto`（默认）与 `--planner model` 都配置在线复盘，在额度允许时，前台只执行本地步骤也可能触发在线复盘。常规 `JsonModel` 和文件数据库使用独立进程，调用端可直接返回。Python 可通过 `ToolSession(..., review_model=callable)` 注入独立模型。内存台账和注入的普通函数在结果提交后同步处理。
@@ -55,15 +55,17 @@ from harness import critic
 
 log = Journal()
 try:
-    events = log.events("替换为实际任务 ID")
+    events = log.events("替换为实际任务 ID", with_seq=True)
 finally:
     log.close()
 
 report = critic.analyze(events)
-print(report["first_deviation"], report["advice"], report["metrics"])
+print(report["first_deviation"], report["final_blocker"], report["metrics"])
 ```
 
 - `first_deviation` 返回首个可定位的异常事件下标、工具名和原因。一次失败后成功换相机，仍会保留最初的异常。
+- `failure_chain` 按事件顺序保留故障和处理经过。旧版没有记录底层工具时，复盘会对照同一错误的嵌套调用及回执路径。每条记录都带任务内下标，使用 `with_seq=True` 时还带全局事件号。取消任务会保留最近记录的技术阻塞点 `final_blocker`，成功时该字段为空。
+- `metrics.upstream_refreshes` 包括新版 `fact_refresh` 和旧版 `refresh_input`。`recoveries` 仅统计本地恢复和模型恢复。查看 `plan_revisions`、`human_requests` 和 `human_interventions` 可以分别获取计划修订、人工请求和匹配答复的次数。`request_counts` 按用途统计模型请求，旧记录缺失用途时标为 `unclassified`。
 - `depth_issue_events` 按相机统计深度相关异常事件。一个异常可能同时产生测量、验收和恢复事件。实际采集次数见 `metrics.captures`。
 - `tool_versions` 统计每个工具版本的调用次数。`advice` 给出后续任务可参考的建议。观察到区域测量时，`proposal` 会包含将测量和质量检查串联的模板。它不继承原任务的机位、颜色或验收值。
 - 候选 `inspect_color_depth` 接收 `camera`、`selector`、`criteria`，输出 `measurement` 和 `quality`。调用方以实际观测和任务验收规则判断结果。分析器目前只提议这一类组合，未识别的故障会提供定位线索。

@@ -56,7 +56,7 @@ def _recent(db, job_id):
 def _summary(db, job_id, cell):
     row = db.execute("SELECT document,signal FROM jobs WHERE id=? AND cell=?", (job_id, cell)).fetchone()
     if row is None:
-        raise KeyError("工位下没有该任务")
+        raise KeyError("No such task at this workcell")
     job = json.loads(row[0])
     events, actions = _recent(db, job_id)
     progress = reasoning(job)
@@ -65,17 +65,18 @@ def _summary(db, job_id, cell):
     pending = job.get("pending_criteria")
     criteria = [goal, *job.get("completion_criteria", [])]
     fields = ("id", "version", "status", "reason", "position", "planning", "captures", "replans",
-              "expected_rounds", "question", "human_budget_blocked", "planner_mode", "failure",
+              "expected_rounds", "main_rounds", "request_counts", "last_motion_preview",
+              "last_dispatch", "last_controller_wait", "question", "human_budget_blocked", "planner_mode", "failure",
               "probe_guidance", "pose_attempts", "observed_effects", "last_motion_check")
     summary = {key: _brief(job[key]) for key in fields if key in job}
     last = next((e for e in events if e["kind"] in ("reasoning_request", "reasoning_estimate")), {})
-    summary.update(goal=goal, signal=row[1], events=events, actions=actions, advice_pending=bool(job.get("advice")),
+    summary.update(goal=goal, rounds_limit=progress["rounds_limit"], signal=row[1], events=events, actions=actions, advice_pending=bool(job.get("advice")),
                    outline=job.get("outline") or job.get("reference_outline", []),
                    reference=job.get("reference_outline", []),
                    steps=[{"name": s["tool"], "label": s.get("as"), "args": _brief(s.get("args", {}))}
                           for s in steps],
                    criteria=criteria, pending=criteria if pending is None else pending,
-                   budgets={k: {"used": job.get(k, 0), "limit": v} for k, v in limits(job).items()},
+                   budgets={k: {"used": job.get("main_rounds" if k == "rounds" else k, 0), "limit": v} for k, v in limits(job).items()},
                    severity=progress["severity"], pace=progress["pace"], reminder=last.get("round_instruction", ""),
                    remaining_percent=progress["remaining_percent"])
     return summary
@@ -114,7 +115,7 @@ class Dashboard:
     def __init__(self, journal, cell, port, *, session=None, cameras=False):
         path = journal.db.execute("PRAGMA database_list").fetchone()[2]
         if not path:
-            raise ValueError("Dashboard 需要文件数据库")
+            raise ValueError("The dashboard requires a file-backed database.")
         self.path = Path(path)
         self.cell = cell
         self.session = session
@@ -199,7 +200,7 @@ class Dashboard:
                                  "('PENDING','IN_FLIGHT','UNKNOWN')", (cell,)).fetchone()[0]
         devices = self.cell.config["devices"]
         cameras = self.preview.status() if self.preview else [
-            dict(id=d["id"], state="off", error="未开启实时预览") for d in devices if d["kind"] == "camera"]
+            dict(id=d["id"], state="off", error="Live preview is off.") for d in devices if d["kind"] == "camera"]
         arms = [_telemetry(self.cell.backend, d["id"]) for d in devices if d["kind"] == "arm"]
         return dict(cell=cell, instance=self.instance, platform=self.cell.config["platform"], jobs=jobs, active_id=active,
                     task=job, cameras=cameras, arms=arms, locked=locked, outstanding=pending,
@@ -211,11 +212,11 @@ class Dashboard:
     def control(self, data):
         """Only operate the attached job. No steps, verification edits, unlocks or device calls."""
         if not isinstance(data, dict):
-            raise ValueError("请求格式错误")
+            raise ValueError("Malformed request.")
         job_id = data.get("job")
         with self.control_lock:
             if not (self.session and job_id and job_id == self.session.active_job_id and not self.finished):
-                raise ValueError("只能操作当前执行终端绑定的任务")
+                raise ValueError("You can control only the task linked to this terminal.")
             with closing(Journal(self.path)) as log:
                 # Advice performs its own versioned transaction. Signals must
                 # lock the version check and write together, too.
@@ -225,24 +226,24 @@ class Dashboard:
                 status, signal, op = job["status"], job["signal"], data.get("action")
                 if (job["cell"] != self.cell.id or data.get("version") != job["version"]
                         or status in TERMINAL or signal == "cancel"):
-                    raise ValueError("任务状态已更新，请刷新后重试")
+                    raise ValueError("Task status changed. Refresh and try again.")
                 if op == "advise" and not signal:
                     text = data.get("text")
                     if (not isinstance(text, str) or not 0 < len(text.strip()) <= 2000
                             or (text.strip().startswith("/") and text.strip() not in ("/retry", "/extend"))):
-                        raise ValueError("请输入建议、/retry 或 /extend")
+                        raise ValueError("Enter a suggestion, /retry or /extend.")
                     if not data.get("question") or not log.advise(job_id, job["version"], data["question"], text.strip()):
-                        raise ValueError("问题已变化、已回复或需要追加额度")
+                        raise ValueError("The question changed, already has a reply, or needs a budget extension.")
                     return
                 if op == "resume" and self.paused.is_set() and status == "PAUSED" and signal == "pause":
                     if log.motion_lock(self.cell.id) or log.outstanding(self.cell.id):
-                        raise ValueError("有锁停或未决回执，请先在终端核实")
+                        raise ValueError("The workcell is locked or has a pending action receipt. Check the terminal first.")
                     if self.wake.is_set():
-                        raise ValueError("继续请求已提交")
+                        raise ValueError("Resume already requested.")
                     self.wake.set()
                     return
                 if op not in ("pause", "cancel") or (op == "pause" and (signal or status == "PAUSED")):
-                    raise ValueError("当前状态不能执行该操作")
+                    raise ValueError("This action is unavailable in the current state.")
                 if op == "pause":
                     self.pause_requested = True
                 log.signal(job_id, op)
@@ -280,7 +281,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if not self._local():
-            return self._json(403, {"error": "仅允许本机访问"})
+            return self._json(403, {"error": "Local access only."})
         ui = self.server.ui
         route = urlsplit(self.path)
         try:
@@ -306,25 +307,25 @@ class _Handler(BaseHTTPRequestHandler):
         except KeyError:
             pass
         except sqlite3.Error:
-            return self._json(503, {"error": "任务记录暂时不可用"})
-        self._json(404, {"error": "未找到请求的资源"})
+            return self._json(503, {"error": "Task history is temporarily unavailable."})
+        self._json(404, {"error": "Resource not found."})
 
     def do_POST(self):
         ui = self.server.ui
         if (not self._local() or self.path != "/api/control" or self.headers.get("Origin") != ui.url
                 or self.headers.get("Content-Type") != "application/json"
                 or self.headers.get("X-FPMA-Token") != ui.token):
-            return self._json(403, {"error": "操作来源不符，请重新打开页面"})
+            return self._json(403, {"error": "The request origin does not match. Reopen this page."})
         try:
             size = int(self.headers.get("Content-Length", "0"))
             if not 1 <= size <= 12288:
-                raise ValueError("请求长度错误")
+                raise ValueError("Invalid request length.")
             self.connection.settimeout(3)
             ui.control(json.loads(self.rfile.read(size)))
         except (ValueError, KeyError, OSError) as exc:
             return self._json(409, {"error": str(exc)})
         except sqlite3.Error:
-            return self._json(503, {"error": "任务记录暂时不可用"})
+            return self._json(503, {"error": "Task history is temporarily unavailable."})
         self._json(200, {"ok": True})
 
 

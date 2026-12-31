@@ -7,7 +7,7 @@ from unittest import TestCase
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
-from harness.planning import JsonModel
+from harness.planning import JsonModel, english_prompt
 
 
 class ModelConfig(TestCase):
@@ -30,6 +30,19 @@ class ModelConfig(TestCase):
     def request(self, model):
         self.assertEqual(model("Return JSON", {}), {"steps": []})
         return self.send.call_args.args[0]
+
+    def test_transport_sets_language_once_without_rewriting_history_or_calling_again(self):
+        model = JsonModel(api_key="dummy-key")
+        context = {"history": {"advice": "Mesurer le cylindre", "target_id": "AX_07"}}
+        for prompt in ("Diagnose the pending action.", english_prompt("Review the goal.")):
+            self.send.reset_mock()
+            model(prompt, context)
+            self.send.assert_called_once()
+            system, user = json.loads(self.send.call_args.args[0].data)["messages"]
+            self.assertEqual(system["role"], "system")
+            self.assertEqual(system["content"].count("English only"), 1)
+            self.assertIn(prompt, system["content"])
+            self.assertEqual(json.loads(user["content"]), context)
 
     def test_default_reads_file_only_at_call_time(self):
         model = JsonModel()
@@ -98,7 +111,7 @@ class ModelConfig(TestCase):
         self.assertEqual(model.api_key, "private-file-value")
         with patch("harness.diagnostics.urlopen") as send:
             send.return_value.__enter__.return_value.read.return_value = json.dumps({"id":model.model}).encode()
-            self.assertEqual(model_access(model), "可访问")
+            self.assertEqual(model_access(model), "accessible")
             req = send.call_args.args[0]
             self.assertIsNone(req.data)
             self.assertEqual(req.get_method(), "GET")

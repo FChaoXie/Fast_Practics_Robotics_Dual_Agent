@@ -133,9 +133,8 @@ class CloudGeometryTests(TestCase):
         self.addCleanup(log.close)
         with Workcell(*read_cell("sim")) as cell:
             session = ToolSession(cell, journal=log)
-            pc.register(session.catalog)
             result = session.run_task({
-                "goal": "从红色目标点云估计平面",
+                "goal": "Fit a plane to the red target point cloud.",
                 "steps": [
                     {"tool": "capture", "as": "frame"},
                     {"tool": "color_mask", "args": {"image": "$frame.rgb", "lower": [150, 0, 0],

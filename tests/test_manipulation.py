@@ -24,6 +24,8 @@ class StreamingBench(Bench):
             return dict(arm_status=0, ctrl_mode=1, motion_status=0, faults=[], sdk_timestamp=time())
         if operation == "get_arm_drives":
             return dict(enabled=[True]*6, faults=[], sdk_timestamp=time())
+        if operation == "get_joints":
+            return dict(q_rad=[0.]*6, sdk_timestamp=time())
         if operation == "get_joint_velocities":
             return dict(qd_rad_s=[0.]*6, sdk_timestamp=time())
         if operation == "capture":
@@ -329,6 +331,8 @@ class ManipulationTests(TestCase):
     def test_alignment_remeasures(self):
         self.device.attached = True
         self.device.tcp[2, 3] = .4
+        # A pre-attached fixture must be declared by the workcell.
+        self.cell.inventory.devices["left"]["rigid_markers"] = [RED]
         out = self.session.run_task(dict(goal="align", steps=[dict(tool="align_objects",
             args=dict(target=RED, destination=self.dest, tolerance_m=.001))],
             verification=dict(id="aligned")))

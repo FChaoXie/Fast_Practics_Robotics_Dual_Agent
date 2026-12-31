@@ -1,5 +1,5 @@
 {
-  "goal":"开度命令完成后独立读取夹爪反馈",
+  "goal":"Read gripper feedback independently after the width command completes.",
   "steps":[
     {"tool":"set_gripper_width","as":"command","roles":{"hand":{"kind":"arm","gripper":true}},
      "args":{"arm":"$roles.hand","width_m":0.018}},

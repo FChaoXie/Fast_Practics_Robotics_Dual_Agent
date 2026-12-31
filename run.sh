@@ -6,6 +6,8 @@ robot_packages="$PWD/.vendor/robot_agent"
 if [[ -z "${HARNESS_PYTHON:-}" ]]; then
     if [[ -x "$robot_python" && -d "$robot_packages/numpy" ]]; then
         HARNESS_PYTHON="$robot_python"
+    elif [[ -x "$HOME/miniconda3/envs/Robot_Agent/bin/python" ]]; then
+        HARNESS_PYTHON="$HOME/miniconda3/envs/Robot_Agent/bin/python"
     elif [[ -x "$HOME/anaconda3/envs/lerobot/bin/python" ]]; then
         HARNESS_PYTHON="$HOME/anaconda3/envs/lerobot/bin/python"
     else

@@ -7,18 +7,10 @@ import re
 from .catalog import substitute
 from .completion import requires_action
 from .journal import compact
+from .observations import references
 
-PROBES = ("probe_view", "probe_alignment", "probe_grasp", "probe_lift")
-# Count the estimate, not capture, segmentation, depth refinement or cloud construction.
-# E.g. capture -> segment -> cloud -> estimate_obb is one localization attempt.
-ESTIMATES = {"find_object", "locate", "measure", "measure_region", "measure_color_region_v1",
-             "inspect", "inspect_region", "measure_assembly", "check_ram_edges", "measure_end_levels",
-             "fit_line", "fit_plane", "fit_circle", "estimate_obb", "cloud_stats", "depth_stats",
-             "triangulate", "to_world", "deproject"}
-COMPUTE = {"preview", "preview_view", "preview_motion", "plan_nearby", "check_motion",
-           "evaluate_view", "compare_views", "solve_fk", "solve_ik", "robot_fk", "robot_ik",
-           "propose_view", "relative_pose", "check_quality", "verify_view",
-           "check_joint_limits", "check_trajectory", "check_inter_arm_collision"}
+from .tool_contracts import ESTIMATES, PROBES, COMPUTE, CANONICAL
+
 VOLATILE = {"color_device_frame_id", "depth_device_frame_id", "keyframe_path",
             "color_device_time_s", "depth_device_time_s", "time_s", "time", "sdk_timestamp",
             "frame_id", "observation_id", "evaluations", "elapsed_ms", "stamp", "sync_id",
@@ -57,6 +49,26 @@ def _scene(job, step):
     return digest([job["task"].get("scene"), step.get("scene"), _target(step), sensor])
 
 
+def _purpose(job, step):
+    """A centroid, orientation and fitted line can all concern one physical object."""
+    args = step.get("args", {})
+    versions = job.get("fact_versions", {})
+    # An exposure ID is not a new measurement question. Preserve versions for
+    # non-camera inputs (e.g. a new CAD model or a corrected point set).
+    inputs = {}
+    for key in references(args):
+        node = job.get("fact_nodes", {}).get(key, {})
+        if node.get("frames"):
+            source = job.get("sources", {}).get(key, {}).get("step", {})
+            value = job.get("facts", {}).get(key)
+            camera = value.get("camera") if isinstance(value, dict) else None
+            inputs[key] = (camera, source.get("args", {}).get("camera"), node.get("scope"))
+        elif key in versions:
+            inputs[key] = versions[key]
+    method = CANONICAL.get(step["tool"], step["tool"])
+    return digest([method, step.get("roles"), args, inputs, step.get("evidence_needed")])
+
+
 def _located(value):
     m = compact(value)
     if isinstance(m, list):
@@ -89,10 +101,11 @@ def observe(job, step, value, error, *, writes=False, epoch=None):
     if name in ESTIMATES:
         scene = _scene(job, step)
         prior = job.get("pose_attempts", {})
-        same = scene == prior.get("scene") and epoch == prior.get("epoch")
+        purpose = _purpose(job, step)
+        same = scene == prior.get("scene") and epoch == prior.get("epoch") and purpose == prior.get("purpose")
         count = prior["count"] + 1 if same else 1
         job.pop("probe_guidance", None)
-        state = dict(count=count, scene=scene, method=name, epoch=epoch, target=compact(_target(step)),
+        state = dict(count=count, scene=scene, purpose=purpose, method=name, epoch=epoch, target=compact(_target(step)),
                      target_id=step.get("target_id"), located=_located(value), gap=bool(error))
         job["pose_attempts"] = job["stagnation"] = state
         return
@@ -122,6 +135,7 @@ def needs_revision(job, step, session):
     state = job.get("pose_attempts", {})
     if (job.get("plan_source") != "model" or job.get("quality_hold") or step["tool"] not in ESTIMATES
             or state.get("count", 0) < 2 or not state.get("located")
+            or state.get("purpose") != _purpose(job, step)
             or state["scene"] != _scene(job, step) or not job.get("probe_guidance")):
         return False
     # A specific missing observation can justify additional measurement.
@@ -138,7 +152,7 @@ def needs_revision(job, step, session):
     return any(n in session.catalog.specs and session.resolve(n)["writes"] for n in names)
 
 
-def _eligible(session, job, state, probe):
+def eligible(session, job, state, probe):
     name = probe.get("tool")
     if name not in PROBES or probe.get("eligible", True) is not True:
         return False
@@ -154,8 +168,8 @@ def _eligible(session, job, state, probe):
             inv = session.cell.inventory
             if not session.resolve(name)["bound"]:
                 return False
-            roles = inv.bind(probe.get("roles", {}))
-            args = substitute(args, {**session.memory, **job["facts"], "roles": roles, "task": job["task"]})
+            roles = inv.resolve_roles(probe.get("roles"))
+            args = substitute(args, {**job["facts"], "roles": roles, "task": job["task"]})
             if args.get("camera"):
                 camera = inv.choose("camera", args["camera"])
                 if camera not in inv.candidates("camera"):
@@ -212,26 +226,29 @@ def schedule(job, step, index, *, retry=False, session=None, before_repeat=False
         if isinstance(reason, str) and reason.strip():
             return
         name = upcoming["tool"]
+        if name in ESTIMATES and (state.get("purpose") != _purpose(job, upcoming)
+                                  or state.get("scene") != _scene(job, upcoming)):
+            return
         if name in (*PROBES, "check_quality", "verify_view") or (
                 session and name in session.catalog.specs and session.resolve(name)["writes"]):
             return  # The next planned step already acts. Never displace a stop.
     blocked = session and (session.log.outstanding(session.cell.id) or session.log.motion_lock(session.cell.id))
     if blocked:
-        instruction = "先核对未决回执或锁停状态，禁止派发新动作。"
+        instruction = "Resolve the pending receipt or motion lock before issuing another command."
     elif state.get("located") is False:
-        instruction = "尚无可靠目标位置，先补充视图、目标身份与深度证据。"
+        instruction = "The target position is uncertain. Obtain a better view, confirm the target identity and check its depth."
     elif job.get("quality_hold"):
-        instruction = "只可提出受约束的 probe_view 候选，再按原条件复测。"
+        instruction = "Propose only a constrained probe_view candidate, then repeat the measurement under the original criteria."
     else:
-        instruction = ("已有两次计算，请提出受约束的换视、接近、试夹或纠偏及复测，避免重复计算。"
-                       "试提需同臂同目标的试夹基线，插入前须确认方向。")
+        instruction = ("After two estimates, propose a constrained view change, approach, test grasp or correction, then remeasure. "
+                       "A test lift needs a grasp baseline for the same arm and target. Confirm the orientation before insertion.")
     job["probe_guidance"] = dict(count=state["count"], target=state.get("target"), method=state.get("method"),
                                  located=state.get("located"), instruction=instruction)
     options = step.get("probes") or job.get("probes") or job["task"].get("probes", [])
     if blocked or not isinstance(options, list):
         return
     for probe in options:
-        if not isinstance(probe, dict) or not _eligible(session, job, state, probe):
+        if not isinstance(probe, dict) or not eligible(session, job, state, probe):
             continue
         key = digest([state["scene"], probe["tool"], probe.get("args"), probe.get("roles")])
         tried = job.setdefault("attempted_probes", [])

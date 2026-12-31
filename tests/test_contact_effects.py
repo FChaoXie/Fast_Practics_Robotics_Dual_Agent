@@ -90,7 +90,7 @@ class ContactEffects(TestCase):
         self.assertEqual(report["missing_effects"], [])
 
     def test_legacy_required_effect_is_simulation_only(self):
-        task = dict(goal="旧仿真探触", required_effects=["probe_sim"],
+        task = dict(goal="Probe contact in legacy simulation.", required_effects=["probe_sim"],
                     inputs={"probe_sim": dict(self.probe, contact="reader")},
                     verification=dict(id="equals", value="$step1.release_observed", target=True))
         self.assertEqual([s.name for s in self.session.catalog.search(effect="probe_sim")], ["probe_sim"])
@@ -122,7 +122,7 @@ class ContactEffects(TestCase):
         self.assertFalse(self.driver.commands)
 
     def test_local_effect_uses_real_provider_and_records_both_receipts(self):
-        result = self.session.run_task(dict(goal="测试接触释放", required_effects=["contact_probe"],
+        result = self.session.run_task(dict(goal="Check contact release.", required_effects=["contact_probe"],
                                             args=self.probe, verification=dict(
                                                 id="equals", value="$step1.release_observed", target=True)))
         self.assertEqual(result.status, "SUCCEEDED", result.reason)

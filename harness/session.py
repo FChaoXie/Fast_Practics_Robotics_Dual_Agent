@@ -5,17 +5,25 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from uuid import uuid4
 
+import numpy as np
+
+from .advice import active_advice
 from .catalog import substitute
 from .cell import ROOT
+from .compat_tools import image_upload_allowed
 from .execution import Invocation
-from . import completion, exploration
-from .observations import references, transient
-from .journal import Journal, MotionLocked, Unresolved, compact
-from .planning import InvalidPlan, JsonModel, LocalPlanner, ModelPlanner
-from .progress import BudgetSpent, charge, estimate, limits, reasoning, stage_of
-from .recovery import alternatives, common_prefix, has_dispatch, keep_quality_check, path_of
+from . import completion, exploration, planning_context, recovery
+from .fact_store import FactStore, bind_plan
+from .observations import current
+from .journal import ActionInterrupted, Journal, MotionLocked, Unresolved, compact
+from .planning import ImagePayloadTooLarge, InvalidPlan, JsonModel, LocalPlanner, ModelPlanner
+from .progress import BudgetSpent, charge, charge_request, estimate, limits, reasoning
+from .recovery import common_prefix, has_dispatch, keep_quality_check, path_of, read_options, tool_request
 from .tools import build_catalog
 from .verification import TaskResult, gaps_of, proposed_rule, verify
+
+
+_NEXT_BATCH = object()
 
 
 @dataclass
@@ -34,6 +42,8 @@ class TaskRequest:
     inputs: dict = field(default_factory=dict)
     provider_inputs: dict = field(default_factory=dict)
     completion_criteria: list = field(default_factory=list)
+    intent: str = ""
+    search_vocabulary: dict = field(default_factory=dict)
 
 
 class ToolSession:
@@ -50,26 +60,37 @@ class ToolSession:
             self.review_model = planner.model
         self.verifiers = verifiers or {}
         self.library = library or ROOT / "runs" / "library"
+        self._fact_cache = {}
         self.pending_images = {}
+        self.search_failures = {}
+        self.retry_frames = {}
         self.memory = {}
         self.active_job_id = None
 
     def create_skill(self, **definition):
         return self.catalog.skill({"version": "1.0.0", **definition})
 
-    def search(self, query="", *, resolve=False):
+    def search(self, query="", *, resolve=False, category=None):
         describe = self.resolve if resolve else self.catalog.describe
-        return [describe(s.name) for s in self.catalog.search(query)]
+        return [describe(s.name) for s in self.catalog.search(query, category=category)]
 
     def resolve(self, name):
         return self.catalog.resolve(name, self.cell.inventory, backend=self.cell.backend)
 
     def _create(self, task):
+        self.memory.clear()
+        self.last_action_id = self.log.latest_action(self.cell.id) or ""
         job = dict(id=uuid4().hex, cell=self.cell.id, task=compact(task),
+                   execution_profile=self.cell.execution_profile(),
+                   camera_ids=self.cell.inventory.candidates("camera"),
                    planner_mode=self.planner_mode, status="RUNNING", version=0, steps=[], outline=[], position=0,
                    facts={}, sources={}, evidence={}, captures=0, replans=0,
                    definitions=deepcopy(self.catalog.definitions),
                    manifest={s.name: s.version for s in self.catalog.search()})
+        if job["task"].get("intent") not in (None, "", "observe", "action", "transfer", "assembly"):
+            raise ValueError("Unknown task intent")
+        job["search_vocabulary"] = {**self.cell.config.get("search_vocabulary", {}),
+                                    **job["task"].get("search_vocabulary", {})}
         if job["task"].get("completion_criteria"):
             completion.set_criteria(job, job["task"]["completion_criteria"])
         self.log.create(job)
@@ -83,6 +104,9 @@ class ToolSession:
         job = self._create({"goal": name})
         try:
             value = Invocation(self, job, "direct").invoke(name, args)
+        except ActionInterrupted as exc:
+            self._finish(job, "WAITING_INPUT", str(exc))
+            raise
         except Unresolved as exc:
             self._finish(job, "RECONCILE", str(exc))
             raise
@@ -116,8 +140,15 @@ class ToolSession:
             return self._finish(job, "CANCELLED", "cancel")
         if job["status"] in ("SUCCEEDED", "CANCELLED", "RETURNED"):
             return self._result(job)
-        if job.get("last_action_id"):
-            self.last_action_id = job["last_action_id"]
+        # Never snapshot the newly selected backend into an incompatible job.
+        if job.get("execution_profile") != self.cell.execution_profile():
+            pending = self.log.outstanding(self.cell.id, job_id)
+            status = "RECONCILE" if pending else "WAITING_INPUT"
+            return self._result(dict(job, status=status, reason=(
+                "execution_profile_changed: resume with the original workcell configuration. "
+                "For a new binding or legacy checkpoint, reconcile receipts and start a fresh plan.")))
+        self.memory.clear()
+        self.last_action_id = self.log.latest_action(self.cell.id) or ""
         if "backend_state" in job:
             self.cell.backend.restore(job["backend_state"])
         self.log.signal(job_id, "")
@@ -138,27 +169,135 @@ class ToolSession:
         finally:
             self.catalog = original
 
-    def _plan(self, job, reason="", *, planner=None, managed=False, review_only=False):
+    def _attach_search_failure(self, job, history):
+        """Attach the last failed task frame to recovery, without creating an R turn."""
+        frame = self.search_failures.get(job["id"])
+        if not frame or not job.get("failure"):
+            return
+        info = {k: frame[k] for k in ("camera", "frame_id", "target", "gaps")}
+        history["sam3_failure_image"] = info
+        if not history["image_upload_allowed"] or "rgb" not in frame:
+            history["images_withheld"] = True
+            info.update(status="withheld")
+            return
+        images = history.get("images", [])
+        for item in images:
+            if np.array_equal(item["rgb"], frame["rgb"]):
+                info.update(status="attached", id=item["id"])
+                return
+        history["images"] = [*images, frame]
+        info.update(status="attached", id=frame["id"])
+
+    def _prepare_image_delivery(self, job, history):
+        """Apply a smaller batch only after a provider has explicitly rejected this payload."""
+        images = history.get("images", ())
+        if not images:
+            job.pop("image_delivery", None)
+            return
+        state = job.get("image_delivery")
+        if not state:
+            return
+        limit = state.get("batch_size", len(images))
+        remaining = max(0, len(images) - limit)
+        if remaining:
+            # An RGB recovery handle belongs to the request that can actually issue a plan.
+            info = history.get("sam3_failure_image", {})
+            if info.get("status") == "attached":
+                images = sorted(images, key=lambda item: item["id"] == info["id"])
+                info.update(status="pending")
+            history["images"] = images[:limit]
+        history["image_batch"] = dict(partial=bool(remaining), remaining=remaining,
+                                      compression=state["compression"],
+                                      summaries=deepcopy(state.get("summaries", [])))
+
+    def _reduce_image_delivery(self, job, history, exc):
+        """Retry only an explicitly rejected request, without changing the local pixel grid."""
+        count = len(history.get("images", ()))
+        if not count:
+            return False
+        state = job.setdefault("image_delivery", {"compression": "png"})
+        if getattr(exc, "count_limit", False):
+            maximum = getattr(exc, "max_images", None)
+            if count == 1 or maximum == 0:
+                return False
+            state["batch_size"] = maximum if maximum and maximum < count else (count + 1) // 2
+        elif count > 1 and state["compression"] != "png":
+            state["batch_size"] = (count + 1) // 2
+        elif state["compression"] == "png":
+            state["compression"] = "jpeg-high"
+        elif state["compression"] == "jpeg-high":
+            state["compression"] = "jpeg-medium"
+        else:
+            return False
+        self.log.event(job["id"], "image_delivery_retry", rejected=count,
+                       batch_size=state.get("batch_size", count), compression=state["compression"])
+        return True
+
+    def _finish_image_delivery(self, job, history, plan):
+        """A partial response is descriptive only. Keep remaining pixels for the next request."""
+        if "images" not in history:
+            return False
+        if not history.get("image_batch", {}).get("partial"):
+            self.pending_images.pop(job["id"], None)
+            job.pop("image_delivery", None)
+            return False
+        ids = history["attached_image_ids"]
+        pending = self.pending_images.get(job["id"], ())
+        job["image_delivery"].setdefault("summaries", []).append(
+            dict(image_ids=list(ids), summary=plan["image_summary"]))
+        self.pending_images[job["id"]] = [item for item in pending if item["id"] not in ids]
+        self.log.event(job["id"], "image_batch_reviewed", image_ids=ids,
+                       remaining=history["image_batch"]["remaining"])
+        return True
+
+    def _plan(self, job, reason="", *, planner=None, managed=False, review_only=False, purpose="main"):
+        if job.get("image_delivery"):
+            purpose = "repair"
+        elif review_only:
+            purpose = "review"
+        while True:
+            result = self._plan_batch(job, reason, planner, managed, review_only, purpose)
+            if result is not _NEXT_BATCH:
+                return result
+            signal = self.log.load(job["id"])["signal"]
+            if signal:
+                return self._finish(job, "CANCELLED" if signal == "cancel" else "PAUSED", signal)
+            purpose = "repair"
+
+    def _plan_batch(self, job, reason, planner, managed, review_only, purpose):
         planner = planner or self.planner
         actions = self.log.actions(job["id"])
         job["confirmed_actions"] = completion.confirmed(actions)
         done = job["steps"][:job["position"]]
         history = dict(facts=deepcopy(job["facts"]), previous=deepcopy(job["outline"]), reason=reason,
                        reference_outline=deepcopy(job.get("reference_outline", [])),
-                       advice=job.get("advice"), actions=actions, completed=done,
+                       advice=job.get("advice"), human_advice=active_advice(job),
+                       roles=self.cell.inventory.resolve_roles(),
+                       image_upload_allowed=image_upload_allowed(job, self.cell),
+                       actions=actions, completed=done,
                        failure=job.get("failure"), remaining=job["steps"][job["position"]:])
+        if job.get("images_withheld"):
+            history["images_withheld"] = True
         if self.pending_images.get(job["id"]) and isinstance(planner, ModelPlanner):
-            constraints = job["task"].get("constraints", {})
-            if constraints.get("allow_image_upload", self.cell.config["platform"] != "piper"):
+            if history["image_upload_allowed"]:
                 history["images"] = self.pending_images[job["id"]]
             else:
                 self.pending_images.pop(job["id"], None)
                 history["images_withheld"] = True
+        if isinstance(planner, ModelPlanner) and not review_only:
+            self._attach_search_failure(job, history)
+            if job.get("search_recovery"):
+                history["search_recovery"] = deepcopy(job["search_recovery"])
+            if job.get("failure", {}).get("tool_request"):
+                history["tool_request"] = deepcopy(job["failure"]["tool_request"])
+        if isinstance(planner, ModelPlanner):
+            self._prepare_image_delivery(job, history)
+        history["attached_image_ids"] = [item["id"] for item in history.get("images", ())]
         job["planning"] = ("local" if isinstance(planner, LocalPlanner) else
                            "operator" if getattr(planner, "operator", False) is True else "model")
         if job["planning"] == "model":
             try:
-                charge(job, "requests")
+                charge_request(job, purpose)
             except BudgetSpent:
                 if job.get("advice"):
                     job["pending_advice"] = job.pop("advice")
@@ -168,10 +307,13 @@ class ToolSession:
             history["completion"] = dict(criteria=completion.criteria(job), review_only=review_only,
                                          evidence=sources, unimplemented=job.get("missing_verifiers", []))
             history.update(progress=reasoning(job, review_only=review_only), repairs=deepcopy(job.get("repairs", {})))
-            history["budget"] = {k: {"used": job.get(k, 0), "limit": v}
+            history["budget"] = {k: {"used": job.get("main_rounds" if k == "rounds" else k, 0), "limit": v}
                                  for k, v in limits(job).items()}
-            self.log.event(job["id"], "reasoning_request", **history["progress"])
-        job.pop("advice", None)
+            self.log.event(job["id"], "reasoning_request", **history["progress"],
+                           advice_ids=[row["id"] for row in history["human_advice"]],
+                           attached_image_ids=history["attached_image_ids"],
+                           sam3_failure_image=history.get("sam3_failure_image"),
+                           image_upload_allowed=history["image_upload_allowed"])
         if job["planning"] == "model":
             self._checkpoint(job)
         specs = self.search(resolve=job["planning"] == "model" or bool(job["task"].get("required_effects")))
@@ -179,20 +321,40 @@ class ToolSession:
             history["probes_tried"] = len(job.get("attempted_probes", ()))
             history["stagnation"] = job.get("stagnation")
             history["probe_guidance"] = deepcopy(job.get("probe_guidance"))
-            history["last_motion_check"] = deepcopy(job.get("last_motion_check"))
+            for field in ("last_motion_check", "last_motion_preview", "last_dispatch", "last_controller_wait"):
+                history[field] = deepcopy(job.get(field))
             history["verification_required"] = not bool(job["task"].get("verification"))
-        plan = planner.plan(deepcopy(job["task"]), specs, self.cell.inventory, history)
-        if "images" in history:
-            self.pending_images.pop(job["id"], None)
+            presented = planning_context.project(job, history)
+        try:
+            plan = planner.plan(deepcopy(job["task"]), specs, self.cell.inventory, history)
+        except ImagePayloadTooLarge as exc:
+            retries = job.get("image_delivery", {}).get("retries", 0)
+            budget = job["task"].get("budget", {})
+            cap = min(5, budget.get("tool", 5), budget.get("max_recoveries", 5),
+                      budget.get("recovery_limits", {}).get("tool", 5))
+            if retries < cap and self._reduce_image_delivery(job, history, exc):
+                job["image_delivery"]["retries"] = retries + 1
+                return _NEXT_BATCH
+            job.pop("planning", None)
+            return self._finish(job, "WAITING_INPUT", f"Image delivery failed. Review provider limits. {exc}")
+        if self._finish_image_delivery(job, history, plan):
+            return _NEXT_BATCH
+        if job["planning"] == "model":
+            job["planned_fact_versions"] = dict(presented)
+        job.pop("advice", None)
+        failed = self.search_failures.pop(job["id"], None)
+        attachment = history.get("sam3_failure_image", {})
+        if failed and attachment.get("status") == "attached":
+            self.retry_frames[job["id"]] = (attachment["id"], {key: failed[key] for key in ("rgb", "frame_id", "camera")})
         steps = plan.get("steps", [])
         if not isinstance(steps, list) or any(
                 not isinstance(step, dict) or not isinstance(step.get("tool"), str)
                 or not isinstance(step.get("args", {}), dict) for step in steps):
-            raise ValueError("规划结果必须是带 tool 和可选 args 的步骤数组")
+            raise ValueError("A plan must contain an array of steps with a tool and optional args.")
         if job["planning"] == "model":
             if review_only and steps:
                 job.pop("planning", None)
-                self.log.event(job["id"], "assessment_rejected", reason="验收轮禁止下发动作")
+                self.log.event(job["id"], "assessment_rejected", reason="An assessment round cannot issue commands.")
                 return
             rule = None
             if not job["task"].get("verification") and plan.get("verification"):
@@ -215,6 +377,8 @@ class ToolSession:
             if not review_only:
                 estimate(job, plan)
                 self.log.event(job["id"], "reasoning_estimate", **reasoning(job))
+            if steps:
+                completion.require_assembly_criteria(job)
             if plan.get("assessment"):
                 self.log.event(job["id"], "model_assessment", assessment=plan["assessment"])
                 if not steps and job["steps"] and (job["position"] == len(job["steps"]) or
@@ -244,14 +408,19 @@ class ToolSession:
                 steps = [*steps, {"tool": "replan"}]
         if not steps:
             # Preserve the old cursor, facts and receipt paths while asking a question.
-            question = plan.get("question", "缺少可执行步骤")
+            question = plan.get("question", "No executable steps were provided.")
             self.log.event(job["id"], "clarification", reason=question)
             return self._finish(job, "RECOVERING" if managed else "WAITING_INPUT", question)
+        if any("local_probe" in step for step in steps):
+            raise InvalidPlan("local_probe is reserved for executor-selected probes")
+        steps = bind_plan(steps, job)
         prefix = common_prefix(done, steps) if reason else 0
+        prefix = FactStore(self, job).prefix(done, prefix)
+        job["plan_input_versions"] = dict(job.get("fact_versions", {}))
         if prefix < len(steps) and steps[prefix]["tool"] == "replan" and reason == "observation available":
             return self._finish(job, "RECOVERING" if managed else "WAITING_INPUT",
-                                "修订计划未提出新步骤，请补充建议")
-        keep_quality_check(job, steps, prefix)
+                                "The revised plan contains no new steps. Please provide guidance.")
+        keep_quality_check(job, steps, prefix, self)
         old_paths = job.get("paths", {})
         paths = {}
         if reason:
@@ -296,6 +465,9 @@ class ToolSession:
 
     def _finish(self, job, status, reason):
         job.update(status=status, reason=reason)
+        if status in ("SUCCEEDED", "CANCELLED", "SAFETY_HOLD", "RECONCILE"):
+            self.search_failures.pop(job["id"], None)
+            self.retry_frames.pop(job["id"], None)
         if status == "WAITING_INPUT":
             job.pop("advice", None)
             job["question"] = uuid4().hex
@@ -318,6 +490,7 @@ class ToolSession:
                 phase = "BUDGET"
             self.log.event(job["id"], "recovery_state", phase=phase, position=job["position"], reason=reason)
         if status in ("SUCCEEDED", "CANCELLED"):
+            self._fact_cache.pop(job["id"], None)
             from .review import complete
             if hasattr(self.cell.backend, "snapshot"):
                 job["backend_state"] = self.cell.backend.snapshot()
@@ -336,30 +509,28 @@ class ToolSession:
                 self.log.event(job["id"], "callback_error", error=str(exc))
         return result
 
-    def _restore_inputs(self, job, step, facts, stale):
-        for key in references(step.get("args", {})):
-            if key not in stale:
-                continue
-            source = job["sources"][key]
-            stale.remove(key)
-            self._restore_inputs(job, source["step"], facts, stale)
-            self.log.event(job["id"], "recovery", reason="new_frame_required",
-                           strategy="refresh_input", variable=key)
-            value, error = self._run_step(job, source["step"], facts, source["path"], output_key=key)
-            if error:
-                raise LookupError(error)
-            facts[key] = value
-            job["facts"][key] = compact(value)
-
-    def _run_step(self, job, step, facts, path=None, *, estimates=None, output_key=None):
-        name = job.get("tool_aliases", {}).get(step["tool"], step["tool"])
-        roles = self.cell.inventory.bind(step.get("roles", {}))
-        bindings = {**self.memory, **facts, "roles": roles, "task": job["task"]}
+    def _run_step(self, job, step, facts, path=None, *, estimates=None, output_key=None,
+                  refresh_method=None, pure_only=False):
+        retry = self.retry_frames.get(job["id"])
+        if not pure_only:
+            job.pop("read_methods_tried", None)
+            self.search_failures.pop(job["id"], None)
+            job.pop("search_recovery", None)
+        name = refresh_method or job.get("tool_aliases", {}).get(step["tool"], step["tool"])
+        roles = self.cell.inventory.resolve_roles(step.get("roles"))
+        bindings = {**facts, "roles": roles, "task": job["task"]}
         args = step.get("args", {})
         if name not in ("create_skill", "create_tool") or args.get("packages"):
             args = substitute(args, bindings)
+        # A box returned by R belongs to the exact uploaded image. Reuse only
+        # its RGB, once, on the corresponding segmentation step. Never substitute a new view.
+        source = args.get("frame")
+        if name == "segment" and isinstance(source, dict) and "recovery_image_id" in source:
+            if not retry or source["recovery_image_id"] != retry[0] or args.get("box_xyxy") is None:
+                raise LookupError("Provide the current failed image ID and prompt box. Capture a new frame if the image has expired.")
+            args = dict(args, frame=retry[1])
         prefix = path or path_of(job)
-        options = alternatives(self.catalog, name, args, self.cell.inventory, step.get("alternatives", []))
+        options = [(name, args)] if refresh_method else read_options(self, job, step, name, args)
         error = ""
         result = None
         budget = job["task"].get("budget", {})
@@ -367,22 +538,41 @@ class ToolSession:
             if i:
                 if i >= budget.get("max_read_methods", 4) or i > budget.get("max_recoveries", 5):
                     break
-                if self.resolve(method)["writes"] or self.resolve(name)["writes"]:
+                if not self.resolve(method)["retry_safe"] or not self.resolve(name)["retry_safe"]:
+                    break
+                if not recovery.reserve_observation(job, self.catalog, step, name, error, result):
                     break
                 self.log.event(job["id"], "recovery", reason=error, camera=kwargs.get("camera"),
+                               repairs=job.get("repairs", {}),
                                path=prefix, strategy="next_observation", method=method)
+            job.pop("failure_origin", None)
+            result = None
             try:
                 collect = (method == "run_recipe" or method in self.catalog.definitions
                            and not self.resolve(method)["writes"])
-                result = Invocation(self, job, prefix, estimates=estimates if collect else None).invoke(method, kwargs)
+                # Keep step metadata out of the tool arguments. Nested segment calls
+                # inherit the identity only for the object named by their parent.
+                scope = dict(scene=step.get("scene"), target_id=step.get("target_id"),
+                             target=kwargs.get("target", kwargs.get("selector")), method=method)
+                if method in ("measure", "inspect", "preview"):
+                    scope["target"] = {**(kwargs.get("selector") or {}),
+                                       **{k: kwargs[k] for k in ("roi", "lower", "upper", "component") if k in kwargs}}
+                result = Invocation(self, job, prefix, estimates=estimates if collect else None,
+                                    search_scope=scope).invoke(method, kwargs)
                 gaps = gaps_of(result)
                 if not gaps:
+                    if not pure_only:
+                        self.search_failures.pop(job["id"], None)
+                        job.pop("search_recovery", None)
+                        job.pop("read_methods_tried", None)
                     if output_key is not None:
                         job.setdefault("fact_tools", {})[output_key] = method
-                        completion.record(self, job, output_key, step, method, result)
+                    if (method == "segment" and isinstance(source, dict) and "recovery_image_id" in source
+                            or self.resolve(method)["writes"]):
+                        self.retry_frames.pop(job["id"], None)
                     return result, ""
                 error = ", ".join(gaps)
-            except (Unresolved, MotionLocked, BudgetSpent):
+            except (ActionInterrupted, Unresolved, MotionLocked, BudgetSpent):
                 raise
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"
@@ -410,7 +600,7 @@ class ToolSession:
         except (KeyError, TypeError, ValueError, AttributeError):
             return False
 
-    def _verify(self, job, facts, advisor, review):
+    def _verify(self, job, facts, advisor, review, store):
         """Run every applicable local predicate before considering a read-only R judgement."""
         from .verification import generated_source_gaps
 
@@ -427,28 +617,34 @@ class ToolSession:
                     job["task"].pop("verification", None)
                     job.pop("generated_rule", None)
             if rule and not gaps:
-                gaps, missing = completion.local_checks(rule, self.verifiers, facts, last, job["evidence"])
+                effective = store.verification_rule(rule)
+                gaps = completion.freshness_gaps(self, job, effective)
+                if not gaps:
+                    gaps, missing = completion.local_checks(effective, self.verifiers, facts, last, job["evidence"])
             job["missing_verifiers"] = missing
             assessment = job.pop("assessment", None)
+            if not gaps:
+                gaps = completion.prerequisites(job, actions)
             if gaps or not (assessment or completion.needs_review(job, rule, missing, completion.available(self, job))):
                 break
-            gaps = completion.prerequisites(job, actions)
-            if gaps:
-                break
+            completion.require_assembly_criteria(job)
             if assessment:
                 break
             images = self.pending_images.get(job["id"], ())
-            if not job["task"].get("constraints", {}).get("allow_image_upload", self.cell.config["platform"] != "piper"):
+            if not image_upload_allowed(job, self.cell):
                 images = ()
             if not completion.available(self, job, images):
                 gaps = ["missing_fresh_observation"]
                 break
             if asked or advisor is None or isinstance(advisor, LocalPlanner):
-                gaps = ["缺少可执行的 verification 或基于现场证据的 R 逐项验收"]
+                gaps = ["Provide an executable verification rule or an itemized assessment by R based on workcell evidence."]
                 break
             # Reuse the same budget, checkpointing, image permission and transport as planning.
-            # One request at most here. New observations/actions require normal recovery.
-            self._plan(job, "请依据实际观测逐项复核原始目标", planner=advisor, review_only=True)
+            # Only the final response of an image delivery can contain a verdict.
+            paused = self._plan(job, "Check every part of the original goal against actual observations.",
+                                planner=advisor, review_only=True)
+            if paused:
+                return paused
             asked = True
             if rule:
                 # An existing verdict must not cause a second invocation of a custom verifier.
@@ -460,7 +656,7 @@ class ToolSession:
         if not gaps and assessment:
             epoch = self.log.latest_action(job["cell"])
             sources = {key: row for key, row in assessment["sources"].items()
-                       if row["after_action"] == epoch and row["calibration"] == self.cell.revision
+                       if current(job, key) and row["after_action"] == epoch and row["calibration"] == self.cell.revision
                        and job.get("observation_sources", {}).get(key) == row}
             gaps = completion.assessment_gaps(job, assessment["result"], sources)
         signal = self.log.load(job["id"])["signal"]
@@ -480,31 +676,62 @@ class ToolSession:
             return self._finish(job, review, ", ".join(gaps))
         job["pending_criteria"] = []
         job.pop("failure", None)
-        return self._finish(job, "SUCCEEDED", "验收条件已满足")
+        return self._finish(job, "SUCCEEDED", "All acceptance criteria have been met.")
+
+    def _invalidate_interrupted(self, job, interrupted):
+        if interrupted and job.get("last_interruption") != interrupted.action_id:
+            # Keep every receipt and the immutable goal, invalidate the previous
+            # scene, stages and cursor. /retry must never rebuild a stale plan.
+            intent = next(row["intent"] for row in self.log.actions(job["id"]) if row["id"] == interrupted.action_id)
+            job.update(last_interruption=interrupted.action_id, reobserve=True,
+                       interrupted_device=intent["device"],
+                       steps=[], paths={}, position=0, facts={}, sources={}, evidence={}, outline=[])
+            for field in ("last", "fact_versions", "fact_nodes", "fact_tools", "assessment",
+                          "grasp_baselines", "manipulation", "visual_instances", "verification_binding",
+                          "last_action_arm", "last_action_id", "image_delivery", "probe_guidance",
+                          "planned_fact_versions", "failure", "pending_revision", "probes",
+                          "observation_sources", "attempted_probes", "reobserved_version"):
+                job.pop(field, None)
+            for cache in (self._fact_cache, self.pending_images, self.retry_frames, self.search_failures):
+                cache.pop(job["id"], None)
+            exploration.reset(job)
+            self.memory.clear()
+            self.log.event(job["id"], "interruption", state=interrupted.state, action_id=interrupted.action_id)
 
     def _drive(self, job, resumed=False, *, supervisor=None, revision=None):
         waiting = "RECOVERING" if supervisor else "WAITING_INPUT"
         review = "RECOVERING" if supervisor else "REVIEW"
         job.pop("planning", None)
         job["status"] = "RUNNING"
+        interrupted = self.log.interrupted_action(job["id"])
+        self._invalidate_interrupted(job, interrupted)
+        if job.get("reobserve") and not revision and not job["steps"]:
+            return self._finish(job, "WAITING_INPUT", f"{interrupted.state} action {interrupted.action_id}. "
+                                "Use /steps to obtain fresh observations, then provide a new plan.")
         self._checkpoint(job)
-        facts = dict(job["facts"])
-        stale = set(job["sources"]) if resumed else set()
+        store = FactStore(self, job)
+        facts = store.facts
+        if resumed and not revision and job.get("quality_hold"):
+            store.request_fresh(job["quality_hold"])
         if resumed and not revision and job["position"] == len(job["steps"]) and job["steps"]:
             # A missing goal observation can be refreshed without repeating an action.
             last = job["steps"][-1]
-            if last["tool"] in self.catalog.specs and not self.resolve(last["tool"])["writes"]:
+            if last["tool"] in self.catalog.specs and self.resolve(last["tool"])["retry_safe"]:
                 job["position"] -= 1
         try:
             if resumed and self.log.outstanding(self.cell.id, job["id"]):
                 from .action_feedback import refresh_pending
                 pending = refresh_pending(self, job)
+                if pending and pending.state in ("ABORTED", "PARTIAL"):
+                    raise ActionInterrupted(pending)
                 if pending and pending.state == "IN_FLIGHT":
                     return self._finish(job, "RECONCILE", f"IN_FLIGHT action {pending.action_id}")
             if revision or not job["steps"] or (not supervisor and resumed and job.get("advice")
                                     and not isinstance(self.planner, LocalPlanner)
                                     and not has_dispatch(job, self.log.actions(job["id"]))):
-                paused = self._plan(job, job.get("reason", ""), planner=revision, managed=bool(supervisor))
+                repairing = revision and (job.get("failure") or getattr(supervisor, "repairing", False))
+                paused = self._plan(job, job.get("reason", ""), planner=revision, managed=bool(supervisor),
+                                    purpose="repair" if repairing else "main")
                 if paused:
                     return paused
             while job["position"] < len(job["steps"]):
@@ -528,12 +755,13 @@ class ToolSession:
                         continue
                     dynamic = supervisor.advisor if supervisor else self.planner
                     if dynamic is None or isinstance(dynamic, LocalPlanner):
-                        return self._finish(job, waiting, "replan 需要可修订的规划器")
+                        return self._finish(job, waiting, "replan requires a planner that can revise the plan.")
                     reason = "observation available"
                     if stalled:
                         reason = job["probe_guidance"]["instruction"]
                         self.log.event(job["id"], "probe_revision", **job["probe_guidance"])
-                    paused = self._plan(job, reason, planner=dynamic, managed=bool(supervisor))
+                    paused = self._plan(job, reason, planner=dynamic, managed=bool(supervisor),
+                                        purpose="repair" if stalled else "main")
                     if paused:
                         return paused
                     continue
@@ -541,11 +769,12 @@ class ToolSession:
                 if step["tool"] == "remember":
                     name = step["args"]["name"]
                 estimates = []
+                job.pop("failure_origin", None)
                 try:
                     if step["tool"] not in ("create_skill", "create_tool"):
-                        self._restore_inputs(job, step, facts, stale)
+                        step = store.prepare(step)
                     value, error = self._run_step(job, step, facts, estimates=estimates, output_key=name)
-                except (Unresolved, MotionLocked, BudgetSpent):
+                except (ActionInterrupted, Unresolved, MotionLocked, BudgetSpent):
                     raise
                 except Exception as exc:
                     value, error = None, f"{type(exc).__name__}: {exc}"
@@ -563,62 +792,58 @@ class ToolSession:
                 else:
                     exploration.observe(job, step, value, error, writes=writes, epoch=epoch)
                 if error:
+                    if error.startswith("NotDispatched: reobserve"):
+                        return self._finish(job, "WAITING_INPUT", error)
                     if (step["tool"] in ("check_quality", "verify_view", "inspect", "inspect_region")
                             or step["tool"] == "find_object" and step.get("args", {}).get("criteria")
                             or estimates and isinstance(value, dict) and value.get("ok") is False
                             or error.startswith("QualityGap:")):
-                        job["quality_hold"] = deepcopy(step)
-                    facts.pop(name, None)
-                    job["facts"].pop(name, None)
-                    job["sources"].pop(name, None)
-                    stage = "vision" if error.startswith("QualityGap:") else stage_of(job, self.catalog)
-                    previous = job.get("failure", {})
-                    repeated = previous.get("same_error", 0) if previous.get("error") == error else 0
-                    job["failure"] = dict(step=step, error=error, observation=compact(value),
-                                          recovery_stage=stage, same_error=repeated+1,
-                                          severity="strict" if repeated else "warning")
+                        job.setdefault("quality_hold", deepcopy(step))
+                    store.fail(name)
+                    job["failure"] = recovery.make_failure(job, self.catalog, step, error, value)
+                    request = tool_request(self, job, resolved)
+                    if request:
+                        job["failure"]["tool_request"] = request
+                        self.log.event(job["id"], "tool_request", **request)
                     self.log.event(job["id"], "failure", **job["failure"])
                     probe = exploration.schedule(job, step, job["position"], retry=True, session=self)
                     if probe:
                         self.log.event(job["id"], "probe_selected", **probe)
                         self._checkpoint(job)
                         continue
-                    budget = job["task"].get("budget", {})
                     if supervisor or has_dispatch(job, self.log.actions(job["id"])):
                         # Re-enter this exact invocation tree on resume so every completed
                         # write is represented by its receipt, even inside a nested skill.
                         return self._finish(job, waiting, error)
-                    if not isinstance(self.planner, LocalPlanner) and job["replans"] < budget.get("replans", 1):
-                        job["replans"] += 1
-                        paused = self._plan(job, error)
+                    if not isinstance(self.planner, LocalPlanner) and recovery.reserve_revision(job, self.catalog):
+                        paused = self._plan(job, error, purpose="repair")
                         if paused:
                             return paused
                         continue
                     return self._finish(job, waiting, error)
-                if step.get("local_probe"):
+                if step.get("local_probe") or (job.get("quality_hold") and step["tool"] == "probe_view"):
                     # Changing viewpoint does not satisfy the original criterion.
                     # Remeasure its read-only dependencies before retrying it.
-                    stale.update(k for k, src in job["sources"].items()
-                                 if not self.resolve(src["step"]["tool"])["writes"])
-                else:
+                    if job.get("quality_hold"):
+                        store.request_fresh(job["quality_hold"])
+                    elif job["position"] + 1 < len(job["steps"]):
+                        store.request_fresh(job["steps"][job["position"] + 1])
+                elif recovery.quality_satisfied(job, step):
                     job.pop("quality_hold", None)
-                stale.discard(name)
-                # A standalone quality check needs new measurements on retry even
-                # when its input was a compact scalar summary, not a pixel array.
-                if transient(value) or (not writes and
-                        (self.catalog.specs[resolved].observation or
-                         estimates or resolved in exploration.ESTIMATES or resolved == "mask_stats")):
-                    job["sources"][name] = dict(step=step, path=path_of(job))
-                else:
-                    job["sources"].pop(name, None)
-                facts[name] = value
-                job["facts"][name] = compact(value)
-                if step["tool"] == "remember" and step.get("as"):
-                    facts[step["as"]] = value
-                    job["facts"][step["as"]] = compact(value)
-                    if step["as"] != name:
-                        job["fact_tools"][step["as"]] = "remember"
-                        job["observation_sources"].pop(step["as"], None)
+                alias = step["tool"] == "remember"
+                store.publish(name, value, step, path_of(job), alias=alias,
+                              method=job["fact_tools"].get(name))
+                if alias and step.get("as") and step["as"] != name:
+                    link = dict(tool="remember", args=dict(name=step["as"], value="$" + name))
+                    store.publish(step["as"], value, link, path_of(job), alias=True)
+                if job.get("reobserve") and not writes:
+                    row = job.get("observation_sources", {}).get(name, {})
+                    device = job["interrupted_device"]
+                    same_arm = (row.get("kind") == "feedback" and isinstance(value, dict)
+                                and (value.get("arm") == device or device in value))
+                    if same_arm or row.get("kind") == "frame":
+                        job["reobserved_version"] = job["version"]
+                        job.pop("reobserve")
                 job["last"] = name
                 job["position"] += 1
                 if step.get("local_probe"):
@@ -627,6 +852,7 @@ class ToolSession:
                 probe = exploration.schedule(job, step, job["position"], session=self)
                 if probe:
                     self.log.event(job["id"], "probe_selected", **probe)
+                recovery.resolve_incident(job, step)
                 job.pop("failure", None)
                 self.log.event(job["id"], "progress", tool=step["tool"], completed=job["position"],
                                planned=len(job["steps"]), requests=job.get("requests", 0),
@@ -636,7 +862,14 @@ class ToolSession:
             if pending:
                 return self._finish(job, "RECONCILE", f"{pending['state']} action {pending['id']}")
             advisor = supervisor.advisor if supervisor else self.planner
-            return self._verify(job, facts, advisor, review)
+            if job.get("reobserve"):
+                return self._finish(job, "WAITING_INPUT", "Read feedback on the interrupted arm or capture a fresh frame.")
+            if job.get("quality_hold"):
+                return self._finish(job, waiting, "The original quality check is still outstanding.")
+            return self._verify(job, facts, advisor, review, store)
+        except ActionInterrupted as exc:
+            self._invalidate_interrupted(job, exc.receipt)
+            return self._finish(job, "WAITING_INPUT", str(exc))
         except Unresolved as exc:
             return self._finish(job, "RECONCILE", str(exc))
         except MotionLocked as exc:

@@ -2,6 +2,7 @@
 from pathlib import Path
 
 from .catalog import substitute
+from .completion import supplemental
 from .cell import ROOT, read_json
 from .journal import compact
 from .planning import LocalPlanner
@@ -44,7 +45,7 @@ def register(catalog):
         inv = ctx.cell.inventory
         specs = ctx.session.search(resolve=bool(spec.get("required_effects")))
         plan = LocalPlanner().plan(spec, specs, inv, {})
-        facts = {}
+        facts, fields = {}, {}
         if not plan["steps"]:
             raise LookupError(plan.get("question", task))
         for step in plan["steps"]:
@@ -59,11 +60,16 @@ def register(catalog):
             if arm and name in ("get_end_pose", "get_joints"):
                 args["arm"] = arm
             last = ctx.call(name, **args)
-            facts[step.get("as", name)] = last
+            key = step.get("as", name)
+            facts[key] = last
+            provider = catalog.specs[name]
+            fields["result"] = fields["facts." + key] = dict(
+                tool=provider.canonical, kind=provider.evidence, supplemental=supplemental(provider.canonical, args))
             gaps = gaps_of(last)
             if gaps:
                 break
         else:
             gaps = verify(spec["verification"], facts, last, ctx.job["evidence"])
         ctx.event("recipe", task=task, gaps=gaps, verification=spec["verification"])
-        return dict(task=task, result=last, facts=compact(facts), verified=not gaps, gaps=list(gaps))
+        return dict(task=task, result=last, facts=compact(facts), evidence_fields=fields,
+                    verified=not gaps, gaps=list(gaps))

@@ -275,17 +275,30 @@ def check_motion(cell, arm, operation, args, *, seed_rad=None, samples=7, max_jo
                 q_rad=q.tolist() if not checked["gaps"] else None)
 
 
+def _preview_result(ctx, operation, result):
+    """A geometry preview has no dispatch or completion authority, even on a live bench."""
+    from .journal import compact
+    result.update(phase="preview", dispatch_ready=None, completion_confirmed=None)
+    ctx.job["last_motion_preview"] = compact(dict(
+        operation=operation, path=ctx.path,
+        **{k: v for k, v in result.items() if k not in ("candidates", "trajectory")}))
+    return result
+
+
 def register(catalog):
     @catalog.register("check_arm_status", context=True, requires=("arm",))
-    def status(ctx, arm=None, max_age_s=None, timeout_s=None, poll_s=None):
-        """Read status and fault flags. PiPER age, wait and poll seconds can be specified
-        just for this observation. Simulation reports joint readability only.
+    def status(ctx, arm=None, max_age_s=None, timeout_s=None, poll_s=None, wait_for_reached=False):
+        """Read one fresh status. timeout_s bounds data freshness waits by default.
+        Set wait_for_reached=true to observe fresh arrival and standstill for a full PiPER window.
+        This never commands the arm or confirms a receipt. Simulation has no controller signal.
         """
-        from .action_feedback import policy_for
+        from .action_feedback import policy_for, wait_for_controller
         policy = policy_for(ctx.cell, ctx.job["task"])
         policy.update({k: v for k, v in dict(max_age_s=max_age_s, timeout_s=timeout_s,
                                              poll_s=poll_s).items() if v is not None})
-        return check_arm_status(ctx.cell, arm, policy=policy)
+        if wait_for_reached is True:
+            return wait_for_controller(ctx.session, ctx.job, arm, policy=policy)
+        return check_arm_status(ctx.cell, arm, policy=policy, wait_for_reached=wait_for_reached)
 
     @catalog.register("check_joint_limits", context=True, requires=("kinematic_arm",))
     def joints(ctx, arm, q_rad):
@@ -313,30 +326,32 @@ def register(catalog):
     @catalog.register("check_motion", context=True, requires=("kinematic_arm",))
     def preview(ctx, arm, operation, args, seed_rad=None, samples=7, max_joint_step_rad=None,
                 times_s=None, max_speed_rad_s=None, max_acceleration_rad_s2=None, peer_q_rad=None, **options):
-        """Read-only sampled PiPER move_j/move_l preview. Omit seed_rad to use current joints.
+        """Geometry only. This never establishes dispatch readiness. Omit seed_rad to use current joints.
         Pass peer_q_rad to check inter-arm clearance. Without it, collision_checked is false.
         For speed or acceleration checks provide times_s, one timestamp per sample.
         """
         if seed_rad is None:
             seed_rad = ctx.call("get_joints", arm=arm)["q_rad"]
-        return check_motion(ctx.cell, arm, operation, args, seed_rad=seed_rad, samples=samples,
-                            max_joint_step_rad=max_joint_step_rad, times_s=times_s,
-                            max_speed_rad_s=max_speed_rad_s,
-                            max_acceleration_rad_s2=max_acceleration_rad_s2, peer_q_rad=peer_q_rad, **options)
+        result = check_motion(ctx.cell, arm, operation, args, seed_rad=seed_rad, samples=samples,
+                              max_joint_step_rad=max_joint_step_rad, times_s=times_s,
+                              max_speed_rad_s=max_speed_rad_s,
+                              max_acceleration_rad_s2=max_acceleration_rad_s2, peer_q_rad=peer_q_rad, **options)
+        return _preview_result(ctx, operation, result)
 
     @catalog.register("plan_nearby", context=True, requires=("kinematic_arm",))
     def nearby(ctx, arm, T_base_tcp, seed_rad=None, translation_tolerance_m=None,
                rotation_tolerance_rad=None, samples=7, max_joint_step_rad=None,
                max_candidates=25, seeds_rad=(), times_s=None, max_speed_rad_s=None,
                max_acceleration_rad_s2=None, peer_q_rad=None):
-        """Read-only PiPER line IK. Base xyz or rotation-vector tolerances are per-axis
+        """Geometry only, independent of controller readiness. Base xyz or rotation-vector tolerances are per-axis
         bounds or scalar radii. No changes unless allowed. Pass peer_q_rad for inter-arm checks.
         """
         if seed_rad is None:
             seed_rad = ctx.call("get_joints", arm=arm)["q_rad"]
-        return plan_nearby(ctx.cell, arm, T_base_tcp, seed_rad,
-                           translation_tolerance_m=translation_tolerance_m,
-                           rotation_tolerance_rad=rotation_tolerance_rad,
-                           samples=samples, max_joint_step_rad=max_joint_step_rad,
-                           max_candidates=max_candidates, seeds_rad=seeds_rad, times_s=times_s, peer_q_rad=peer_q_rad,
-                           max_speed_rad_s=max_speed_rad_s, max_acceleration_rad_s2=max_acceleration_rad_s2)
+        result = plan_nearby(ctx.cell, arm, T_base_tcp, seed_rad,
+                             translation_tolerance_m=translation_tolerance_m,
+                             rotation_tolerance_rad=rotation_tolerance_rad,
+                             samples=samples, max_joint_step_rad=max_joint_step_rad,
+                             max_candidates=max_candidates, seeds_rad=seeds_rad, times_s=times_s, peer_q_rad=peer_q_rad,
+                             max_speed_rad_s=max_speed_rad_s, max_acceleration_rad_s2=max_acceleration_rad_s2)
+        return _preview_result(ctx, "move_l", result)

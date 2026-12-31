@@ -1,5 +1,5 @@
 {
-  "goal":"同时为操作和观察分配不同的臂，串行读取它们的 TCP",
+  "goal":"Assign separate arms for manipulation and observation, then read their TCP poses in sequence.",
   "steps":[
     {"tool":"get_end_pose","as":"first","roles":{"worker":{"kind":"arm","gripper":true},"observer":{"kind":"arm"}},"args":{"arm":"$roles.worker"}},
     {"tool":"get_end_pose","as":"second","roles":{"worker":{"kind":"arm","gripper":true},"observer":{"kind":"arm"}},"args":{"arm":"$roles.observer"}}

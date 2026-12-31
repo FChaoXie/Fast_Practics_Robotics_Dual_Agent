@@ -4,6 +4,7 @@ from __future__ import annotations
 import numpy as np
 
 from . import vision
+from .observations import ImagePixels, frame_metadata
 
 
 def _xyz(points):
@@ -33,7 +34,7 @@ def _world(frame, T_world_camera):
 
 
 def to_world(frame, uv, z=None, T_world_camera=None):
-    """用原图 [u,v] 像素和光轴深度 z（米）反投影到世界系。省略 z 时读取对应像素。"""
+    """Back-project an original pixel [u,v] to world coordinates using optical depth z in metres. If omitted, read z at that pixel."""
     if z is None:
         u, v = uv
         image = frame.get("depth")
@@ -49,16 +50,18 @@ def to_world(frame, uv, z=None, T_world_camera=None):
 
 
 def to_pixel(frame, xyz, T_world_camera=None):
-    """将世界系三维点投影到原图，返回包含镜头畸变的 [u,v] 浮点像素。"""
+    """Project a 3D world point to floating-point pixel coordinates [u,v] in the original image, including lens distortion."""
     pose = _world(frame, T_world_camera)
     point = pose[:3, :3].T @ (np.asarray(xyz) - pose[:3, 3])
     if point[2] <= 0:
         raise LookupError("point outside forward half-space")
-    return vision.project(point, frame["K"], frame.get("D"))
+    pixels = vision.project(point, frame["K"], frame.get("D"))
+    source = frame_metadata(frame)
+    return ImagePixels(pixels, [source]) if source else pixels
 
 
 def cloud(frame, mask=None, depth=None, T_world_camera=None):
-    """由帧生成世界系 N×3 点云。可指定同帧掩码、补全深度、曝光时相机位姿。"""
+    """Build an N×3 world point cloud from a frame. Optionally supply a mask from the same frame, completed depth and the camera pose at exposure."""
     data = frame if depth is None else {**frame, "depth": depth}
     shape = np.shape(data.get("depth"))
     if len(shape) != 2 or (mask is not None and np.shape(mask) != shape):
@@ -71,13 +74,13 @@ def cloud(frame, mask=None, depth=None, T_world_camera=None):
 
 
 def transform_points(points, matrix):
-    """利用 4×4 位姿 T_target_source 把源系 N×3 点云变换到目标系。"""
+    """Transform an N×3 point cloud from the source to the target frame with the 4×4 pose T_target_source."""
     matrix = _rigid(matrix)
     return _xyz(points) @ matrix[:3, :3].T + matrix[:3, 3]
 
 
 def crop_cloud(cloud, lower, upper):
-    """按 XYZ 闭区间 [lower, upper] 裁剪点云，保留原始顺序。"""
+    """Crop points to the inclusive XYZ bounds [lower, upper], preserving their original order."""
     points = _xyz(cloud)
     lower, upper = _xyz([lower, upper])
     if np.any(lower > upper):
@@ -86,14 +89,14 @@ def crop_cloud(cloud, lower, upper):
 
 
 def merge_clouds(clouds):
-    """按输入顺序拼接已配准到同一坐标系的多视角点云。"""
+    """Concatenate point clouds from multiple views in input order after registration to a common frame."""
     if not 2 <= len(clouds) <= 16:
         raise ValueError("Expected two to sixteen clouds")
     return np.concatenate([_xyz(points) for points in clouds], axis=0)
 
 
 def filter_cloud(cloud, sigma=3.5):
-    """对紧凑目标点云按到中位点的距离做单侧 MAD 离群点过滤。"""
+    """Filter a compact target cloud with a one-sided MAD test on distance from the median point."""
     points = _xyz(cloud)
     if not np.isfinite(sigma) or sigma < 0:
         raise ValueError("Invalid sigma")
@@ -106,7 +109,7 @@ def filter_cloud(cloud, sigma=3.5):
 
 
 def cloud_stats(cloud):
-    """点云高度和范围统计。按 XYZ 返回中心、上下界、跨度和 5、50、95 分位。"""
+    """Return the point cloud centre, bounds, span and 5th, 50th and 95th percentiles along each XYZ axis."""
     points = _xyz(cloud)
     if not len(points):
         return {"count": 0, "gaps": ["empty_cloud"]}
@@ -118,7 +121,7 @@ def cloud_stats(cloud):
 
 
 def cross_section(cloud, axis, center, thickness):
-    """以给定坐标为中心提取指定总厚度的点云截面。axis 为 X=0、Y=1、Z=2。"""
+    """Extract a point cloud cross-section of the specified total thickness about the given coordinate. Use axis 0 for X, 1 for Y or 2 for Z."""
     points = _xyz(cloud)
     if type(axis) is not int or axis not in range(3) or not np.isfinite([center, thickness]).all() or thickness <= 0:
         raise ValueError("Invalid section axis, center or thickness")
@@ -128,7 +131,7 @@ def cross_section(cloud, axis, center, thickness):
 
 
 def height_profile(cloud, axis=0, bins=12):
-    """沿 X=0 或 Y=1 等宽分箱，返回每箱中心、点数和高度分位数。空箱高度为 null。"""
+    """Bin points at equal intervals along X (0) or Y (1). Return each bin centre, count and height percentiles, with null heights for empty bins."""
     if type(axis) is not int or axis not in (0, 1) or type(bins) is not int or not 2 <= bins <= 128:
         raise ValueError("Expected axis 0 or 1, with 2 to 128 bins")
     points = _xyz(cloud)
@@ -172,14 +175,14 @@ def _principal(cloud, dimension):
 
 
 def fit_line(cloud):
-    """正交最小二乘拟合直线，返回中心、单位长轴及点到轴线的均方根距离。"""
+    """Fit a line by orthogonal least squares. Return the centre, unit direction and RMS distance to the line."""
     center, local, axes = _principal(cloud, 1)
     rms = np.sqrt(np.mean(np.sum(local[:, 1:]**2, axis=1)))
     return dict(center=center.tolist(), axis=axes[0].tolist(), rms_m=float(rms))
 
 
 def fit_plane(cloud):
-    """拟合平面 normal·xyz + offset = 0，返回单位法向、中心和正交残差。"""
+    """Fit the plane normal·xyz + offset = 0. Return its unit normal, centre and orthogonal residual."""
     center, local, axes = _principal(cloud, 2)
     normal = axes[2]
     return dict(center=center.tolist(), normal=normal.tolist(),
@@ -187,7 +190,7 @@ def fit_plane(cloud):
 
 
 def estimate_obb(cloud):
-    """PCA 有向包围盒。axes 的行是主轴，size_m 是各轴对应的边长。"""
+    """Compute an oriented bounding box with PCA. Rows of axes are the principal axes, and size_m gives the corresponding side lengths."""
     origin, local, axes = _principal(cloud, 2)
     low, high = local.min(axis=0), local.max(axis=0)
     center = origin + ((low + high) / 2) @ axes
@@ -195,7 +198,7 @@ def estimate_obb(cloud):
 
 
 def fit_circle(cloud):
-    """三维圆周或圆弧的平面拟合与圆拟合。残差含离面误差和径向误差。"""
+    """Fit a plane and circle to a 3D ring or arc. Report out-of-plane and radial residuals."""
     origin, local, axes = _principal(cloud, 2)
     xy = local[:, :2]
     # The centered plane coordinates have zero mean. Eliminate the constant
@@ -211,7 +214,7 @@ def fit_circle(cloud):
 
 
 def estimate_alignment(source, target):
-    """计算目标相对源点的偏移 delta_m、三维距离 distance_m 和水平距离 xy_m。"""
+    """Compute the offset delta_m from source to target, the 3D distance distance_m and the horizontal distance xy_m."""
     start, end = _xyz([source, target])
     delta = end - start
     return dict(delta_m=delta.tolist(), distance_m=float(np.linalg.norm(delta)),
@@ -219,7 +222,7 @@ def estimate_alignment(source, target):
 
 
 def estimate_clearance(outer_m, inner_m):
-    """输入孔内径和销外径，求直径差和径向间隙，负值表示几何干涉。"""
+    """Compute diametral and radial clearance from the bore and pin diameters. Negative values indicate interference."""
     if not np.isfinite([outer_m, inner_m]).all() or min(outer_m, inner_m) <= 0:
         raise ValueError("Expected two positive diameters")
     difference = outer_m - inner_m

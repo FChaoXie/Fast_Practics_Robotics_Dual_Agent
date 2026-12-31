@@ -1,6 +1,6 @@
 {
   "id": "check_fixture_depth",
-  "goal": "检查蓝色夹具的有效深度比例与分布",
+  "goal": "Check the fraction and distribution of valid depth measurements on the blue fixture.",
   "required_effects": ["region_quality"],
   "args": {
     "selector": {"lower": [0,0,150], "upper": [100,100,255]},

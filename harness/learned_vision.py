@@ -12,6 +12,9 @@ import numpy as np
 
 from . import vision
 from .cell import ROOT
+from .compat_tools import stage_search_failure
+from .search_recovery import recover_search
+from .segmentation_search import search
 
 
 def _model_root():
@@ -44,8 +47,10 @@ class Sam3:
         from PIL import Image
 
         image = Image.fromarray(frame["rgb"])
+        box = frame.get("sam3_box_xyxy")
+        prompts = {} if box is None else dict(input_boxes=[[list(box)]], input_boxes_labels=[[1]])
         with torch.inference_mode():
-            inputs = processor(images=image, text=target, return_tensors="pt").to(model.device)
+            inputs = processor(images=image, text=target, return_tensors="pt", **prompts).to(model.device)
             result = processor.post_process_instance_segmentation(
                 model(**inputs), threshold=threshold, target_sizes=[(image.height, image.width)]
             )[0]
@@ -107,13 +112,14 @@ def _segment(segmenter, frame, target, threshold):
     if not isinstance(target, str) or not target.strip() or not 0 < threshold < 1:
         raise ValueError("expected a text target and 0 < threshold < 1")
     rgb = clean["rgb"]
+    enhanced = None
     method = "sam3"
     masks, scores = segmenter(clean, target, threshold)
     if not len(scores) and not len(masks):
         lo, hi = np.percentile(rgb, (2, 98))
         if 0 < hi - lo < 255:
-            enhanced = np.clip((rgb.astype(np.float32) - lo) * (255 / (hi - lo)), 0, 255)
-            masks, scores = segmenter(dict(clean, rgb=enhanced.astype(np.uint8)), target, threshold)
+            enhanced = np.clip((rgb.astype(np.float32) - lo) * (255 / (hi - lo)), 0, 255).astype(np.uint8)
+            masks, scores = segmenter(dict(clean, rgb=enhanced), target, threshold)
             method = "contrast"
     masks = [np.asarray(mask) for mask in masks]
     scores = np.asarray(scores, dtype=float)
@@ -121,7 +127,7 @@ def _segment(segmenter, frame, target, threshold):
             or np.any(scores < threshold) or np.any(scores > 1)
             or any(mask.shape != rgb.shape[:2] or mask.dtype != bool or not mask.any() for mask in masks)):
         raise ValueError("invalid segmentation predictions")
-    return masks, scores, method
+    return masks, scores, method, enhanced
 
 
 def _fill_holes(raw, max_range_m=0.005):
@@ -226,7 +232,7 @@ def _predictors(pid, root, device):
     return Sam3(), LingBotDepth()
 
 
-def predict_local(op, frame=None, target=None, threshold=None):
+def predict_local(op, frame=None, target=None, threshold=None, *, on_load_error=None):
     with _model_lock:
         sam, lingbot = _predictors(os.getpid(), _model_root().resolve(),
                                    os.getenv("HARNESS_VISION_DEVICE"))
@@ -235,8 +241,16 @@ def predict_local(op, frame=None, target=None, threshold=None):
         if op == "depth":
             return lingbot(frame)
         if op == "load":
-            return {"sam3": str(sam.components[1].device),
-                    "lingbot-depth": str(lingbot.model.device)}
+            devices = {}
+            for name, load in (("sam3", lambda: sam.components[1]),
+                               ("lingbot-depth", lambda: lingbot.model)):
+                try:
+                    devices[name] = str(load().device)
+                except Exception as exc:
+                    if on_load_error is None:
+                        raise
+                    on_load_error(name, exc)
+            return devices
         raise ValueError("unknown local vision operation")
 
 
@@ -244,9 +258,11 @@ def _predict(op, frame, target=None, threshold=None):
     from .vision_service import request
 
     mode = os.getenv("HARNESS_VISION_SERVICE", "auto")
-    if mode not in ("off", "auto", "required"):
-        raise ValueError("HARNESS_VISION_SERVICE must be auto, required or off")
-    if mode != "off":
+    if mode not in ("managed", "off", "auto", "required"):
+        raise ValueError("HARNESS_VISION_SERVICE must be managed, auto, required or off")
+    # A task injects its own managed predictor. One-off tools stay in process
+    # when the caller exports managed globally.
+    if mode in ("auto", "required"):
         result = request(_model_root(), op, frame, target, threshold)
         if result is not None:
             return result
@@ -255,40 +271,66 @@ def _predict(op, frame, target=None, threshold=None):
     return predict_local(op, frame, target, threshold)
 
 
-def register(catalog, *, segmenter=None, refiner=None):
+def register(catalog, *, segmenter=None, refiner=None, predictor=None):
     """An injected segmenter returns (masks, scores). A refiner returns metric depth."""
-    segmenter = partial(_predict, "segment") if segmenter is None else segmenter
-    refiner = partial(_predict, "depth") if refiner is None else refiner
+    # These three tools share prediction caches. Replace them as a unit only
+    # when the caller explicitly injects a new inference implementation.
+    replace = any(provider is not None for provider in (segmenter, refiner, predictor))
+    predictor = _predict if predictor is None else predictor
+    segmenter = partial(predictor, "segment") if segmenter is None else segmenter
+    refiner = partial(predictor, "depth") if refiner is None else refiner
 
-    # Reuse only the most recent immutable snapshot and prompt. A repeated frame
-    # ID in a replay file must not associate a new image with a previous result.
-    snapshot = None
-    masks_and_scores = prompt = refined = None
+    # Keep only two successful predictions (reference and target) on one
+    # immutable snapshot. A frame ID alone is insufficient for replay data.
+    snapshot = refined = None
+    predictions = {}
 
     def select(frame):
-        nonlocal snapshot, masks_and_scores, prompt, refined
+        nonlocal snapshot, refined
         if snapshot is not frame:
             snapshot = frame
-            masks_and_scores = prompt = refined = None
+            predictions.clear()
+            refined = None
         return {"camera": frame.get("camera"), "frame_id": frame.get("frame_id")}
 
-    @catalog.register("segment", "semantic_masks")
-    def segment(frame, target, threshold=0.5):
-        """SAM3 text segmentation. Output masks, scores and per-instance pixel statistics."""
-        nonlocal masks_and_scores, prompt
-        metadata = select(frame)
-        if prompt != (target, threshold):
-            masks_and_scores = _segment(segmenter, frame, target, float(threshold))
-            prompt = (target, threshold) if len(masks_and_scores[1]) else None
-        masks, scores, method = masks_and_scores
-        masks = [np.array(mask, dtype=bool, copy=True) for mask in masks]
-        scores = [float(score) for score in scores]
-        objects = [dict(index=i, score=scores[i], **vision.mask_stats(mask))
-                   for i, mask in enumerate(masks)]
-        return dict(**metadata, target=target, masks=masks, scores=scores, objects=objects, segment_method=method,
-                    gaps=[] if objects else ["target_not_found"])
+    def predict(view, prompt, threshold, roi):
+        key = (prompt, threshold, roi, view.get("sam3_box_xyxy"))
+        if key in predictions:
+            return predictions[key], True
+        prediction = _segment(segmenter, view, prompt, threshold)
+        if len(prediction[1]):
+            if len(predictions) == 2:
+                del predictions[next(iter(predictions))]
+            predictions[key] = prediction
+        return prediction, False
 
-    @catalog.register("depth", "refined_depth")
+    @catalog.register("segment", "semantic_masks", context=True, replace=replace)
+    def segment(ctx, frame, target, threshold=0.5, box_xyxy=None):
+        """SAM3 text segmentation. Optional positive box [x1,y1,x2,y2] in original pixels.
+        Use selected_mask and selected_object for a unique target. Check selection_status and gaps.
+        A selected boxed instance with measured depth, pose and calibration can provide instance_ref
+        for find_object, pick_object, place_object and align_objects to relocalize on new frames.
+        The masks, objects and scores arrays are local to this frame and candidate order may change.
+        """
+        if not isinstance(target, str) or not target.strip():
+            raise ValueError("expected a text target")
+        select(frame)
+        try:
+            result = search(ctx, frame, target, float(threshold), predict, box_xyxy=box_xyxy)
+        except (RuntimeError, ImportError, OSError) as exc:
+            gap = f"segment_incomplete:{type(exc).__name__}"
+            stage_search_failure(ctx, frame, target, [gap])
+            recover_search(ctx, frame, target, dict(selection=dict(selected_index=None, reason=gap)))
+            raise
+        recover_search(ctx, frame, target, result)
+        if result["selection"]["selected_index"] is None:
+            stage_search_failure(ctx, frame, target, result["gaps"] or [result["selection"]["reason"]])
+        elif box_xyxy is not None:
+            from .active_view import register_instance
+            register_instance(ctx, frame, result, float(threshold))
+        return result
+
+    @catalog.register("depth", "refined_depth", replace=replace)
     def depth(frame, target="", threshold=0.5):
         """LingBot-Depth RGB-D prediction in metres. Invalid predictions retain raw sensor depth."""
         nonlocal refined
@@ -307,13 +349,19 @@ def register(catalog, *, segmenter=None, refiner=None):
                     sensor_pixels=int(np.count_nonzero(raw)), gaps=gaps)
 
     @catalog.register("locate", "semantic_localization", context=True, kind="skill",
-                      dependencies=("segment", "depth"))
-    def locate(ctx, frame, target, threshold=0.5):
-        """Segment and refine one frame. Report each instance's median 3D point where calibrated."""
+                      dependencies=("segment", "depth"), replace=replace)
+    def locate(ctx, frame, target, threshold=0.5, box_xyxy=None):
+        """Segment and refine one frame, optionally with its own original-pixel positive box.
+        Check selection_status before using selected_object, selected_mask or instance_ref.
+        Report each candidate's median 3D point where calibrated.
+        """
         try:
-            instances = ctx.call("segment", frame=frame, target=target, threshold=threshold)
+            prompt = {} if box_xyxy is None else dict(box_xyxy=box_xyxy)
+            instances = ctx.call("segment", frame=frame, target=target, threshold=threshold, **prompt)
         except (RuntimeError, ImportError, OSError, ValueError) as exc:
             instances = dict(**select(frame), target=target, masks=[], scores=[], objects=[],
+                             selected_object=None, selected_mask=None, selection_status="missing",
+                             selection=dict(selected_index=None, reason="segment_incomplete", candidates=[]),
                              gaps=[f"segment_incomplete:{type(exc).__name__}"])
         estimate = ctx.call("depth", frame=frame)
         z = estimate["depth"]

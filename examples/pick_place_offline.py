@@ -93,7 +93,7 @@ def example_task(retry=False, adaptive=True):
         args.update(width_m=0., open_width_m=.06, contact_effort_nm=.2)
     if retry:
         args["retry_candidates"] = [{"grasp_offset_m": [.002, 0., 0.]}]
-    return dict(goal="离线夹具抓放", budget={"calls": 120},
+    return dict(goal="Offline pick and place on a test fixture", budget={"calls": 120},
                 steps=[{"tool": "pick_and_place", "args": args}],
                 verification={"id": "placed", "arm": "left", "target": RED})
 
@@ -115,7 +115,7 @@ def demonstrate(fault="", retry=False):
 
 
 if __name__ == "__main__":
-    print("仅演示合成夹具上的技能调度和验收，未连接真机、物理仿真或在线模型。")
+    print("This example demonstrates skill scheduling and verification on a synthetic fixture. It uses no physical hardware, physics simulator or online model.")
     for fault, retry in (("", False), ("empty", False), ("empty_once", True)):
         result = demonstrate(fault, retry)
         print(json.dumps(result, ensure_ascii=False))

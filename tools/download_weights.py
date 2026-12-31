@@ -52,9 +52,9 @@ def check(name, root):
     bad_hash = [f for f in files if f not in missing
                 and sha256(folder / f) != (expected if f == files[0] else SAM3_FILES[f])]
     if missing:
-        print(name, "缺少", ", ".join(missing), file=sys.stderr)
+        print(name, "missing", ", ".join(missing), file=sys.stderr)
     if bad_hash:
-        print(name, "SHA-256 不匹配", ", ".join(bad_hash), file=sys.stderr)
+        print(name, "SHA-256 mismatch", ", ".join(bad_hash), file=sys.stderr)
     if missing or bad_hash:
         return False
     print(f"{name}  SHA-256 OK  {folder / files[0]}")
@@ -127,15 +127,15 @@ def download(name, root, source=None):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="下载项目视觉模型，复用已核对的本地权重")
+    parser = argparse.ArgumentParser(description="Download vision models and reuse verified local weights.")
     parser.add_argument("--model", choices=(*MODELS, "both"), default="both")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--check", action="store_true", help="核对本地权重和全部配套文件的 SHA-256，不联网")
-    mode.add_argument("--from-dir", type=Path, help="从本地下载目录导入，缺文件时不联网")
-    parser.add_argument("--mdm-zip", type=Path, help="同时安装指定版本的 LingBot-Depth 官方源码 ZIP")
+    mode.add_argument("--check", action="store_true", help="Verify SHA-256 hashes of local weights and supporting files offline")
+    mode.add_argument("--from-dir", type=Path, help="Import from a local directory without downloading missing files")
+    parser.add_argument("--mdm-zip", type=Path, help="Also install the pinned version of LingBot-Depth from its official source ZIP")
     options = parser.parse_args(argv)
     if options.check and options.mdm_zip:
-        parser.error("--check 不能安装 MDM")
+        parser.error("--check cannot install MDM")
     choice = options.model
     root = Path(os.environ.get("HARNESS_MODEL_ROOT", ROOT / "models"))
     failed = False
@@ -144,7 +144,7 @@ def main(argv=None):
             install_mdm(options.mdm_zip, ROOT / ".vendor")
         except Exception as exc:
             failed = True
-            print(f"MDM 安装失败，{type(exc).__name__}，请核对源码版本及已有安装目录", file=sys.stderr)
+            print(f"MDM installation failed ({type(exc).__name__}). Check the source version and existing installation directory.", file=sys.stderr)
     for name in MODELS if choice == "both" else [choice]:
         try:
             if options.check:
@@ -155,18 +155,18 @@ def main(argv=None):
         except Exception as exc:
             failed = True
             if isinstance(exc, ModuleNotFoundError):
-                message = f"缺少依赖 {exc.name}"
+                message = f"missing dependency {exc.name}"
             elif options.from_dir and isinstance(exc, FileNotFoundError):
-                message = f"本地目录缺少 {exc}"
+                message = f"missing local file {exc}"
             elif type(exc).__name__ == "GatedRepoError":
-                message = "请确认 Hugging Face 已授权此模型并执行 hf auth login"
+                message = "confirm Hugging Face access for this model and run hf auth login"
             elif type(exc).__name__ == "LocalEntryNotFoundError":
-                message = "远端文件不可用且没有本地缓存，请检查网络及模型访问权限"
+                message = "file unavailable remotely and in the local cache. Check connectivity and model access."
             elif isinstance(exc, ValueError) and str(exc).startswith("SHA-256 mismatch"):
-                message = "SHA-256 不匹配，下载文件未安装"
+                message = "SHA-256 mismatch. Downloaded files were not installed."
             else:
                 message = type(exc).__name__
-            print(f"{name} 下载失败，{message}", file=sys.stderr)
+            print(f"Could not download {name}. {message}", file=sys.stderr)
     return int(failed)
 
 

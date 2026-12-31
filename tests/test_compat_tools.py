@@ -85,7 +85,7 @@ class SharedTools(unittest.TestCase):
         self.assertEqual(self.call("describe_tool", name="conditional_pose")["kind"], "skill")
         self.assertEqual(self.call("search_tools", query="conditional_pose")["matches"][0]["name"],
                          "conditional_pose")
-        result = self.call("search_tools", query="夹爪")
+        result = self.call("search_tools", query="gripper")
         self.assertIn("get_gripper", [x["name"] for x in result["matches"]])
         self.assertEqual(self.call("remember", name="offset", value=[1,2,3]), [1,2,3])
         self.assertEqual(self.session.memory["offset"], [1,2,3])
@@ -156,7 +156,7 @@ class SharedTools(unittest.TestCase):
             outputs={"depth": "$m.median_m"})
         self.call("create_skill", name="checked_motion", steps=[
             {"tool": "check_first"}, {"tool": "grip", "args": {"width": .02}}])
-        task = dict(goal="仅通过质检后执行", steps=[{"tool": "checked_motion"}])
+        task = dict(goal="Proceed only after the quality check passes", steps=[{"tool": "checked_motion"}])
         result = self.session.run_task(task)
         self.assertEqual(result.status, "WAITING_INPUT")
         self.assertIn("min_pixels", result.reason)
@@ -169,7 +169,7 @@ class SharedTools(unittest.TestCase):
             {"tool": "measure", "args": {"camera": "fixed", "lower": [200, 0, 0]}},
             {"tool": "check_quality", "args": {"measurement": "$measure", "min_pixels": 20}},
             {"tool": "grip", "args": {"width": .02}}])
-        task = dict(goal="重新测量后调节开度", steps=[{"tool": "read_first"}, {"tool": "get_gripper"}],
+        task = dict(goal="Remeasure before adjusting the opening", steps=[{"tool": "read_first"}, {"tool": "get_gripper"}],
                     verification={"id": "near", "target": .02, "atol": .001})
         result = self.session.run(task, advisor=None, wait=False)
         self.assertEqual(result.status, "SUCCEEDED", result.reason)
@@ -209,7 +209,7 @@ class SharedTools(unittest.TestCase):
             return {}
 
         first = self.session.run_task({
-            "goal": "用新建技能计算保存的像素值",
+            "goal": "Calculate the saved pixel value using a new skill",
             "steps": [
                 {"tool": "remember", "args": {"name": "n", "value": 12}},
                 {"tool": "create_tool", "args": {"name": "twice",

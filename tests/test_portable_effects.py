@@ -23,7 +23,7 @@ class PortableEffects(TestCase):
         for kwargs in ({"effect": "region_depth_statistics"}, {"equivalent_to": "measure"}):
             result = self.s.call_tool("search_tools", **kwargs)
             self.assertEqual([s["name"] for s in result["matches"]], ["measure", "measure_color_region_v1"])
-        task = dict(goal="测量", required_effects=["region_depth_statistics"],
+        task = dict(goal="Measure.", required_effects=["region_depth_statistics"],
                     advice={"prefer": ["unsafe_choice", "non_observation", "measure_color_region_v1"]},
                     inputs={"region_depth_statistics": {"selector": {"lower": [160, 0, 0]}}},
                     verification={"id": "measured"})
@@ -70,7 +70,7 @@ class PortableEffects(TestCase):
             q = list(driver.joints)
             q[0] += .01
             goal = robot_fk(cell, "left", q)["T_base_tcp"]
-            task = dict(goal="试探后确认释放", required_effects=["contact_probe"],
+            task = dict(goal="Probe and confirm release.", required_effects=["contact_probe"],
                         inputs={"contact_probe": dict(arm="left", T_base_probe=goal, T_base_retreat=retreat)},
                         provider_inputs={"probe_sim": {"contact": "virtual_sample"},
                                          "probe_contact": {"min_normal_n": .1}},
@@ -165,7 +165,7 @@ class GenericMeasurements(TestCase):
         frames = views_for([(.27, 0., .041, GREEN), (.33, 0., .046, GREEN)])
         frames["left_wrist"] = dict(frames.pop("rear_wrist"), camera="left_wrist")
         self.s.cell.backend.call = lambda device, operation, **kwargs: frames[device]
-        task = dict(goal="测量两端高度差", required_effects=["capture_multi", "measure_end_levels"],
+        task = dict(goal="Measure the height difference between the two ends.", required_effects=["capture_multi", "measure_end_levels"],
                     inputs={"measure_end_levels": {"views": "$step1"}},
                     verification={"id": "near", "value": "$step2.difference_mm", "target": 5., "atol": .001})
         result = self.s.run_task(task)

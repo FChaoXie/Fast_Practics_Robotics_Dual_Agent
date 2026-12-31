@@ -3,6 +3,7 @@
 Only the task's supplied RGB, optional depth/intrinsics and prompt cross the
 socket. No pickle, file names, device commands, credentials or camera access.
 """
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -21,6 +22,10 @@ _MAX_MASK_BYTES = 256 * 1024 * 1024
 _TIMEOUT = 600
 
 
+class VisionDisconnected(ConnectionError):
+    """The peer closed its stream before a complete frame was received."""
+
+
 def address(model_root):
     """Do not mix projects, users or checkpoint directories."""
     key = os.fsencode(ROOT.resolve()) + b'\0' + os.fsencode(model_root.resolve())
@@ -29,8 +34,10 @@ def address(model_root):
 
 def _same_user(stream):
     credentials = stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
-    if struct.unpack("iII", credentials)[1] != os.geteuid():
+    pid, uid, _ = struct.unpack("iII", credentials)
+    if uid != os.geteuid():
         raise PermissionError("Expected same-user local vision service")
+    return pid
 
 
 def _read(stream, size):
@@ -39,7 +46,7 @@ def _read(stream, size):
     while dest:
         n = stream.recv_into(dest)
         if not n:
-            raise ConnectionError("Truncated local vision message")
+            raise VisionDisconnected("Truncated local vision message")
         dest = dest[n:]
     return data
 
@@ -71,7 +78,15 @@ def _shape(height, width):
 
 
 def _exchange(stream, op, frame=None, target=None, threshold=None):
-    _same_user(stream)
+    peer = _same_user(stream)
+    result = exchange_frames(stream, op, frame, target, threshold)
+    if op == "status" and (type(result.get("pid")) is not int or result["pid"] != peer or peer <= 1):
+        raise PermissionError("Vision service PID does not match its local socket")
+    return result
+
+
+def exchange_frames(stream, op, frame=None, target=None, threshold=None):
+    """Use the same frame format on authenticated sockets and private child pipes."""
     if op == "status":
         _send_header(stream, op=op)
         return _header(stream)
@@ -88,14 +103,17 @@ def _exchange(stream, op, frame=None, target=None, threshold=None):
         if depth.shape != (height, width):
             raise ValueError("Expected aligned depth")
     k = frame.get("K") if op == "depth" else None
+    box = frame.get("sam3_box_xyxy") if op == "segment" else None
     _send_header(stream, op=op, height=height, width=width, target=target, threshold=threshold,
-                 has_depth=depth is not None, K=None if k is None else np.asarray(k).tolist())
+                 box_xyxy=box, has_depth=depth is not None, K=None if k is None else np.asarray(k).tolist())
     stream.sendall(rgb)
     if depth is not None:
         stream.sendall(depth)
     result = _header(stream)
     if op == "depth":
         return np.frombuffer(_read(stream, 4 * pixels), np.float32).reshape(height, width)
+    if box is not None and result.get("box_xyxy") != list(box):
+        raise RuntimeError("Restart the local SAM3 service to enable box prompts")
     scores = result["scores"]
     n = len(scores) * pixels
     if n > _MAX_MASK_BYTES:
@@ -108,17 +126,18 @@ def request(model_root, op="status", frame=None, target=None, threshold=None):
     """Return None only when no service can be reached. Never retry failed inference locally."""
     if not sys.platform.startswith("linux"):
         return None
-    try:
-        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    except PermissionError:
-        # Restricted runtimes can disable socket creation altogether. The
-        # caller decides whether in-process inference is acceptable.
-        return None
-    with connection as stream:
-        stream.settimeout(_TIMEOUT)
+    with ExitStack() as stack:
         try:
+            stream = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+            stream.settimeout(_TIMEOUT)
             stream.connect(address(model_root))
-        except (ConnectionRefusedError, FileNotFoundError, PermissionError):
+        except (ConnectionRefusedError, FileNotFoundError):
+            return None
+        except PermissionError:
+            # Auto inference can still run locally. An administrative status
+            # query must distinguish an inaccessible server from an absent one.
+            if op == "status":
+                raise
             return None
         return _exchange(stream, op, frame, target, threshold)
 
@@ -146,12 +165,15 @@ def _dispatch(stream, predict, status):
         stream.sendall(depth)
     else:
         target, threshold = info["target"], info["threshold"]
+        box = info.get("box_xyxy")
+        if box is not None:
+            frame["sam3_box_xyxy"] = box
         if not isinstance(target, str) or not target.strip() or not 0 < threshold < 1:
             raise ValueError("Invalid SAM3 prompt or threshold")
         masks, scores = predict(op, frame, target, threshold)
         if masks.shape != (len(scores), h, w) or masks.dtype != bool or masks.size > _MAX_MASK_BYTES:
             raise ValueError("Invalid model masks")
-        _send_header(stream, scores=scores)
+        _send_header(stream, scores=scores, box_xyxy=box)
         stream.sendall(np.packbits(masks))
 
 
