@@ -1,0 +1,1 @@
+"""FPMA registry tests."""

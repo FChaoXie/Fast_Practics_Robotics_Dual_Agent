@@ -56,7 +56,7 @@ R 可以用 `search_tools(equivalent_to="probe_sim")` 查询原工具在当前�
 
 探触任务可共用经过工位适配的参数，将虚拟模型只放到 `provider_inputs.probe_sim.contact`。
 真实 `probe_contact` 不接受该参数。工位基座、TCP、目标或方向变化时必须重新求出所需位姿。
-离线测试 `tests/test_portable_effects.py` 演示同一任务在仿真和控制器替身上分别调用两个接口。
+离线测试 `tests/registry/test_portable_effects.py` 演示同一任务在仿真和控制器替身上分别调用两个接口。
 
 旧任务的 `"required_effects": ["probe_sim"]` 只匹配原仿真技能。
 显式 `steps` 不会自动把一条仿真动作翻译成真机写入。两次视觉尝试后也不会自动生成接触动作。
@@ -101,5 +101,5 @@ R 可以用 `search_tools(equivalent_to="probe_sim")` 查询原工具在当前�
    同一任务也不会再次发起探触。未决回执仍需核对。软件记录的作用范围仅限当前任务，
    故障保持与跨任务联锁由独立控制器负责。控制器缺失时不可用夹爪力矩、虚拟弹簧或插值位姿代替。
 
-协议的离线测试见 `tests/test_contact_effects.py`。其中的控制器替身只验证调度、读数校验和异常分支，
+协议的离线测试见 `tests/motion/test_contact_effects.py`。其中的控制器替身只验证调度、读数校验和异常分支，
 没有连接真实工位。

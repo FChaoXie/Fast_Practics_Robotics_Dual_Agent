@@ -1,5 +1,7 @@
 # 任务结束后的自动复盘和候选技能
 
+[Local experience, evidence and budgets](critic-experience.md) · [Offline comparisons](critic-evaluation.md)
+
 ## 触发条件与计费
 
 执行器把 `SUCCEEDED` 或 `CANCELLED`、最终事件和复盘请求放进同一个 SQLite 事务，使用任务 ID 和结束版本去重。一次人工等待、暂停、恢复、动作对账或 `call` 工具调用均不会触发终态复盘。重新打开同一已结束任务不会重发复盘请求。
@@ -20,7 +22,7 @@
 
 普通 `critic` 命令只查看结果，任务结束时不需要手动调用。`automatic` 中的 `local` 是规则报告，`model` 是 R 的答复，`candidates` 是待评审的候选。状态 `PENDING`、`RUNNING`、`RETRY`、`DONE` 分别表示排队、处理中、稍后重试和在线复盘完成。旧任务或未结束的任务没有终态复盘记录。
 
-默认在线后台进程对当前任务最多连续尝试三次，前两次失败后分别等待 2 秒和 4 秒。后续同服务、同模型的后台进程也会捡起到期任务。断电或进程中断后，过期的 10 分钟处理租约可以重新领取。结果以本地唯一键保存。若服务收到请求后连接断开，重试仍可能产生额外的远端用量。
+Automatic review defaults to one online attempt. Set `run --max-review-requests 0` for local analysis only. A positive value above one permits additional attempts subject to the global cap. A lost response or an expired ten-minute lease still spends its attempt. Explicitly permitted retries use exponential backoff. The worker disables implicit transport retries.
 
 通常无需干预。如需单独处理积压的队列，在同一模型配置下执行以下命令。省略 `--online` 时只处理到期的离线任务。
 

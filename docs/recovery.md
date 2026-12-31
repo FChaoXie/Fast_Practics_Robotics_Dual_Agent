@@ -15,6 +15,34 @@
 
 例如，`probe_view` 内的 `move_l` 因 `controller_not_reached` 被拒发时，事件归入 `motion`，不扣视觉修复次数。持续模式先按工位反馈策略进行一次有时间上限的只读等待。只有原路径的同一动作明确为 `NOT_SENT`、反馈确认已就绪，才重新进入完整发令检查。反馈仍异常时保留问题，不改位姿反复试发，不自动复位、使能或解锁。其他任务的未决回执和工位锁仍生效。详见[运动反馈](motion_feedback.md)。
 
+### Operator commands and completed actions
+
+Sustained execution uses the same recovery order for operator replies,
+registered tools, nested skills and task plans. The `recovery` events show
+`local_refresh`, `local_diagnosis` or `wait_for_controller`, followed by
+`model_revision` when needed, then `human` if the problem remains.
+A successful local recovery needs no review. Existing recovery budgets,
+model availability, motion locks and unresolved receipts still apply.
+
+Each accepted operator command has its own recovery counts for the original
+step and stage. A changed error or a restarted executor within that command
+keeps the counts. A new reply to a later question does not inherit an earlier
+command's exhausted review allowance. Task-wide limits still apply.
+
+For an operator command or a partially dispatched step, R can diagnose
+the failure and request a fresh observation. The executor ignores replacement
+steps, settings and claims of success in that review. It can reuse matching
+completed receipts inside the original skill, resume unfinished children
+after the failed observation succeeds and publish new measured evidence.
+The separate `recovery_review` event records the response or service error.
+The image upload setting applies to task keyframes used for review.
+Monitoring feeds stay local.
+
+A confirmed `execute once` keeps its one-step scope throughout recovery.
+Use `execute` to continue the remaining plan after recovery. Restoring an
+unanswered question with `--wait-for-reply` does not start a recovery attempt.
+See [holding evidence](manipulation.md#restoring-holding-evidence-after-a-completed-lift).
+
 ## 从仿真验证
 
 以下两条命令都无需访问模型或硬件。
@@ -88,7 +116,7 @@
 ```
 
 - 故障由阶段、目标、设备和错误类别等信息区分。首次失败不扣修复次数，同一个故障的本地刷新、备用观测和 R 修订共享额度。例如一次本地复测后，最多还可请求四次模型修订。人工作答只重新开放当前问题，其他未解决故障继续保留计数。单纯 `/extend` 不重置故障。
-- `budget.max_recoveries` 限制每个故障的修复总数。`budget.vision`、`budget.geometry`、`budget.tool` 及 `budget.recovery_limits` 中的对应值均可下调，各约束取较小值。这三类上限封顶 5。其他阶段保留各自的恢复规则。
+- `budget.max_recoveries` 限制每个故障的修复总数。`budget.vision`、`budget.geometry`、`budget.tool` 及 `budget.recovery_limits` 中的对应值均可下调，各约束取较小值。三类默认上限各为 5。人工确认后可以调整各类别额度，仍需满足任务显式设置的总上限。详见[人工设置](operator-control.md)。其他阶段保留各自的恢复规则。
 - `budget.local_retries` 控制主管重新进入原步骤的次数，默认 1。`budget.max_read_methods` 控制单次只读步骤的候选数，默认 4。第二个及后续候选也扣本地修复额度。`budget.replans` 可进一步限制每个故障的模型修订次数。遇到需要人工确认的控制器状态、重复的确定性错误、服务不可用或明确的人工问题时，可以提前等待。
 - 查看 `failure.origin`、`failure.category` 和 `failure.incident_id` 区分触发位置和故障。断点里的 `recovery_incidents` 保存未解决问题，`repairs` 显示各阶段最近活动的计数。恢复事件中单纯刷新依赖的 `refresh_input` 不额外扣一次故障修复。纯计算错误按实现版本和完整输入缓存，最多 128 条。重复输入命中时记录 `repeated_failure`。通信异常与真实动作不进入该计算缓存。
 

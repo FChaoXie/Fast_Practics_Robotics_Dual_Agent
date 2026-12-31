@@ -6,7 +6,7 @@
 
 ```bash
 ./run.sh python -B examples/pick_place_offline.py
-./run.sh python -B -m unittest -v tests.test_piper_closed_loop
+./run.sh python -B -m unittest -v tests.adapters.test_piper_closed_loop
 ./run.sh call run_recipe --platform sim --args '{"task":"check_part_depth"}'
 ```
 

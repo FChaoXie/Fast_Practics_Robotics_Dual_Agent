@@ -33,7 +33,7 @@
 ./run.sh --database :memory: call check_inter_arm_collision --platform piper \
   --args '{"arm":"left","path_rad":[[0,0,0,0,0,0]],"peer_q_rad":[0,0,0,0,0,0]}'
 ./run.sh python -m tools.benchmark_inter_arm --repeats 1000
-./run.sh python -m unittest tests.test_capsules tests.test_inter_arm tests.test_piper_closed_loop
+./run.sh python -m unittest tests.motion.test_capsules tests.motion.test_inter_arm tests.adapters.test_piper_closed_loop
 ```
 
 `check_motion` 和 `plan_nearby` 同时提供 `seed_rad` 与 `peer_q_rad` 可离线复现双臂预演。省略对侧角度时只报告单臂运动学。实际执行不信任任务传入的对侧姿态。单独的 `preview_motion` 保持原来的后端语义。

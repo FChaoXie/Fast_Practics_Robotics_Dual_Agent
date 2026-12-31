@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import numpy as np
 
-from ..kinematics import joint_offset, link6_tcp
+from harness.motion.kinematics import joint_offset, link6_tcp
 
 
 class NotSent(RuntimeError):
@@ -122,7 +122,7 @@ def _sdk_gripper_range(bus):
 
 def _load_sdk(module):
     """Prefer the same project installation as run.sh even from a Python caller."""
-    from ..cell import ROOT
+    from harness.runtime.cell import ROOT
     vendor = ROOT / ".vendor" / ("piper" if module == "piper_sdk" else "cameras")
     if module not in sys.modules and (vendor / module).is_dir() and str(vendor) not in sys.path:
         sys.path.insert(0, str(vendor))
@@ -353,6 +353,8 @@ class Piper:
 class _Camera:
     def __init__(self, device, calibration):
         self.name = device["id"]
+        # SDK frame indices are local to the lifetime of this pipeline.
+        self.stream_id = uuid4().hex
         self.info = {**calibration.get("cameras", {}).get(self.name, {}), **device}
 
     def call(self, operation, **args):
@@ -366,7 +368,7 @@ class _Camera:
         rgb, depth_m, stamps = self._capture()
         return {"rgb": rgb, "depth": depth_m, "K": self.info.get("K"),
                 "D": self.info.get("D"), "camera": self.name, "frame_id": uuid4().hex,
-                "discarded_frames": int(bool(discard)), **stamps,
+                "camera_stream_id": self.stream_id, "discarded_frames": int(bool(discard)), **stamps,
                 "time_s": time(), "clock": "host_receive", "sync": "unsynchronized"}
 
     @staticmethod

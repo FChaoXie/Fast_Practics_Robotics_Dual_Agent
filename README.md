@@ -6,6 +6,8 @@
 
 [自主执行与使用示例](docs/autonomy.md) · [运动检查与自动核实](docs/motion_feedback.md) · [主动观察和抓放](docs/manipulation.md) · [任务后复盘](docs/critic.md)
 
+[Project layout](docs/architecture.md) · [Operator settings and holding decisions](docs/operator-control.md) · [Offline validation](docs/offline-validation.md) · [Critic experience and controls](docs/critic-experience.md) · [Offline comparisons](docs/critic-evaluation.md)
+
 ## 先运行一个会自行恢复的任务
 
 本机在项目根目录运行 `./run.sh` 即可。启动器优先选用配有项目依赖的 Anaconda Robot_Agent 环境，其次使用 `$HOME/miniconda3/envs/Robot_Agent/bin/python`。Miniconda 环境使用自身安装的 Python 包。无需先激活环境。自定义脚本请用 `./run.sh python 脚本.py`。
@@ -144,6 +146,81 @@ On Linux, `run` and `resume` start a private vision worker by default. SAM3 and 
 - `SAFETY_HOLD` 表示软件锁停。可用 `./run.sh motion-lock --platform piper` 查询锁编号和未确认动作。解除方式见[硬件说明](docs/hardware.md)。
 - 对账先查 `status` 和实际设备记录。已证实完成时使用 `./run.sh reconcile ACTION COMPLETED --operator 姓名 --evidence '实际核对依据'`。只有已证实未发出才用 `NOT_SENT`，之后续行可能再次提交。已发出但中止或部分执行时使用 `ABORTED` 或 `PARTIAL`，须重新观测并另行规划。保留原回执与对账依据。
 - 恢复时使用原工位配置。回放、逻辑仿真和 MuJoCo 保存各自状态。真机只恢复任务进度，不会把机械臂移回历史姿态。图像数组按需重采。
+
+### Reattach to a pending question after an executor update
+
+Use `resume JOB --wait-for-reply` with the original database, platform and
+configuration. First verify that ending the current session is appropriate for
+the physical workcell, including any object in the gripper. The terminal
+`/pause` command pauses scheduling and lets the process exit. It does not stop
+an already issued motion. Dashboard **Pause** keeps the old process attached.
+Confirm that the old executor has exited before starting another one.
+
+```bash
+./run.sh resume JOB --platform piper --planner model --dashboard --wait-for-reply
+```
+
+The flag restores the unanswered question and keeps its existing budget charge.
+It requires `WAITING_INPUT` or a `PAUSED` checkpoint with the original question,
+no queued reply, no outstanding receipt and no motion lock. Camera previews and
+vision services may start. The executor waits for a reply before running any
+task step. An ordinary resume from `PAUSED` may immediately retry a step.
+See [grasp recovery](docs/manipulation.md#rechecking-a-suspended-grasp-before-a-test-lift).
+
+### Reply to the current step
+
+At `WAITING_INPUT`, enter a command as the entire reply in the terminal or
+dashboard. The executor applies it to the current job, plan version and question.
+E parses exact commands locally. Prefix a change with `scope=once`, `scope=step`,
+`scope=stage`, `scope=grasp`, `scope=task` or `scope=workcell`. Use `explain conflict`
+to review a proposal. A confirmed holding report can resume the plan when it
+matches a measured visual series. For free-form
+instructions, R gives the latest reply priority over earlier guidance. Named
+commands select one registered tool or skill. Use the parameter names shown
+in its signature. Supply a JSON object for arrays and nested arguments.
+
+| Reply | Effect |
+|---|---|
+| `execute` or `执行` | Complete or recover the pending step and continue the task. Later steps may move the arms. |
+| `execute once` or `执行一次` | Complete or recover just the pending step. Leave subsequent steps pending without charging another consultation. |
+| `execute once get_joints {"arm":"rear"}` | Request a single joint reading. If another step is pending, review the change first. A read leaves that step queued. |
+| `execute once probe_lift` | When a lift is pending, reuse its current inputs and run its built-in grasp review. |
+| `camera=left_wrist` | Select the calibrated wrist camera for a compatible pending step. A settings-only reply sends no motion. |
+| `tolerance=5mm` | Request a grasp localization tolerance before a pending `check_holding` or an undispatched `probe_lift`. |
+| `co_motion_tolerance_m=5mm` | Propose a co-motion error limit for a pending lift or fresh observations of the completed lift. |
+| `rise_tolerance_m=4mm` | Propose an independent rise error limit for a pending lift or fresh observations of the completed lift. |
+| `width_tol_m=1mm` | Propose a jaw opening tolerance for a new grasp, existing pre-lift candidate or fresh review of a completed lift. |
+| `contact_effort_nm=0.3Nm` | Propose a minimum measured contact torque. This does not set the gripper drive torque. |
+| `confirm holding` | Report an observed grasp after a completed close or lift. Read E's conflict report and repeat the command to confirm the same observation. |
+| `confirm skip verify_grasp` or `确认跳过 verify_grasp` | If E offers this specific omission, remove only the standalone summary and attempt the next listed operation once. Its built-in checks still run. |
+| `discard changes` or `撤销提议` | Discard a pending proposal and leave the current step unchanged. |
+| `confirm settings` or `确认修改` | Save the proposed changes without running the step. |
+| `confirm execute once` or `确认执行一次` | Apply the proposed changes and attempt the current step once. A completed lift gets a fresh observation only. Other steps can move the arm. |
+
+After an execution failure, E first refreshes the observation or diagnoses the
+recorded cause. If necessary, R reviews the evidence before another request for
+help. Recovery uses the original receipt paths, including inside custom skills.
+A completed trial lift is rechecked with fresh observations. The dashboard
+offers **Recheck only** and **Recheck & continue** for that pending step.
+You can also type `recheck only` or `recheck and continue`. These replies
+require the original completed lift receipt and cannot start a first lift.
+For a completed lift, confirmed review settings affect only new measurements
+of that trial. The dashboard distinguishes the current and original limits.
+Reports include XY and signed Z errors, tracking method and multi-frame scatter.
+An accepted operator report or R's visual report can advance independent
+destination observations without another grasp check. Transport, release and
+insertion still require measured evidence. Neither report repeats a grasp or lift.
+See [restoring holding evidence](docs/manipulation.md#restoring-holding-evidence-after-a-completed-lift).
+
+When a change conflicts with an existing setting, the executor displays the
+proposal and waits for a second reply. Review the values before confirming.
+A different proposal replaces the previous one. Settings review, saving and
+discarding share the current human request budget. The dashboard provides
+shortcuts for executing one step, saving a change, applying it once or
+discarding it. A confirmation is bound to the question that displayed the
+change. Regular device, motion, receipt and grasp checks still run.
+See [operator settings](docs/manipulation.md#operator-settings-for-a-pending-step)
+for units, scope and an example.
 
 ## 接入模型与改进技能
 

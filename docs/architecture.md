@@ -1,5 +1,27 @@
 # 架构与扩展方法
 
+## Project layout
+
+The public CLI and worker entry points stay in `harness/`. Internal imports use the domain packages below. The old flat import paths refer to the same module objects for compatibility with existing scripts. Tests mirror these domains under `tests/`. The operator tests live in `tests/operator_controls/` to avoid shadowing the Python standard library.
+
+| Package | Responsibility |
+|---|---|
+| `runtime` | Workcells, invocation trees, the journal, fact dependencies and per-arm decisions |
+| `planner` | R, planning context, human advice, progress and exploration |
+| `operator` | Command parsing, proposals, scoped parameters, budgets and optional check omissions |
+| `resilience` | Supervisor, incident recovery and read-only model review |
+| `grasp` | Contact and visual assessment, trial restoration and manipulation |
+| `motion` | Kinematics, controller feedback, trajectory and collision checks |
+| `perception` | Views, geometry and keyframes, with `models` and `segmentation` subpackages |
+| `registry`, `skills` | Tool contracts, extension runtime, portable skills and aliases |
+| `validation` | Process requirements, observation lineage and outcome verification |
+| `monitoring`, `web` | Dashboard, camera previews and browser assets |
+| `analysis` | Diagnostics, reports and Critic candidates |
+| `adapters` | Synthetic, MuJoCo and hardware backends |
+
+See [operator control](operator-control.md) for parameter precedence and grasp recovery.
+Run the offline suite from the project root with `./run.sh python -B -m unittest discover -s tests -t .`.
+
 ## 从任务到结果
 
 ```mermaid
@@ -24,20 +46,20 @@ flowchart TD
 
 | 模块 | 职责 |
 |---|---|
-| `harness/cell.py` | 读取工位清单、匹配角色、计算静态与动态坐标变换、装配后端 |
-| `harness/tool_contracts.py`、`harness/catalog.py` | 存放版本化规格、效果索引、组合步骤和参数引用。设备对象由会话提供 |
-| `harness/tools.py` | 注册单个工具和组合技能，绑定通用设备接口 |
-| `harness/planning.py` | 本地规划、模型请求和修订。首轮大纲与每次修订单独记录 |
-| `harness/session.py` | 推进步骤，保存已确认事实、失败信息、输入来源、待答问题和验收结果 |
-| `harness/execution.py` | 执行顶层及嵌套调用，记录版本、耗时、设备写入和技能结果 |
-| `harness/journal.py` | SQLite 持久化，提交前落盘、回执、对账、操作建议和控制信号 |
-| `harness/completion.py`、`progress.py` | 固定原目标和完成条件，核验 R 逐项判断的观测来源，按模型预算与现场进度督促 |
-| `harness/verification.py` | 按原任务或 R 补充的验收条件评估独立反馈，可注册新的验收器 |
-| `harness/recovery.py`、`observations.py` | 换相机、替代测量、续行、重采及相同计划前缀复用 |
-| `harness/action_feedback.py`、`feedback_monitor.py`、`motion_planner.py` | 动作前在本地检查，发令后核对目标和状态 |
-| `harness/keyframes.py`、`active_view.py`、`manipulation.py`、`alignment.py`、`exploration.py` | 停稳取图、近距离复测、换视、试夹、试提、抓放和试探调度 |
-| `harness/recipes.py`、`expressions.py`、`extensions.py` | 内置任务、声明式计算和独立 Python 包调用 |
-| `harness/critic.py`、`review.py`、`review_candidates.py` | 终态自动复盘、离线验证、版本发布和回退 |
+| `harness/runtime/cell.py` | 读取工位清单、匹配角色、计算静态与动态坐标变换、装配后端 |
+| `harness/registry/tool_contracts.py`、`harness/registry/catalog.py` | 存放版本化规格、效果索引、组合步骤和参数引用。设备对象由会话提供 |
+| `harness/registry/tools.py` | 注册单个工具和组合技能，绑定通用设备接口 |
+| `harness/planner/planning.py` | 本地规划、模型请求和修订。首轮大纲与每次修订单独记录 |
+| `harness/runtime/session.py` | 推进步骤，保存已确认事实、失败信息、输入来源、待答问题和验收结果 |
+| `harness/runtime/execution.py` | 执行顶层及嵌套调用，记录版本、耗时、设备写入和技能结果 |
+| `harness/runtime/journal.py` | SQLite 持久化，提交前落盘、回执、对账、操作建议和控制信号 |
+| `harness/validation/completion.py`、`harness/planner/progress.py` | 固定原目标和完成条件，核验 R 逐项判断的观测来源，按模型预算与现场进度督促 |
+| `harness/validation/verification.py` | 按原任务或 R 补充的验收条件评估独立反馈，可注册新的验收器 |
+| `harness/resilience/recovery.py`、`harness/runtime/observations.py` | 换相机、替代测量、续行、重采及相同计划前缀复用 |
+| `harness/motion/action_feedback.py`、`harness/motion/feedback_monitor.py`、`harness/motion/motion_planner.py` | 动作前在本地检查，发令后核对目标和状态 |
+| `harness/perception/keyframes.py`、`harness/perception/active_view.py`、`harness/grasp/manipulation.py`、`harness/motion/alignment.py`、`harness/planner/exploration.py` | 停稳取图、近距离复测、换视、试夹、试提、抓放和试探调度 |
+| `harness/planner/recipes.py`、`harness/runtime/expressions.py`、`harness/registry/extensions.py` | 内置任务、声明式计算和独立 Python 包调用 |
+| `harness/analysis/critic.py`、`harness/review.py`、`harness/analysis/review_candidates.py` | 终态自动复盘、离线验证、版本发布和回退 |
 
 ## 执行与验收约定
 
@@ -50,7 +72,7 @@ flowchart TD
 ./run.sh catalog --platform mujoco_dual --compare-with piper --category viewpoint
 ```
 
-R 每轮收到全部名称的简表，按需用 `describe_tool(name)` 读取完整契约，用 `search_tools(category="vision")` 找候选。脚本可用 `session.search(category="geometry", resolve=True)`。扩展默认归入 `extensions`，也可在定义中指定已有类别。注册同名 Python 函数时必须显式选择 `replace=True`。向注册表添加内置名称后同步更新 `harness/tool_contracts.py`，重新生成目录并运行分类测试。
+R 每轮收到全部名称的简表，按需用 `describe_tool(name)` 读取完整契约，用 `search_tools(category="vision")` 找候选。脚本可用 `session.search(category="geometry", resolve=True)`。扩展默认归入 `extensions`，也可在定义中指定已有类别。注册同名 Python 函数时必须显式选择 `replace=True`。向注册表添加内置名称后同步更新 `harness/registry/tool_contracts.py`，重新生成目录并运行分类测试。
 
 | 意图 | 建议入口 | 执行边界 |
 | --- | --- | --- |

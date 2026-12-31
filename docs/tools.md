@@ -657,19 +657,29 @@ held evidence required
 
 #### `verify_grasp(feedback, evidence=None)`
 
-Summarize supplied feedback. Only this job's recorded observation can verify a grasp.
+Summarize supplied evidence only. Use check_holding to collect new grasp observations.
 
-#### `probe_grasp(target, width_m=0.0, tolerance_m=None, arm=None, camera=None, effort_nm=None, contact_effort_nm=None, grasp_offset_m=(0, 0, 0), save=False)`
+#### `probe_grasp(target, width_m=0.0, tolerance_m=None, arm=None, camera=None, effort_nm=None, contact_effort_nm=None, grasp_offset_m=(0, 0, 0), save=False, width_tol_m=None)`
 
 Trial close at current TCP. Defaults to zero width and measured load increase vs pre-close.
-Optional contact_effort_nm overrides adaptive torque detection. Verify target at TCP. Candidate only.
+For a new close, `contact_effort_nm` specifies a measured torque minimum.
+`width_tol_m` sets the contact interpretation boundary above the requested
+opening. The motion receipt retains its original station checks. Verify target at TCP. Candidate only.
 
 candidate only
 
-#### `probe_lift(target, lift_m, tolerance_m, width_m=None, arm=None, camera=None, contact_effort_nm=None, grasp_offset_m=None, speed_percent=None, save=False)`
+#### `probe_lift(target, lift_m, tolerance_m, width_m=None, arm=None, camera=None, contact_effort_nm=None, grasp_offset_m=None, speed_percent=None, save=False, co_motion_tolerance_m=None, rise_tolerance_m=None)`
 
 Trial lift along base +Z after a successful probe_grasp on this arm and target.
 Require fresh width/effort and visual co-motion across the lift.
+A visual-only pre-lift loss needs two fresh matching samples before dispatch.
+Re-enter a completed lift at its original path to check the grasp with fresh
+observations. The lift cannot be sent twice for that same closure. The original
+criteria stay in the receipt history. An operator may confirm co-motion,
+rise error, jaw opening and measured contact torque limits for
+[new observations](manipulation.md#changing-the-criteria-for-a-fresh-review).
+The original closing baseline and required load change remain in force.
+RGB-D streams with device counters or clocks default to three observations.
 Omit width_m and contact_effort_nm to reuse trial grasp settings.
 
 trial lift evidence
@@ -678,11 +688,14 @@ trial lift evidence
 
 Read live width, measured torque and target position. Reuse a matching trial grasp.
 Report held after an observed lift and fresh follow-up or target-aware device feedback.
-Never command a motion.
+Recheck a visual-only loss before or after the lift with at least two fresh observations. Never command a motion.
+An [operator or model holding report](manipulation.md#reporting-a-grasp-while-physical-evidence-is-pending)
+can advance independent observation without another grasp recheck. A report
+alone cannot authorize transport, release or insertion.
 
 candidate or verified held
 
-#### `pick_object(target, open_width_m=None, width_m=0.0, approach_m=None, lift_m=None, tolerance_m=None, arm=None, camera=None, speed_percent=None, effort_nm=None, contact_effort_nm=None, grasp_offset_m=(0, 0, 0), rotation=None, nearby=None, save_keyframes=(), retry_candidates=())`
+#### `pick_object(target, open_width_m=None, width_m=0.0, approach_m=None, lift_m=None, tolerance_m=None, arm=None, camera=None, speed_percent=None, effort_nm=None, contact_effort_nm=None, grasp_offset_m=(0, 0, 0), rotation=None, nearby=None, save_keyframes=(), retry_candidates=(), width_tol_m=None)`
 
 Locate, open, approach from base +Z, remeasure, close, trial lift and verify co-motion.
 target is an RGB selector, text or $seg.instance_ref. grasp_offset_m maps observed point to TCP in base axes.
@@ -696,7 +709,7 @@ Require a verified lift or fresh independent target-aware device evidence.
 destination is object xyz in arm base, a visual landmark or $seg.instance_ref. Add place_offset_m.
 Verify open fingers and two fresh observations within tolerance_m after withdrawal.
 
-#### `pick_and_place(target, destination, open_width_m=None, width_m=0.0, approach_m=None, lift_m=None, tolerance_m=None, arm=None, camera=None, speed_percent=None, effort_nm=None, contact_effort_nm=None, grasp_offset_m=(0, 0, 0), place_offset_m=(0, 0, 0), rotation=None, nearby=None, save_keyframes=(), retry_candidates=())`
+#### `pick_and_place(target, destination, open_width_m=None, width_m=0.0, approach_m=None, lift_m=None, tolerance_m=None, arm=None, camera=None, speed_percent=None, effort_nm=None, contact_effort_nm=None, grasp_offset_m=(0, 0, 0), place_offset_m=(0, 0, 0), rotation=None, nearby=None, save_keyframes=(), retry_candidates=(), width_tol_m=None)`
 
 Pick and verify, then place and recheck locally. Supply approach_m, lift_m and tolerance_m.
 Omit open_width_m, width_m and contact_effort_nm for device range and relative load detection.

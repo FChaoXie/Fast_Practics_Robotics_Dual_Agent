@@ -192,4 +192,4 @@ PY
 
 调用 `harness.learned_vision.register(catalog, segmenter=my_segment, refiner=my_depth)`。前者签名为 `(frame, target, threshold)`，返回布尔掩码与分数两个序列，后者签名为 `(frame)`，返回 H×W 米制浮点深度数组。每份目录仅缓存最近一帧、一个目标与阈值的有效结果。帧字典按不可变快照处理，修改图像应生成新帧字典。
 
-离线接口测试用 `./run.sh python -m unittest tests.test_learned_vision tests.test_download_weights -v`。测试注入模拟预测器，验证像素坐标与米制单位换算、同帧复用、异常恢复和跨工具引用。
+离线接口测试用 `./run.sh python -m unittest tests.perception.test_learned_vision tests.perception.test_download_weights -v`。测试注入模拟预测器，验证像素坐标与米制单位换算、同帧复用、异常恢复和跨工具引用。

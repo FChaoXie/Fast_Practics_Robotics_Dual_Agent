@@ -16,3 +16,4 @@ HARNESS_VISION_SERVICE=managed ./run.sh run \
   --task examples/install_ram_slot4.json
 ```
 
+(1)检查变量id使用逻辑，不要重启任务后产生id错误，使用之前id等

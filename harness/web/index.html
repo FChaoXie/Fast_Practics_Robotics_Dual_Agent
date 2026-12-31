@@ -64,16 +64,64 @@
     </div>
     <aside class="col">
       <section class="card" id="operator" hidden>
-        <div class="head"><h3>Waiting for operator input</h3></div>
-        <form id="reply"><p id="question"></p><textarea id="advice" maxlength="2000" rows="2" aria-label="Operator input" placeholder="Enter observations or suggested next steps"></textarea>
+        <div class="head"><h3>Waiting for operator input</h3>
+          <button type="button" class="btn copy-question" id="copyQuestion" hidden>Copy question</button>
+        </div>
+        <div id="operatorUpdate" class="stage" role="status" hidden>
+          <b>Last command</b>
+          <p id="operatorMessage"></p>
+        </div>
+        <form id="reply">
+          <p id="question"></p>
+          <div id="holdingReview" class="stage" hidden>
+            <div class="row">
+              <b id="trialHeading">Completed lift</b>
+              <button type="button" class="btn" id="confirmHolding" hidden>Report holding</button>
+            </div>
+            <p id="liftLimits" class="small"></p>
+            <p id="graspAssessment" hidden></p>
+            <p id="holdingReport" role="status" hidden></p>
+            <p class="small">For a fresh recheck, enter <code>co_motion_tolerance_m</code>, <code>rise_tolerance_m</code>
+              or <code>width_tol_m</code> in mm, or <code>contact_effort_nm</code> in Nm.
+              A matching visual series can resume the plan. Without it, only independent observations continue.</p>
+          </div>
+          <div id="quickCommands" role="group" aria-labelledby="commandLabel commandTool" hidden>
+            <div class="row">
+              <span id="commandLabel" class="small"></span>
+              <code id="commandTool"></code>
+              <button type="button" class="btn" id="executeOnce" data-reply="execute once">Execute once</button>
+              <button type="button" class="btn primary" id="executeContinue" data-reply="execute">Execute &amp; continue</button>
+              <button type="button" class="btn" id="omitCheck" hidden></button>
+            </div>
+            <div id="proposalActions" class="row" hidden>
+              <button type="button" class="btn" id="saveOnly" data-reply="confirm settings">Save only</button>
+              <button type="button" class="btn primary" id="applyOnce" data-reply="confirm execute once">Apply &amp; run once</button>
+              <button type="button" class="btn" data-reply="discard changes">Discard</button>
+            </div>
+            <p id="commandHint" class="small">
+              <span id="recoveryHint">Existing checks apply.</span>
+              <span id="toleranceHint" hidden>Use <code>tolerance=5mm</code> to request a grasp location tolerance change.</span>
+            </p>
+          </div>
+          <details id="operatorSettings" hidden><summary>Operator settings and grasp decisions</summary>
+            <p class="small" id="appliedSettings"></p><p class="small" id="recentSettings"></p>
+          </details>
+          <p class="small">Prefix a setting with <code>scope=step</code>, once, stage, grasp, task or workcell.
+            Enter <code>explain conflict</code> to review a proposal. Budget edits use <code>scope=task</code>.</p>
+          <textarea id="advice" maxlength="2000" rows="2" aria-label="Operator input" aria-describedby="commandHint" placeholder="Enter an instruction or observation"></textarea>
           <div class="row"><button type="button" id="retry">Retry</button><button type="button" id="extend">Extend budget</button>
-          <span class="spacer"></span><button class="btn primary">Send reply</button></div>
+          <span class="spacer"></span><button id="sendReply" class="btn primary">Send reply</button></div>
         </form>
       </section>
       <section class="card" id="progress">
         <div class="head"><h3>Task progress</h3><span class="spacer"></span><span class="small" id="revision"></span></div>
-        <div class="stage"><div class="row"><span>Current step</span><b id="stepNo" class="mono"></b></div><strong id="current">—</strong><div id="taskNote"></div></div>
+        <div class="stage">
+          <div class="row"><span>Current step</span><b id="stepNo" class="mono"></b></div>
+          <strong id="current">—</strong><div id="taskNote"></div>
+          <button type="button" class="btn copy-question" id="copyTaskNote" hidden>Copy question</button>
+        </div>
         <div id="metrics"></div>
+        <div id="criticNote" class="small"></div>
         <div id="reminder" hidden><div class="row"><b>Progress update from E</b><span class="spacer"></span><span id="severity"></span></div><p id="pace"></p><details><summary>Show full update</summary><div id="instruction"></div></details></div>
       </section>
       <section class="card" id="plan">

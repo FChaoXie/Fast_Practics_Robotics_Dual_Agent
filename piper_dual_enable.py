@@ -1,9 +1,11 @@
-"""双 PiPER 默认会实际运动：恢复接口、使能、设置 CAN / MOVE_J、左臂再后臂回零。
+"""双 PiPER 默认会实际运动：恢复接口、退出已停止的示教、使能、CAN / MOVE_J、逐臂回零。
 
---check 仅监听。--enable-only 仅初始化。恢复接口时可能需要系统认证。
+--check 仅监听。--enable-only 只退出已停止的示教、使能并设置 CAN / MOVE_J，不发送位置目标。
+恢复接口时可能需要系统认证。
 
 无路径规划及碰撞检测。请先停止其他控制程序，确认两臂空载、全程无障碍、人员撤离、硬件急停可用。
-拖动示教后按松灵手册核对机械零位并退出示教。使能时可能运动。
+拖动示教后先按松灵手册结束记录，确认示教灯长灭、机械臂有支撑。
+示教臂可以在非零姿态经待机切回 CAN；切换模式和使能都可能引起运动或失去支撑。
 不重设编码器零点，不操作夹爪。退出不自动失能，Ctrl+C 不能停止已发出的运动。
 """
 
@@ -136,12 +138,21 @@ class State:
 
     @property
     def configured(self):
-        return self.enabled == 6 and (self.ctrl, self.mode) == (1, 1)
+        return self.enabled == 6 and (self.ctrl, self.mode) == (1, 1) and self.teach in (0, 2)
 
     @property
     def ready(self):
         return (self.configured and self.stable and self.still and self.motion == 0
-                and not self.fault and not self.error and self.teach in (0, 2))
+                and not self.fault and not self.error)
+
+    @property
+    def needs_handoff(self):
+        return self.ctrl == 2 or (self.ctrl == 0 and self.teach == 2)
+
+    def handoff_problem(self):
+        if self.teach not in (0, 2):
+            return f"示教仍在记录或回放（teach_status={self.teach}），请按手册结束并确认示教灯长灭"
+        return ""
 
 
 def decode(name, rows, now):
@@ -200,31 +211,90 @@ def report(ports, states):
               f"静止检查={s.still}  初始化={'通过' if s.ready else '未通过'}")
         if not s.still:
             print(f"  {name} 未确认静止的关节：{', '.join(f'J{j}' for j in s.motion_axes)}")
+        if problem := s.handoff_problem():
+            print(f"  {name} {problem}")
+        elif s.needs_handoff:
+            print(f"  {name} 示教已停止，仍需经待机切换到 CAN 控制")
         if s.joints_mdeg[1] < 0 or s.joints_mdeg[2] > 0:
             print(f"  {name} J2 或 J3 在 SDK 名义范围外，请核对实际机械姿态和厂商回零条件。")
         print(f"  {name} 原始角度(°) {[v / 1000 for v in s.joints_mdeg]}  "
               f"六轴在 ±{ZERO_TOL_MDEG / 1000:g}° 容差内={s.at_zero}")
     reached = all(s.motion == 0 and s.stable for s in states.values())
+    print("两臂均已退出示教、六轴使能且为 CAN / MOVE_J：" +
+          ("是" if all(s.configured and s.stable for s in states.values()) else "否"))
     print("两臂 motion_status 均持续为 0：" + ("是" if reached else "否"))
     print("双臂回零核验：" + ("通过" if all(s.ready and s.at_zero for s in states.values()) else "未通过"))
     return all(s.ready for s in states.values())
 
 
-def wait_for(ports, condition, phase, timeout=5):
+def wait_for(ports, condition, phase, timeout=5, *, handoff=None):
     deadline = time.monotonic() + timeout
     while True:
         states = observe(ports)
         for name, s in states.items():
-            if s.fault or s.error or s.ctrl not in (0, 1) or s.teach not in (0, 2):
+            # 仅在受控的示教交接期间允许指定臂暂时保持 ctrl_mode=2。
+            allowed = handoff.get(name, (0, 1)) if handoff is not None else (0, 1)
+            if s.fault or s.error or s.ctrl not in allowed or s.teach not in (0, 2):
                 report(ports, states)
                 if s.fault or s.error:
                     raise RuntimeError(f"{name} 控制器故障，arm_status={s.fault} err_code={s.error}")
-                raise RuntimeError(f"{name} 未退出示教、联动或回放，ctrl_mode={s.ctrl} teach_status={s.teach}")
+                raise RuntimeError(f"{name} {phase}模式不符，ctrl_mode={s.ctrl} teach_status={s.teach}")
+            if handoff is not None and name in handoff:
+                require(s.motion == 0, f"{name} 示教交接期间 motion_status={s.motion}，未确认到位")
+            elif s.needs_handoff:
+                raise RuntimeError(f"{name} 示教状态变化，请核对当前姿态后重新运行")
         if all(s.stable and s.still for s in states.values()) and condition(states):
             return states
         if time.monotonic() >= deadline:
             report(ports, states)
             raise RuntimeError(f"{phase}超时，不重发指令")
+
+
+def validate_start(states):
+    problems = []
+    for name, s in states.items():
+        if s.fault or s.error:
+            problems.append(f"{name} 控制器故障 arm_status={s.fault} err_code={s.error}")
+        elif s.ctrl not in (0, 1, 2):
+            problems.append(f"{name} 不允许从 ctrl_mode={s.ctrl} 接管")
+        elif reason := s.handoff_problem():
+            problems.append(f"{name} {reason}")
+    require(not problems, "；".join(problems))
+
+
+def exit_teaching(ports, driver, states):
+    """示教记录结束后，逐臂确认 2 → 0 → 1，绝不在示教模式下下发目标。"""
+    validate_start(states)
+    expected = {k: (s.ctrl,) for k, s in states.items() if s.needs_handoff}
+    if not expected:
+        return
+
+    def settled(rows):
+        return all(s.enabled in (0, 6) and s.motion == 0 and
+                   (s.ctrl != 1 or s.mode in (0, 1, 2)) for s in rows.values())
+
+    def confirm(name, target, label):
+        previous = expected[name][0]
+        before = wait_for(ports, settled, f"{name} {label}前检查", handoff=expected)
+        arm = driver(name)
+        # 建立 SDK 连接后再取新帧，防止操作员在连接期间接管。
+        fresh = wait_for(ports, settled, f"{name} {label}前复核", handoff=expected)
+        for key in SERIALS:
+            require(before[key].ctrl == fresh[key].ctrl and before[key].enabled == fresh[key].enabled,
+                    f"{key} 在示教交接前发生状态变化")
+        print(f"{name} {label}，ctrl_mode {previous} → {target}", flush=True)
+        arm.ModeCtrl(target, 0x01, SPEED_PERCENT, 0x00)
+        expected[name] = (previous, target)
+        wait_for(ports, lambda rows: settled(rows) and rows[name].ctrl == target
+                 and (target == 0 or rows[name].mode == 1),
+                 f"{name} {label}确认", handoff=expected)
+        expected[name] = (target,)
+
+    for name in expected:
+        if expected[name] == (2,):
+            confirm(name, 0, "退出示教并进入待机")
+        confirm(name, 1, "切换 CAN / MOVE_J")
+        print(f"{name} 已确认退出示教控制，ctrl_mode=1 mode_feed=1")
 
 
 def home_sequentially(ports, driver):
@@ -256,7 +326,7 @@ def home_sequentially(ports, driver):
     return wait_for(ports, ready, "双臂零位复核")
 
 
-def configure(ports, connect, *, home):
+def configure(ports, connect, *, home, initial):
     def safe(states):
         return all(s.enabled in (0, 6) and s.motion == 0 and
                    (s.ctrl == 0 or s.mode in (0, 1, 2)) for s in states.values())
@@ -273,8 +343,15 @@ def configure(ports, connect, *, home):
                 drivers[name] = arm
             return drivers[name]
 
+        states = observe(ports)
+        for name, current in states.items():
+            start = initial[name]
+            require((start.ctrl, start.teach, start.enabled) ==
+                    (current.ctrl, current.teach, current.enabled),
+                    f"{name} 启动期间控制模式、示教或使能状态变化，请复核后重新运行")
+        exit_teaching(ports, driver, states)
+        states = wait_for(ports, safe, "两臂发令前状态检查")
         for name in SERIALS:
-            states = wait_for(ports, safe, "两臂发令前状态检查")
             if states[name].configured:
                 print(f"{name} 已使能且处于 CAN / MOVE_J，跳过初始化")
                 continue
@@ -288,7 +365,7 @@ def configure(ports, connect, *, home):
             if not states[name].configured:
                 print(f"{name} 设置 CAN / MOVE_J，速度比例 {SPEED_PERCENT}%", flush=True)
                 arm.ModeCtrl(0x01, 0x01, SPEED_PERCENT, 0x00)
-                wait_for(ports, lambda st: safe(st) and st[name].configured, f"{name} 模式确认")
+                states = wait_for(ports, lambda st: safe(st) and st[name].configured, f"{name} 模式确认")
         if home:
             return home_sequentially(ports, driver)
         return wait_for(ports, lambda st: all(s.ready for s in st.values()), "双臂初始化核验")
@@ -298,7 +375,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--check", action="store_true", help="只读核验状态和零位，未全部通过时退出码为 1")
-    modes.add_argument("--enable-only", action="store_true", help="只使能和设置 CAN / MOVE_J，不回零")
+    modes.add_argument("--enable-only", action="store_true", help="退出已停止的示教、使能和设置 CAN / MOVE_J，不发送位置目标")
     args = parser.parse_args()
     with open(__file__, "rb") as lock:
         try:
@@ -318,13 +395,20 @@ def main():
         if satisfied:
             print("已满足要求，未发送机械臂指令。")
             return 0
+        validate_start(states)
+        if any(s.needs_handoff for s in states.values()):
+            print("即将由待机切回 CAN。请先确认示教记录已结束、示教灯长灭、支撑稳固、人员撤离；"
+                  "非零姿态切换时可能失去支撑力或产生运动。",
+                  flush=True)
+            if args.enable_only:
+                time.sleep(3)
         if not args.enable_only:
             print("注意：默认将按 left → rear 顺序自动回零，无碰撞检测。"
                   "请确保双臂空载、路径无障碍、人员撤离、硬件急停可用。"
                   "3 秒后开始，发令前可用 Ctrl+C 取消。", flush=True)
             time.sleep(3)
         from piper_sdk import C_PiperInterface_V2
-        states = configure(ports, C_PiperInterface_V2, home=not args.enable_only)
+        states = configure(ports, C_PiperInterface_V2, home=not args.enable_only, initial=states)
         print("双臂最终状态")
         ok = report(ports, states)
         return 0 if ok and (args.enable_only or all(s.at_zero for s in states.values())) else 1

@@ -100,7 +100,7 @@ R 给出目标、容差、可选动作和所需关键帧。E 在同一任务内�
 
 对上例可指定 `"verification": {"id":"aligned","axes":"xy","destination":[0.01,0,0.5],"rotation_mode":"yaw","tolerance_m":0.0005,"rotation_tolerance_rad":0.02}`。E 从台账核实这些字段，单纯的平移成功不能通过该角度要求。
 
-离线测试可运行 `./run.sh python -B -m unittest tests.test_alignment`，覆盖偏心旋转、跨 ±π 的偏航修正、三维姿态、退化标记、旧帧及中断恢复。
+离线测试可运行 `./run.sh python -B -m unittest tests.motion.test_alignment`，覆盖偏心旋转、跨 ±π 的偏航修正、三维姿态、退化标记、旧帧及中断恢复。
 
 ## 无开度和力矩先验时的持物判断
 
@@ -111,7 +111,251 @@ R 给出目标、容差、可选动作和所需关键帧。E 在同一任务内�
 
 自动调度和显式调用 `probe_lift` 都要求 `probe_grasp` 已签发同臂同目标的试夹候选。E 查验标定版本、工位台账中该臂最后一次实际发出的夹爪指令及其完成回执。再次开合、空夹或失去夹持证据后旧候选失效。仅有闭合记录、模型给出的力矩阈值或 `held=true` 文本均不能授权试提。自动调度还会跳过已经成功试提的候选。
 
-`effort_nm` 控制下发力矩，PiPER 工位默认 1.0 N·m，与 1000 mN·m 对应。可选 `contact_effort_nm` 用于显式指定实测力矩幅值判据，和工位或任务策略同时存在时采用较大值。未给定时使用上述相对变化，不推断手腕六维接触力。夹爪摩擦、形变及视觉遮挡仍可能造成误判。逻辑仿真和现有 MuJoCo 适配器仅上报开度，单靠这项反馈无法验收持物。
+`effort_nm` 控制下发力矩，PiPER 工位默认 1.0 N·m，与 1000 mN·m 对应。可选 `contact_effort_nm` 用于显式指定实测力矩幅值判据，未收到人工确认时按原工位和任务策略取较大值。人工确认后，本次抓取的判读采用确认值。未给定时使用上述相对变化，不推断手腕六维接触力。夹爪摩擦、形变及视觉遮挡仍可能造成误判。逻辑仿真和现有 MuJoCo 适配器仅上报开度，单靠这项反馈无法验收持物。
+
+### Rechecking a suspended grasp before a test lift
+
+After a successful `probe_grasp`, a visual localization failure such as
+`object_not_at_gripper` suspends the candidate and rejects the lift. The executor
+keeps the original close receipt, target, offset and contact criteria. It never
+reopens or recloses the jaws to repair this observation.
+
+1. For a read-only review, call `check_holding` with the original arm. Omitting
+   the target reuses the saved target, including its instance ID. Prefer the
+   original calibrated camera.
+2. A suspended trial needs two independent stationary observations. Both must
+   satisfy the original contact checks and the active localization criteria
+   with advancing frames and gripper timestamps. A new action on the grasping
+   arm prevents recovery.
+3. A successful review returns `candidate=true` and `held=null`. A planned
+   `probe_lift` can perform the same review internally before its normal motion
+   checks. Only measured co-motion during the lift can confirm this trial.
+
+An initial close that never qualified, lost load, a fault or an unverifiable
+old checkpoint cannot qualify through this pre-lift path. A completed lift
+has its own observation procedure below. A genuine
+`missing_grasp_baseline` still blocks the lift. `verify_grasp` only summarizes
+existing evidence. It cannot refresh the measurements.
+
+For older checkpoints, the executor checks the recorded trial result, original
+action and subsequent evidence in this job. It requires a documented visual
+loss without contrary contact evidence. Historical observations never count as
+the two fresh samples.
+
+Each hardware camera session has a `camera_stream_id`. After a restart, both
+frame counters can reset together. To reproject a saved instance on the same
+camera, the executor accepts that reset when the new stream has a distinct ID,
+the frame is new and both color and depth device timestamps advance. This also
+works for older checkpoints missing a stream ID. A new host timestamp alone
+cannot establish freshness. The executor still needs two new observations
+from the reopened camera to restore a suspended grasp candidate.
+
+### Restoring holding evidence after a completed lift
+
+This procedure applies to any object and arm with a matching trial. The
+executor uses the original target instance, arm, gripper baseline, grasp
+offset, calibrated camera and the completed close and lift receipts. A lift
+receipt proves motion completion. The object may still have `held=null`.
+
+When visual evidence is missing, re-entering the original `probe_lift` or
+calling `check_holding` can restore it. For RGB-D cameras with device counters
+or clocks on both streams, E takes three stationary observations after a lift
+and three on a recheck. Other adapters keep their original one post-lift
+observation and two on a recheck. Set `feedback_monitor.lift_observation_frames`
+to a positive integer in a task or station to change the count. A recheck
+always needs at least two new observations. Each must pass against the
+pre-lift measurement and the new frames must agree with each other.
+The archived frames serve only as references. Recovery does not open,
+close or lift again. Lost load, a changed grasp, conflicting arm commands
+or an unverifiable receipt cannot be resolved by replaying old images.
+
+When the measured jaw opening is at or below the closed limit while feedback
+still indicates load, E reports `ambiguous_grasp`. This reading clears the
+holding evidence. For a completed lift it preserves the reference for a
+fresh check. All new readings must pass. If the image is usable, the report
+also includes the independent co-motion and rise errors.
+
+A successful observation produces a new evidence ID. A pending placement
+or alignment can then take its own current measurement and continue.
+This also applies inside `pick_object` and `pick_and_place`. A standalone
+`verify_grasp` remains a summary. When it lacks a positive result from
+a job-bound feedback sample on a lifted target, local recovery can supply
+fresh `check_holding` evidence for the same trial.
+
+| Report field | Measurement |
+|---|---|
+| `contact_check` | Measured and requested openings, closed limit, measured torque, contact criterion and any contact error |
+| `position_check` | Object location relative to the gripper and original grasp offset |
+| `follow_check` | Distance between the observed object and its predicted point after the measured TCP motion |
+| `stationary_check` | Motion of the object relative to the first frame in the stationary series, compensated for measured TCP motion |
+| `repeatability` | Sample standard deviations for that series, plus the raw mask centers and the largest inter-frame tracking error |
+| `holding_check` | Subsequent comparison against the confirmed post-lift observation |
+| `rise_check` | Observed vertical displacement and its deviation from the requested lift |
+| `review_limits` | Original and effective error tolerances for this completed lift |
+| `grasp_assessment` | Visual support, contact state, frame IDs, worst observed errors and unresolved gaps |
+
+#### Feature tracking and repeatability
+
+E extracts local corners from the interior of the selected object mask and
+uses measured camera depth to obtain their positions in the arm base frame.
+Patches stay in the local checkpoint. Mutual appearance matches and preserved
+distances between points determine correspondences independently of the
+permitted error. At least four distributed inliers are needed to use features.
+If the reference lacks depth, texture or reliable matches, E compares mask
+medians and records the fallback. An old reference can therefore use a median
+for the original lift and features between new observations.
+
+The signed median displacement reports the typical offset of matched points.
+The motion test uses the larger of its magnitude and the median individual
+point error so opposing displacements cannot cancel out. The report keeps
+the uncorrected mask-center error, inlier count and 90th percentile error.
+`lateral_error_m` is the XY norm in the arm base. `vertical_residual_m` is
+signed Z and `vertical_error_m` is its magnitude. The independent location
+test still compares the observed mask center with the grasp offset.
+
+For at least two comparable frames, E computes per-axis sample standard
+deviations with denominator n − 1, combines X and Y in quadrature, and
+reports Z separately. If any pair lacks features, the entire scatter estimate
+uses mask medians. Small scatter can coexist with a systematic position error.
+The estimate does not widen thresholds or average away a failed sample.
+
+#### Changing the criteria for a fresh review
+
+For new trials, `co_motion_tolerance_m` and `rise_tolerance_m` can be
+set on `probe_lift`, then fall back to task and station `feedback_monitor`
+settings, then to the original `tolerance_m`. The executor saves these
+criteria at dispatch. A localization override does not change either one.
+
+For a new `probe_grasp`, `pick_object` or `pick_and_place`, `width_tol_m`
+sets the jaw opening tolerance for this trial. The closed boundary is the
+requested jaw opening plus this tolerance. The station's controller receipt
+and width stability checks keep their own settings. `contact_effort_nm`
+sets a minimum measured torque magnitude in Nm. `effort_nm` sets drive torque.
+
+Before lifting, a pending `check_holding` or `probe_lift` can also receive
+an operator width edit for an existing candidate. It is bound to that close
+and used for fresh contact readings. An empty or unverified original close
+cannot become a candidate from a setting. Once the lift runs, its effective
+width is recorded with the other original lift criteria.
+
+For an unresolved completed lift, including a matched lift inside another
+skill, request one or more review settings in a single reply. This example
+shows the syntax only. Choose values from the calibrated workcell.
+
+```text
+width_tol_m=1mm contact_effort_nm=0.3Nm co_motion_tolerance_m=5mm rise_tolerance_m=4mm
+```
+
+Inspect the proposed values. Reply `confirm settings` to save without
+observing or `confirm execute once` to save and recheck the lift only.
+For a pending `probe_lift`, `recheck and continue` allows later steps on success.
+The override belongs to the completed action ID in `review_criteria`.
+It applies only to fresh measurements of that trial, including after restart.
+It cannot alter the original `lift_criteria`, motion request, pre-lift
+reference or receipt. A later trial starts with its own settings. A confirmed
+contact criterion takes precedence over the trial and station interpretation defaults. If the original grasp
+used an adaptive load change, adding a numeric minimum preserves that test.
+
+New trials use `minimum_rise_m` with a default of the smaller of the rise
+tolerance and half the requested travel. Legacy trials preserve their original minimum.
+Changing the allowed height error does not change this minimum. The separate
+stationary consistency check uses the smaller of the original grasp tolerance
+and the effective co-motion tolerance. A change to co-motion cannot resolve
+ambiguous contact, lost load, duplicate images or localization errors.
+
+An older checkpoint without saved lift criteria must document the original
+observation and a visual-only rejection. If an earlier executor invalidated a
+trial with saved criteria after an ambiguous reading, E can reopen observations
+when the recorded exposure, feedback timestamp and trial history match. A later
+loss of contact disqualifies the trial. A `missing_grasp_baseline` message
+alone cannot recover it. If the operator confirmed a localization setting before that lift,
+the original observation records the effective value.
+
+At a pending completed lift, `recheck and continue` revalidates the grasp and
+continues the task on success. `recheck only` revalidates the grasp and leaves any
+remaining steps pending. If observations still disagree, E reports the
+separate measurements and asks R for a read-only review when available.
+
+#### Reporting a grasp while physical evidence is pending
+
+For a matching unresolved close or lift, finish or discard any settings proposal,
+then send `confirm holding`. E describes any conflict. Confirm that same observation
+once in reply. The confirmation is bound to the task, trial, settings and assessment.
+R can report `visual_grasp` with the latest image ID actually supplied for review.
+
+Visual tracking takes priority when the jaw opening is ambiguous. A supported
+series can produce a measured holding decision and resume the plan without another
+confirmation, closure or lift. A report without sufficient measurements still
+permits independent destination inspection. See [operator control](operator-control.md)
+for the conditions, scopes and limits.
+
+### Operator settings for a pending step
+
+Enter a complete reply to the current question. Use spaces between assignments.
+The examples below illustrate the command syntax. Choose values for the task
+and the calibrated workcell.
+
+For a new trial close, set `feedback_monitor.grasp_localization_tol_m` in the
+workcell file to supply a default in metres. The task can provide the same field
+for its own precision requirements. The explicit `probe_grasp.tolerance_m`
+argument takes precedence over both. An existing grasp retains the original
+trial value for diagnostics. Changing a running job uses the versioned replies
+below and leaves the workcell file unchanged.
+
+| Example | Scope |
+|---|---|
+| `execute once get_joints {"arm":"rear"}` | Request a read-only operation before the pending step. |
+| `execute once probe_lift lift_m=10mm` | Propose a new lift distance for the pending step. It will run at most once after a conflicting value is confirmed. |
+| `camera=left_wrist` | Select a configured camera on a compatible step. A change to a planned camera motion requires a new viewpoint plan. |
+| `tolerance=5mm` or `tolerance_m=0.005` | Set the visual grasp location tolerance for a pending pre-lift `probe_lift` or `check_holding`, bound to the original arm, target and closure. |
+| `co_motion_tolerance_m=5mm` | Set the motion error tolerance on a new trial or request a fresh review limit for a completed trial. |
+| `rise_tolerance_m=4mm` | Set the allowed error in measured vertical travel. |
+| `width_tol_m=1mm` | Set the closed boundary relative to the requested opening on a new grasp or fresh lift review. |
+| `increase tolerance` | Request the original trial tolerance when it is larger than the current one. Otherwise specify the desired distance. |
+| `threshold=0.65` | Set the unitless segmentation score for `segment` or `locate` to a value strictly between 0 and 1. |
+| `speed_percent=15` | Set the commanded speed on a supported step as an integer percentage. |
+| `effort_nm=0.7Nm` | Set the gripper torque command on a compatible tool. |
+| `contact_effort_nm=0.3Nm` | Set the measured contact torque criterion. Confirmed trial criteria replace empirical defaults. Force in newtons cannot be substituted for torque. |
+| `max_speed_rad_s=0.01rad/s` | Set the stationary joint speed criterion. Dispatch readiness has an independent limit. |
+| `position_tol_m=1mm` | Set the task's TCP position feedback tolerance. This is separate from visual grasp localization. |
+
+These examples also apply to the terminal. Use `discard changes` to withdraw
+a proposal, or send a replacement. A named command that matches the current
+step inherits omitted arguments. Supply the required arguments for a different
+operation. A read-only detour keeps the pending step. A new action normally
+leaves a replan pending so that its effects can be taken into account.
+
+When a standalone check fails and the next scheduled operation covers it,
+E can offer to omit that one step in the failure report. For example, if the
+report names `verify_grasp` and the following `probe_lift`, reply
+`confirm skip verify_grasp` or `确认跳过 verify_grasp`. This removes the
+standalone summary and attempts the planned lift once. The dashboard also
+shows both tool names in the confirmation dialog. If no option was shown,
+`skip check` requests a review without dispatching an action.
+
+The executor checks the original arm, target and trial when determining
+whether the separate review is redundant. It keeps checks whose outputs
+are needed later. The same mechanism can combine an unused joint limit
+diagnostic with a read-only trajectory check covering the same joint
+configuration. The confirmation applies only to the displayed question and
+step pair. The journal records `omitted_checks` and retains the following
+step's receipt path. No successful observation is inferred. Built-in
+feedback, contact, motion and receipt checks still run.
+
+For example, suppose the pending step uses 3 mm and the original trial uses
+4 mm. A reply of `tolerance=5mm` presents the conflicting settings for review
+and sends no motion. Reply `confirm settings` (`确认修改`) to save only, or
+`confirm execute once` (`确认执行一次`) to save and attempt the step once.
+After saving only, `execute once` (`执行一次`) runs the pending step separately.
+
+The confirmed 5 mm applies to both visual distances, one measured using the
+step's grasp offset and one using the original offset adjusted for rotation.
+The saved trial remains unchanged. A measured error of 5.57 mm still exceeds
+5 mm. The lift's co-motion and rise tests retain their original tolerances.
+Contact, controller, collision and receipt checks still apply. The
+`position_check` result records the measured errors and limits in metres.
+
+Run `./run.sh python -B -m unittest tests.grasp.test_grasp_recovery tests.grasp.test_post_lift_recovery tests.resilience.test_recovery_review` for offline tests.
 
 ## 停稳取帧与保存
 
@@ -133,7 +377,7 @@ R 给出目标、容差、可选动作和所需关键帧。E 在同一任务内�
 
 每个写入阶段在台账中有稳定路径和冻结的绝对目标。未发令便中断时，恢复后重采对应前置证据。已发令则保留用于比对的历史基线，依靠原动作回执恢复，不重复闭合或抬升。未知回执不能触发下一个动作。试夹、试提和放置分别在不同阶段重新签发证据。空夹、未跟随、旧反馈或目标随退爪离开均不能通过相应验收。
 
-离线回归可运行 `/usr/bin/python3 -B -m unittest tests.test_manipulation`。测试通过程序化夹具模拟像素、力矩、空夹、夹持、延迟确认和失落，并以真实配置验证工位绑定。普通 `sim` 中的目标不会随夹爪运动，不能用它模拟完整搬运。测试没有连接硬件，也没有验证抓取精度、实时性或真机重复成功率。
+离线回归可运行 `/usr/bin/python3 -B -m unittest tests.grasp.test_manipulation`。测试通过程序化夹具模拟像素、力矩、空夹、夹持、延迟确认和失落，并以真实配置验证工位绑定。普通 `sim` 中的目标不会随夹爪运动，不能用它模拟完整搬运。测试没有连接硬件，也没有验证抓取精度、实时性或真机重复成功率。
 
 ## 可复现的离线演示
 

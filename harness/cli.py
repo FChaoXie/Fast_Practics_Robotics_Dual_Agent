@@ -2,21 +2,22 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing, nullcontext
+from contextlib import closing, ExitStack
 import json
+import sqlite3
 from pathlib import Path
 
 import numpy as np
 
-from . import critic
-from .cell import ROOT, Inventory, Workcell, read_cell, read_json
-from .journal import Journal, RECONCILIATION_OUTCOMES, compact
-from .managed_vision import ManagedVision
-from .planning import JsonModel, ModelPlanner, model_review
-from .session import ToolSession
-from .tool_contracts import CATEGORIES
-from .tools import build_catalog
-from .recipes import load_task
+from harness.analysis import critic
+from harness.runtime.cell import ROOT, Inventory, Workcell, read_cell, read_json
+from harness.runtime.journal import Journal, RECONCILIATION_OUTCOMES, compact
+from harness.managed_vision import ManagedVision
+from harness.planner.planning import JsonModel, ModelPlanner, model_review
+from harness.runtime.session import ToolSession
+from harness.registry.tool_contracts import CATEGORIES
+from harness.registry.tools import build_catalog
+from harness.planner.recipes import load_task
 
 
 def _count(text):
@@ -28,6 +29,10 @@ def _count(text):
 
 def _run_task(args):
     task = load_task(args.task) if args.task else {"goal": args.goal}
+    if args.task_family:
+        task["task_family"] = args.task_family
+    if args.review_requests is not None:
+        task.setdefault("budget", {})["review_requests"] = args.review_requests
     if args.verification:
         task["verification"] = args.verification
     for key in ("requests", "rounds", "calls", "human"):
@@ -51,10 +56,16 @@ def parser():
     monitor.add_argument("--platform", default="piper")
     monitor.add_argument("--port", type=int, default=8765, help="Local dashboard port, defaults to 8765")
     monitor.add_argument("--cameras", action="store_true", help="Open standalone camera previews. For active tasks use run --dashboard")
+    experience = subs.add_parser("experience", help="Query or rebuild local Critic summaries without opening devices")
+    experience.add_argument("--family")
+    experience.add_argument("--job")
+    experience.add_argument("--rebuild", action="store_true", help="Replace the derived index from a read-only journal")
     for cmd in ("run", "resume", "call", "catalog"):
         sp = subs.add_parser(cmd)
         sp.add_argument("--platform", default="sim", help="sim, replay, mujoco, piper or a workcell JSON path")
         if cmd in ("run", "resume"):
+            sp.add_argument("--experience", choices=("off", "shadow", "risks", "recommend"),
+                            help="Optional local Critic context. Default: shadow (log without sending)")
             sp.add_argument("--dashboard", action="store_true", help="Show the live dashboard with local-only camera previews")
             sp.add_argument("--dashboard-port", type=int, default=8765, help="Local dashboard port, defaults to 8765")
             sp.add_argument("--planner", choices=("auto", "local", "model"),
@@ -65,6 +76,9 @@ def parser():
             group = sp.add_mutually_exclusive_group(required=True)
             group.add_argument("--task", help="Task name or JSON path")
             group.add_argument("--goal", help="Natural-language goal. In auto mode the model plans the task")
+            sp.add_argument("--task-family", help="Stable family label for local Critic comparisons")
+            sp.add_argument("--max-review-requests", dest="review_requests", type=_count,
+                            help="Automatic post-task online review attempts, default 1. Zero keeps it local")
             sp.add_argument("--verification", type=json.loads)
             sp.add_argument("--max-rounds", dest="rounds", type=_count,
                             help="Main planning rounds only. Repairs, diagnostics and reviews use no main rounds")
@@ -76,6 +90,8 @@ def parser():
                             help="Limit new requests for human input. When exhausted, preserve task state until the limit is extended")
         if cmd == "resume":
             sp.add_argument("job")
+            sp.add_argument("--wait-for-reply", action="store_true",
+                            help="Reattach to an unanswered question without retrying or checking actions")
         if cmd == "call":
             sp.add_argument("name")
             sp.add_argument("--args", type=json.loads, default={})
@@ -121,6 +137,17 @@ def parser():
 
 def execute(args):
     cmd = args.cmd
+    if cmd == "experience":
+        from harness.analysis import experience
+        path = Path(args.database or ROOT / "runs" / "tasks.sqlite3").resolve()
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
+            log = Journal.read_view(connection)
+            index = experience.default_path(log)
+            if args.rebuild or not index.exists():
+                experience.rebuild(log)
+            elif args.job:
+                experience.sync(log, args.job)
+            return experience.report(index, args.family, job_id=args.job)
     if cmd == "release":
         data = read_json(args.file)
         return critic.release(args.library, data.get("proposal", data))
@@ -129,7 +156,7 @@ def execute(args):
     vision = ManagedVision.for_task() if cmd in ("run", "resume") else None
     catalog = build_catalog(critic.load(args.library), vision_predict=vision.predict if vision else None)
     if cmd == "doctor":
-        from .diagnostics import diagnose
+        from harness.analysis.diagnostics import diagnose
         return diagnose(args.platform, catalog, args.check_api)
     if cmd == "catalog":
         inventory = Inventory(*read_cell(args.platform))
@@ -139,10 +166,10 @@ def execute(args):
         return [catalog.resolve(s.name, inventory) for s in catalog.search(args.query, category=args.category)]
     with closing(Journal(args.database)) as db:
         if cmd == "dashboard":
-            from .dashboard import standalone
+            from harness.monitoring.dashboard import standalone
             return standalone(db, args.platform, args.port, args.cameras)
         if cmd == "activate-candidate":
-            from .review import activate_candidate
+            from harness.review import activate_candidate
             return activate_candidate(db, args.library, args.candidate_id)
         if cmd in ("motion-lock", "unlock-motion"):
             config, _ = read_cell(args.platform)
@@ -166,12 +193,12 @@ def execute(args):
         if cmd == "reconcile":
             return db.reconcile(args.action_id, args.outcome, args.operator, args.evidence)
         if cmd == "report":
-            from .report import render
+            from harness.analysis.report import render
             html = render(db.load(args.job), db.events(args.job, with_seq=True), db.actions(args.job))
             args.file.write_text(html, encoding="utf-8")
             return {"report": str(args.file.resolve())}
         if cmd == "critic":
-            from .review import get_review, review_summary
+            from harness.review import get_review, review_summary
             report = critic.analyze(db.events(args.job, with_seq=True))
             report["automatic"] = get_review(db, args.job, args.library)
             saved = report["automatic"] or {}
@@ -196,13 +223,25 @@ def execute(args):
             JsonModel(allow_transport_retry=not capped), require_plan=True)
         planner = advisor if mode == "model" else None
         options = dict(advisor=advisor, wait=not getattr(args, "once", False), console=True)
-        with vision or nullcontext(), Workcell(*read_cell(args.platform)) as cell:
+        attach = cmd == "resume" and getattr(args, "wait_for_reply", False)
+        with ExitStack() as stack:
+            if vision and not attach:
+                stack.enter_context(vision)
+            cell = stack.enter_context(Workcell(*read_cell(args.platform)))
             if mode == "local" and cmd in ("run", "resume"):
                 cell.config.setdefault("packages", {})["offline"] = True
             session = ToolSession(cell, journal=db, planner=planner, catalog=catalog, library=args.library,
-                                  review_model=advisor.model if advisor else None, planner_mode=mode)
+                                  review_model=advisor.model if advisor else None, planner_mode=mode,
+                                  experience_mode=getattr(args, "experience", None))
+            if attach:
+                # Reject before starting camera previews or the vision worker.
+                # follow repeats the check under the journal write lock.
+                session.check_wait_for_reply(args.job)
+                options["wait_for_reply"] = True
+                if vision and options["wait"]:
+                    stack.enter_context(vision)
             if getattr(args, "dashboard", False):
-                from .dashboard import Dashboard
+                from harness.monitoring.dashboard import Dashboard
                 with Dashboard(db, cell, args.dashboard_port, session=session, cameras=True) as ui:
                     return ui.run(task, getattr(args, "job", None), options)
             if cmd == "resume":

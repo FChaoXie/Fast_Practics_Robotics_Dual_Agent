@@ -20,9 +20,9 @@
 ```bash
 ./run.sh catalog --platform mujoco_dual --compare-with piper
 ./run.sh catalog --platform piper --query contact_probe
-/usr/bin/python3 -m unittest tests.test_main_catalog tests.test_compat_tools tests.test_cloud_tools \
-    tests.test_assembly_tools tests.test_virtual_skills tests.test_movement_tools \
-    tests.test_learned_vision tests.test_recovery tests.test_supervision
+/usr/bin/python3 -m unittest tests.registry.test_main_catalog tests.registry.test_compat_tools tests.registry.test_cloud_tools \
+    tests.registry.test_assembly_tools tests.registry.test_virtual_skills tests.motion.test_movement_tools \
+    tests.perception.test_learned_vision tests.resilience.test_recovery tests.resilience.test_supervision
 ```
 
 ## 旧调用迁移

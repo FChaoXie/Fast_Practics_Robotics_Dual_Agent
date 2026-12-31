@@ -44,7 +44,7 @@ orbited = relative_pose(start, rotvec_rad=[0, 0, np.pi / 2], center_m=[0, 0, 0])
 
 `piper` 和 `piper_left` 共享 [piper_kinematics.json](../configs/piper_kinematics.json)。左臂和后臂均按提供的固件 `S-V1.9-1` 配置。[松灵版本说明](https://github.com/agilexrobotics/piper_ros/blob/noetic/README%28EN%29.md) 以 `S-V1.6-3` 为分界，含该版本及更新固件用 `dh_is_offset=1`，更早版本用 `0`。这是 SDK 的名义几何选择，不会修改控制器固件。每臂可单独配置。模型设置和标定共同参与工位版本摘要。
 
-[松灵 SDK](https://github.com/agilexrobotics/piper_sdk/blob/master/piper_sdk/kinematics/piper_fk.py) 使用改进 DH。每行依次乘 `Tx(a) Rx(alpha) Rz(q + theta0) Tz(d)`。下表为 `dh_is_offset=1`，便于对照，角度以度展示。[实现](../harness/kinematics.py) 内部使用米、弧度。
+[松灵 SDK](https://github.com/agilexrobotics/piper_sdk/blob/master/piper_sdk/kinematics/piper_fk.py) 使用改进 DH。每行依次乘 `Tx(a) Rx(alpha) Rz(q + theta0) Tz(d)`。下表为 `dh_is_offset=1`，便于对照，角度以度展示。[实现](../harness/motion/kinematics.py) 内部使用米、弧度。
 
 | 关节 | a 前一轴 (m) | α 前一轴 (°) | d (m) | θ₀ (°) |
 | --- | ---: | ---: | ---: | ---: |
@@ -71,7 +71,7 @@ orbited = relative_pose(start, rotvec_rad=[0, 0, np.pi / 2], center_m=[0, 0, 0])
 ```bash
 ./run.sh python -m tools.check_piper_dh
 ./run.sh --database :memory: call robot_fk --platform piper --args '{"arm":"left","q_rad":[0,0,0,0,0,0]}'
-./run.sh python -m unittest tests.test_piper_kinematics -v
+./run.sh python -m unittest tests.motion.test_piper_kinematics -v
 ```
 
 仅在需要核对现场固件时使用 `./run.sh python -m tools.check_piper_dh --read-firmware`。它会打开 CAN、发送 SDK 初始化查询并读取版本，不使能、不发送运动、不改配置。可选 `--arm left` 或 `--arm rear`。`reported_firmware` 为实际读数，`same_nominal_model` 比较版本所对应的 DH 分支。

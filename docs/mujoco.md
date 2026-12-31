@@ -7,7 +7,7 @@
 在项目根目录执行以下命令。该环境已包含 MuJoCo 2.3.7、NumPy、SciPy 和 OpenCV。
 
 ```bash
-/home/casia101/anaconda3/envs/lerobot/bin/python -m unittest tests.test_mujoco -v
+/home/casia101/anaconda3/envs/lerobot/bin/python -m unittest tests.adapters.test_mujoco -v
 ```
 
 在新环境中可以安装 `mujoco==2.3.7 numpy scipy opencv-python`。示例在 Linux 上通过 EGL 离屏渲染。若需切换上下文，在导入 MuJoCo 前设置 `MUJOCO_GL`，环境变量优先于配置中的 `gl`。

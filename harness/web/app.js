@@ -1,6 +1,10 @@
 'use strict';
 const by = id => document.getElementById(id);
-const text = (id, value) => { by(id).textContent = value == null ? '—' : value; };
+function text(id, value) {
+  const node = by(id), next = String(value ?? '—');
+  // Preserve text selections when polling returns the same question.
+  if (node.textContent !== next) node.textContent = next;
+}
 const show = (id, yes) => { by(id).hidden = !yes; };
 function el(tag, cls, value) {
   const n = document.createElement(tag);
@@ -15,8 +19,9 @@ const statuses = {RUNNING:'Running', WAITING_INPUT:'Awaiting input', PAUSED:'Pau
   NOT_SENT:'Not sent', UNKNOWN:'Unknown receipt'};
 const labels = {start:'Start',tool:'Tool',plan:'Plan',failure:'Issue',control:'Control',advice:'Operator',
   reasoning_request:'R request',reasoning_estimate:'Estimate',probe_selected:'Probe',probe_revision:'Revision',
+  recommendation:'Critic',recommendation_result:'Planner choice',
   model_assessment:'R review',verification:'Verification',result:'Status',verification_generated:'Criteria',
-  human_request:'Help request',recovery:'Recovery',recovery_state:'Recovery',completion_criteria:'Goal',
+  human_request:'Help request',operator_command:'Command',recovery:'Recovery',recovery_state:'Recovery',completion_criteria:'Goal',
   sam3_search:'Search',sam3_review:'SAM3 archive',sam3_review_error:'Archive error',
   search_recovery:'Region review',tool_request:'Tool request',
   stationary_feedback:'Stability',inter_arm_recheck:'Arm check',
@@ -35,6 +40,29 @@ const cards = new Map();
 function notice(message) {
   text('notice', message); show('notice', true); clearTimeout(noticeTimer);
   noticeTimer = setTimeout(() => show('notice', false), 3800);
+}
+function canCopyQuestion(task) {
+  return task?.status === 'WAITING_INPUT' && typeof task.reason === 'string' &&
+    task.reason.trim().length > 0 && task.reason !== '…';
+}
+async function copyQuestion(sourceId) {
+  const task = data?.task, source = by(sourceId);
+  if (!canCopyQuestion(task) || source.textContent !== task.reason) return;
+  const stillCurrent = () => data.task?.id === task.id && data.task.question === task.question &&
+    data.task.status === 'WAITING_INPUT' && data.task.reason === task.reason;
+  try {
+    await navigator.clipboard.writeText(task.reason);
+    if (stillCurrent()) notice('Question copied');
+  } catch {
+    if (!stillCurrent()) return;
+    // Some browsers block clipboard access. Keep the text selected for manual copy.
+    const selection = window.getSelection();
+    selection.selectAllChildren(source);
+    let copied = false;
+    try { copied = document.execCommand('copy'); } catch {}
+    if (copied) selection.removeAllRanges();
+    notice(copied ? 'Question copied' : 'Question selected. Press Ctrl+C or ⌘C to copy.');
+  }
 }
 function details(label, payload) {
   const node = el('details');
@@ -168,6 +196,70 @@ function taskInfo(d) {
   if (d.finished) warnings.push('Monitoring has ended. The last task record remains visible.');
   text('warning',warnings.join(' ')); show('warning',warnings.length);
 }
+function pendingCommand(j) {
+  if (j?.status !== 'WAITING_INPUT' || !j.question || j.human_budget_blocked) return null;
+  const update = j.operator_update;
+  const proposal = update?.decision === 'confirm';
+  if (proposal && (update.reply_to !== j.question || update.version !== j.version)) return null;
+  const reviewLift = j.direct_lift || (j.completed_lift && Boolean(j.lift_action_id));
+  // An unqualified retry would reuse the rejected settings, not the displayed step.
+  if (update?.decision === 'not_applied' && update.reply_to === j.question && !reviewLift) return null;
+  if (proposal && update.omission) {
+    const offer = update.omission;
+    if (offer.check !== j.steps[j.position]?.name || offer.next_tool !== j.steps[j.position+1]?.name) return null;
+    return {tool:offer.check, proposal:true, offer, omission:true};
+  }
+  if (proposal && update.scope === 'task' && Object.values(update.changes || {}).some(c => c.used !== undefined))
+    return {tool:'Task budget', proposal:true, budget:true};
+  const tool = proposal ? update.selected || update.tool : j.steps[j.position]?.name;
+  if (!tool || tool === 'replan') return null;
+  const offer = j.skip_offer;
+  const canOmit = !proposal && offer?.question === j.question && offer.version === j.version &&
+    offer.check === tool && offer.next_tool && offer.next_tool === j.steps[j.position + 1]?.name;
+  return {tool, proposal, reviewLift: !proposal && reviewLift,
+    reviewProposal: proposal && j.completed_lift && Boolean(update?.review_criteria),
+    offer: canOmit ? offer : null};
+}
+function liftHint(j) {
+  const limits = j.lift_review;
+  if (!limits) return 'Review limits unavailable for this lift.';
+  const mm = v => Number((v * 1000).toFixed(4)) + ' mm';
+  const torque = v => v == null ? 'adaptive' : v + ' Nm';
+  const showLimit = (s, unit='m', format=mm) => {
+    const original = s['original_' + unit], current = s['effective_' + unit];
+    return format(current) + (original === current ? '' : ' (original ' + format(original) + ')');
+  };
+  return 'Co-motion ' + showLimit(limits.co_motion_tolerance_m) +
+    ', rise error ' + showLimit(limits.rise_tolerance_m) +
+    (limits.minimum_rise_m ? ', minimum rise ' + showLimit(limits.minimum_rise_m) : '') +
+    ', jaw width tolerance ' + showLimit(limits.width_tol_m) +
+    ', contact effort ' + showLimit(limits.contact_effort_nm, 'nm', torque) + '.';
+}
+function holdingAction(j) {
+  const update = j?.operator_update;
+  if (j?.status !== 'WAITING_INPUT' || !j.question || (!j.pending_close && (!j.completed_lift || !j.lift_action_id)) || j.can_report_holding === false ||
+      j.human_budget_blocked || update?.decision === 'confirm' || j.holding_report?.source) return null;
+  const conflict = update?.decision === 'holding_conflict';
+  if (conflict && (update.reply_to !== j.question || update.version !== j.version)) return null;
+  return {holding:true, conflict};
+}
+function holdingReview(j) {
+  show('holdingReview', j.completed_lift || j.pending_close);
+  if (!j.completed_lift && !j.pending_close) return;
+  text('trialHeading', j.pending_close ? 'Completed close' : 'Completed lift');
+  text('liftLimits', j.pending_close ? 'Preserve the gripper. No lift has been measured.' : liftHint(j));
+  const action = holdingAction(j), a = j.latest_assessment, report = j.holding_report;
+  show('confirmHolding', action);
+  text('confirmHolding', action?.conflict ? 'Confirm holding report' : 'Report holding');
+  show('graspAssessment', a);
+  if (a) {
+    const vision = a.visual_support == null ? 'inconclusive' : a.visual_support ? 'supportive' : 'contradictory';
+    text('graspAssessment', 'Vision ' + vision + ' · Contact ' + a.contact + ' · Assessment ' + a.assessment);
+  }
+  show('holdingReport', report);
+  if (report) text('holdingReport', (report.source === 'model' ? 'R' : 'Operator') +
+    ' reported holding. Physical evidence remains pending. ' + (report.message || ''));
+}
 function controls(d) {
   const j = d.task, on = Boolean(j && d.controls && !finalStates.includes(j.status));
   const paused = on && j.status === 'PAUSED';
@@ -176,13 +268,51 @@ function controls(d) {
   by('resume').disabled = !connected || busy || !d.resumable || d.locked || d.outstanding>0;
   by('cancel').disabled = !connected || busy || !on || j.signal==='cancel';
   const waiting = on && j.status==='WAITING_INPUT' && Boolean(j.question);
+  const canCopy = canCopyQuestion(j);
+  show('copyTaskNote', canCopy);
+  show('copyQuestion', waiting && canCopy);
   show('operator', waiting);
   if (waiting) {
     if (j.question !== activePrompt) { by('advice').value=''; activePrompt = j.question; }
     text('question', j.reason);
+    const message = j.operator_update?.message;
+    text('operatorMessage', message || '');
+    const active = (j.parameter_overrides || []).map(r => r.tool + '.' + r.name + ' = ' + r.value + ' ' +
+      (r.unit || '') + ' (' + r.scope + ')');
+    const decisions = Object.entries(j.holding_decisions || {}).map(([arm, v]) =>
+      arm + ' · ' + v.source + ' · ' + (v.physical_proof ? 'held with visual motion' : 'holding reported'));
+    const previous = (j.parameter_history || []).map(r => r.name + ' ' + r.current + ' → ' + r.value + ' (' + r.scope + ')');
+    show('operatorSettings', active.length || decisions.length || previous.length);
+    text('appliedSettings', [...active, ...decisions].join(' · ') || 'No active overrides');
+    text('recentSettings', previous.length ? 'Recent edits · ' + previous.join(' · ') : '');
+    show('operatorUpdate', message && !j.reason?.startsWith(message));
+    holdingReview(j);
+    const command = pendingCommand(j);
+    show('quickCommands', command);
+    show('omitCheck', command?.offer);
+    if (command?.offer) text('omitCheck', `Omit ${command.tool} & run ${command.offer.next_tool} once`);
+    if (command) {
+      text('commandLabel', command.proposal ? 'Proposed step' : 'Current step');
+      text('commandTool', command.tool);
+      show('executeOnce', !command.proposal);
+      show('executeContinue', !command.proposal);
+      text('executeOnce', command.reviewLift ? 'Recheck only' : 'Execute once');
+      text('executeContinue', command.reviewLift ? 'Recheck & continue' : 'Execute & continue');
+      text('applyOnce', command.reviewProposal ? 'Apply & recheck only' : 'Apply & run once');
+      text('recoveryHint', command.reviewLift || command.reviewProposal ?
+        'Fresh observations will check the grasp without repeating the lift.' :
+        j.completed_lift ? 'Running this step may move the arms.' :
+        'Existing checks apply. A failed step goes through local recovery and review when available.');
+      show('proposalActions', command.proposal);
+      show('saveOnly', !command.omission);
+      show('applyOnce', !command.omission && !command.budget);
+      if (command.omission) text('recoveryHint', 'Check omissions must be confirmed separately.');
+      if (command.budget) text('recoveryHint', 'Saving changes the task budget only.');
+      show('toleranceHint', !command.proposal && !j.completed_lift && ['check_holding','probe_lift'].includes(command.tool));
+    }
     const blocked = !connected || busy || j.advice_pending || Boolean(j.signal);
     by('reply').querySelectorAll('button,textarea').forEach(n => {
-      n.disabled = blocked || (j.human_budget_blocked && n.id !== 'extend');
+      n.disabled = blocked || (j.human_budget_blocked && !['extend','advice','sendReply'].includes(n.id));
     });
   }
 }
@@ -196,6 +326,10 @@ function progress(j) {
   text('current',title);
   const reason = j && j.status !== 'RUNNING' ? j.reason : j && j.probe_guidance ? j.probe_guidance.instruction : '';
   text('taskNote',reason || '');
+  const hint = j?.events?.find(e=>e.kind==='recommendation');
+  text('criticNote', hint ? ['Critic', hint.mode, hint.family || 'unclassified',
+    hint.advice?.tool || hint.advice?.risk || 'No hint',
+    (j.experience_tokens || 0)+'/1200 tokens reserved'].join(' · ') : '');
   const box = by('metrics'); box.replaceChildren();
   for (const [key,label] of [['rounds','Main rounds'],['requests','Model requests'],['calls','Tool calls'],['human','Operator requests']]) {
     const row = el('div','row'), metric = el('div','metric');
@@ -276,6 +410,11 @@ function events(j) {
       const label = act ? (statuses[e.state]||e.state) : (labels[e.kind]||e.kind);
       const title = act ? e.intent.device+' · '+e.intent.operation :
         e.kind==='advice' ? (e.matched ? 'Received · ' : 'Unmatched · ')+e.text :
+        e.kind==='recommendation' ? [e.mode, e.family || 'unclassified', e.entry,
+          e.advice?.tool || e.advice?.risk || 'No hint', e.tokens+' tokens (upper bound)'].join(' · ') :
+        e.kind==='recommendation_result' ? (e.adopted == null ? 'No recommendation sent' :
+          e.adopted ? 'Recommended method in plan' : 'Different plan') :
+        e.kind==='operator_command' ? e.message || e.tool :
         e.kind==='tool_request' ? [e.effect, 'Tried '+e.tried.join(', ')].join(' · ') :
         e.kind==='search_recovery' ? [e.target_id || (typeof e.target === 'string' ? e.target : e.tool), e.fallback, e.regions?candidateCount(e.regions.candidates.length):e.fallback_skipped||e.fallback_error].join(' · ') :
         e.kind==='sam3_search' ? [e.box_xyxy?'Box prompt':e.advice_id?'Operator hint':'Standard search', names[e.camera]||e.camera,
@@ -347,21 +486,54 @@ async function control(payload) {
       'X-FPMA-Token':document.querySelector('[name=fpma-token]').content},body:JSON.stringify(payload),signal:AbortSignal.timeout(5000)});
     const response = await r.json();
     if (!response.ok) throw Error(response.error);
-    notice('Request submitted'); by('advice').value='';
+    notice('Request submitted');
+    if (payload.action === 'advise' && payload.question === activePrompt &&
+        by('advice').value.trim() === payload.text) by('advice').value='';
   } catch (e) { notice(e.message || 'Request failed. Check task status.'); }
   finally { busy=false; poll(); }
 }
-function request(action, reply) {
+function request(action, reply, command) {
   const j = data.task;
   const payload = {action, job:j.id, version:j.version, question:j.question, text:reply};
-  if (action==='pause') { control(payload); return; }
+  if (action==='pause' || (command?.proposal && ['confirm settings','discard changes'].includes(reply))) {
+    control(payload); return;
+  }
   const tips = {cancel:['Cancel this task?','You cannot resume a cancelled task. Motion commands already sent can still run.'],
     resume:['Resume task?','The task will resume where it paused. The arms may move.'],
     advise:['Send your reply?','The task may resume and move the arms after you reply.']};
+  if (command?.holding) tips.advise = [
+    command.conflict ? 'Confirm the holding report?' : 'Report that the object is held?',
+    command.conflict ? 'Matching measured visual motion resumes the plan. The arms may move. Otherwise only independent observations are allowed.' :
+      'A conflict will be explained before you decide. No repeated grasp or test lift.'
+  ];
+  else if (command?.omit) tips.advise = [
+    `Omit ${command.omit} and run ${command.tool} once?`,
+    `Only the standalone ${command.omit} step will be omitted. The built-in checks in ${command.tool} still run. The arms may move.`
+  ];
+  else if (command?.reviewProposal) tips.advise = [
+    'Apply settings and recheck the grasp?',
+    'Only fresh observations will use these limits. The completed lift will not be repeated. Later steps stay pending.'
+  ];
+  else if (command?.reviewLift) {
+    const resume = reply === 'execute';
+    payload.text = resume ? 'recheck and continue' : 'recheck only';
+    tips.advise = [
+      resume ? 'Recheck the grasp and continue?' : 'Recheck the grasp only?',
+      'The completed lift will not be repeated. ' + (resume ?
+        'After successful revalidation, later steps may move the arms.' : 'The remaining steps will stay pending.')
+    ];
+  }
+  else if (command && reply === 'execute') tips.advise = [
+    'Run ' + command.tool + ' and continue?', 'This step and later steps may move the arms.'
+  ];
+  else if (command) tips.advise = [
+    (command.proposal ? 'Apply changes and run ' : 'Run ') + command.tool + ' once?',
+    'The arms may move if the checks pass. The remaining steps will stay pending.'
+  ];
   const dialog=by('confirm');
   dialogRequest=payload;
   dialog.querySelector('h3').textContent=tips[action][0];
-  dialog.querySelector('p').textContent=tips[action][1]+(reply?'\n'+reply:'');
+  dialog.querySelector('p').textContent=tips[action][1]+(payload.text?'\n'+payload.text:'');
   dialog.returnValue='back'; dialog.showModal();
 }
 by('confirm').onclose=()=>{ if (by('confirm').returnValue==='ok') control(dialogRequest); };
@@ -370,7 +542,28 @@ by('zoom').onclose=()=>{zoomId=''; by('zoom').querySelector('img').removeAttribu
 by('pause').onclick=()=>request('pause');
 by('cancel').onclick=()=>request('cancel');
 by('resume').onclick=()=>request('resume');
+by('copyQuestion').onclick=()=>copyQuestion('question');
+by('copyTaskNote').onclick=()=>copyQuestion('taskNote');
 by('reply').onsubmit=e=>{ e.preventDefault(); const value=by('advice').value.trim(); if (value) request('advise',value); };
+by('confirmHolding').onclick = () => {
+  const command = holdingAction(data?.task);
+  if (!data?.controls || !command || by('confirmHolding').disabled) return;
+  request('advise', 'confirm holding', command);
+};
+by('omitCheck').onclick = () => {
+  const offer = pendingCommand(data?.task)?.offer;
+  if (!data?.controls || !offer || by('omitCheck').disabled) return;
+  request('advise', 'confirm skip ' + offer.check, {omit:offer.check, tool:offer.next_tool});
+};
+by('quickCommands').querySelectorAll('button[data-reply]').forEach(button => {
+  button.onclick = () => {
+    const command = pendingCommand(data?.task);
+    const reply = button.dataset.reply;
+    const forProposal = !['execute once', 'execute'].includes(reply);
+    if (!data?.controls || !command || button.disabled || command.proposal !== forProposal) return;
+    request('advise', reply, command);
+  };
+});
 by('retry').onclick=()=>request('advise','/retry');
 by('extend').onclick=()=>request('advise','/extend');
 by('more').onclick=()=>{const open=by('goal').classList.toggle('open');text('more',open?'Show less':'Show full goal');};

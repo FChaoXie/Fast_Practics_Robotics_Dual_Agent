@@ -8,8 +8,8 @@ import subprocess
 import sys
 import threading
 
-from . import learned_vision
-from .vision_service import VisionDisconnected, _TIMEOUT, _dispatch, _send_header, exchange_frames
+from harness.perception.models import learned_vision
+from harness.perception.models.vision_service import VisionDisconnected, _TIMEOUT, _dispatch, _send_header, exchange_frames
 
 
 class _Pipes:

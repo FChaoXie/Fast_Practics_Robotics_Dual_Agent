@@ -131,7 +131,7 @@ SDK V2 位姿原码每个单位对应 1 μm 或 0.001°，分辨率足以表示�
 ## 离线回归
 
 ```bash
-./run.sh python -B -m unittest tests.test_motion_feedback
+./run.sh python -B -m unittest tests.motion.test_motion_feedback
 ```
 
 测试覆盖模型限位、局部可达候选、姿态锁定、两种运动的非均匀采样、反馈重复和缺包、停稳、故障、空夹、受阻闭合和不确定回执。厂商 SDK 可用时，还向其 V2 解析器传入合成报文核对单位和时间分组。此项禁止构造 CAN 端口。以上测试不代表现场通信频率、设备停止距离或抓放精度已经验收。

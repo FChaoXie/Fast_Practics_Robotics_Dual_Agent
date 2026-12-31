@@ -130,6 +130,6 @@ PiPER 端口仅请求 `EmergencyStop(0x01)`，回执中的 `physical_stop_confir
 
 本机在 2026 年 12 月 29 日核对了两个相机 wheel 的 SHA-256，均与上面 PyPI 发布页一致。系统 Python 3.10 和 `lerobot` 环境分别通过静态自检，涵盖 RealSense 15 项与 Orbbec 29 项方法或枚举属性。检查内容包括序列号选机、流配置、彩色与深度对齐、帧访问、深度单位及停止采集。两个环境均在不预设 `PYTHONPATH` 的独立进程中成功通过适配器加载本项目的 PiPER、RealSense 和 Orbbec SDK。自检只读取 Python 模块和类定义，没有枚举设备或启动相机。
 
-`python -m unittest tests.test_hardware` 使用替代 SDK 和临时目录验证地址绑定、惰性加载、端口复用、零位补偿、位姿换算、相机对齐接口、单位及回执分类。没有连接实体设备。固件版本、V3 专用夹爪协议、实际 RGB-D 流组合、曝光时序和运动效果尚未实测。
+`python -m unittest tests.adapters.test_hardware` 使用替代 SDK 和临时目录验证地址绑定、惰性加载、端口复用、零位补偿、位姿换算、相机对齐接口、单位及回执分类。没有连接实体设备。固件版本、V3 专用夹爪协议、实际 RGB-D 流组合、曝光时序和运动效果尚未实测。
 
 接口资料可查阅 [PiPER SDK](https://github.com/agilexrobotics/piper_sdk)、[PiPER 协议版本说明](https://github.com/agilexrobotics/piper_sdk/blob/master/CHANGELOG%28ZH%29.MD)、[Orbbec 对齐示例](https://github.com/orbbec/pyorbbecsdk/blob/v2-main/examples/beginner/03_color_and_depth_aligned.py) 和 [RealSense 对齐示例](https://github.com/realsenseai/librealsense/blob/master/wrappers/python/examples/align-depth2color.py)。
