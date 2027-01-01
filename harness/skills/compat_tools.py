@@ -127,7 +127,16 @@ def record_artifacts(session, name, args, output):
 
 
 def _rgb(image):
-    return np.asarray(image["rgb"] if isinstance(image, dict) else image, dtype=np.uint8)
+    if isinstance(image, dict):
+        fields = [key for key in ("rgb", "result") if key in image]
+        if len(fields) != 1 or image.get("gaps") or image.get("summary_only"):
+            raise ValueError("image_contract: expected exactly one RGB source (rgb or result)")
+        image = image[fields[0]]
+    array = np.asarray(image)
+    if (array.ndim != 3 or array.shape[-1] != 3 or not array.size or array.dtype.kind not in "uif"
+            or not np.isfinite(array).all() or array.min() < 0 or array.max() > 255):
+        raise ValueError("image_contract: expected a nonempty H x W x 3 RGB array in [0, 255]")
+    return array.astype(np.uint8, copy=False)
 
 
 def render_overlay(image, mask=None, boxes=(), points=()):
@@ -299,6 +308,9 @@ def register(catalog):
         def one(key):
             angles = ctx.call("get_joints", arm=key)
             velocities = ctx.call("get_joint_velocities", arm=key)
+            if getattr(ctx, "snapshot", None) is not None:
+                ctx.snapshot[key, "get_joints"] = deepcopy(angles)
+                ctx.snapshot[key, "get_joint_velocities"] = deepcopy(velocities)
             pose = ctx.call("get_tcp", arm=key)
             width = ctx.call("get_gripper", arm=key) if inventory.devices[key].get("gripper") else None
             return {"arm": key, "q": angles["q_rad"], "dq": velocities["qd_rad_s"],
@@ -349,13 +361,32 @@ def register(catalog):
         return {"first": a, "second": b, "valid_fraction_change": b["valid_fraction"]-a["valid_fraction"]}
 
     @catalog.register("inspect_image", context=True)
-    def inspect(ctx, image):
-        """Queue an RGB image for planning when permitted. Identical pixels in this queue share an attachment ID."""
-        rgb = _rgb(image).copy()
+    def inspect(ctx, image, crop_xyxy=None, scale=1):
+        """Queue an RGB detail, optionally cropped on the source grid and enlarged for viewing only."""
+        rgb = _rgb(image)
+        height, width = rgb.shape[:2]
+        box = [0, 0, width, height] if crop_xyxy is None else crop_xyxy
+        if (not isinstance(box, (list, tuple)) or len(box) != 4 or any(type(n) is not int for n in box)
+                or not (0 <= box[0] < box[2] <= width and 0 <= box[1] < box[3] <= height)):
+            raise ValueError("crop_xyxy must be inside the source image")
+        if type(scale) not in (float, int) or not 0 < scale <= 16:
+            raise ValueError("scale must be positive and no greater than 16")
+        rgb = rgb[box[1]:box[3], box[0]:box[2]]
+        if scale != 1:
+            h, w = (round(x * scale) for x in rgb.shape[:2])
+            if min(h, w) < 1 or h * w > 16777216:
+                raise ValueError("image_contract: choose a smaller crop or valid view dimensions")
+            rgb = cv2.resize(rgb, (w, h), interpolation=cv2.INTER_LINEAR)
+        else:
+            rgb = rgb.copy()
         if rgb.ndim != 3 or rgb.shape[-1] != 3 or not rgb.size:
             raise ValueError("Expected an RGB image")
         item = {"id": uuid4().hex, "kind": "image", "shape": list(rgb.shape),
                 "dtype": str(rgb.dtype), "rgb": rgb}
+        if crop_xyxy is not None or scale != 1:
+            item.update(crop_xyxy=list(box), source_shape=[height, width, 3],
+                        scale_xy=[rgb.shape[1] / (box[2]-box[0]), rgb.shape[0] / (box[3]-box[1])],
+                        display_only=True)
         if not image_upload_allowed(ctx.job, ctx.cell):
             ctx.job["images_withheld"] = True
             return dict(item, upload_status="withheld", reason="allow_image_upload=false")

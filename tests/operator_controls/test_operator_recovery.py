@@ -22,7 +22,7 @@ class OperatorRecoveryTests(TestCase):
         self.addCleanup(self.bench.close)
         self.cell = Workcell(config, calibration, backend=self.bench)
         self.reviewer = Mock(spec=["plan"])
-        self.reviewer.plan.return_value = dict(advice="Refresh the original observation.", retry_observation=True)
+        self.reviewer.plan.return_value = dict(probes=[], advice="Refresh the original observation.", retry_observation=True)
 
     def session(self):
         return ToolSession(self.cell, journal=self.log, library=self.root)
@@ -79,7 +79,7 @@ class OperatorRecoveryTests(TestCase):
         ], verification=dict(id="present", value="$convert_width")))
         self.assertEqual(first.status, "WAITING_INPUT", first.reason)
         self.assertTrue(self.log.advise(first.job_id, first.version, first.question_id, "execute once"))
-        self.reviewer.plan.return_value = dict(advice="Specify the units.", retry_observation=False)
+        self.reviewer.plan.return_value = dict(probes=[], advice="Specify the units.", retry_observation=False)
         result = session.follow(first.job_id, advisor=self.reviewer, wait=False)
         self.assertEqual(result.status, "WAITING_INPUT", result.reason)
         self.assertEqual(self.stages(result), ["local_diagnosis", "model_revision", "human"])
@@ -90,7 +90,7 @@ class OperatorRecoveryTests(TestCase):
     def test_review_declines_refresh_even_when_next_frame_would_succeed(self):
         first = self.paused_skill()
         self.bench.bad_frames = 2
-        self.reviewer.plan.return_value = dict(advice="Inspect camera wiring.", retry_observation=False)
+        self.reviewer.plan.return_value = dict(probes=[], advice="Inspect camera wiring.", retry_observation=False)
         result = self.reply(first, "execute")
         self.assertEqual(result.status, "WAITING_INPUT", result.reason)
         self.assertEqual(self.stages(result), ["local_refresh", "model_revision", "human"])

@@ -30,18 +30,99 @@ keeps the counts. A new reply to a later question does not inherit an earlier
 command's exhausted review allowance. Task-wide limits still apply.
 
 For an operator command or a partially dispatched step, R can diagnose
-the failure and request a fresh observation. The executor ignores replacement
-steps, settings and claims of success in that review. It can reuse matching
+the failure and request a fresh observation. The executor ignores replacements
+of the original action, settings and claims of success in that review. It can reuse matching
 completed receipts inside the original skill, resume unfinished children
 after the failed observation succeeds and publish new measured evidence.
 The separate `recovery_review` event records the response or service error.
 The image upload setting applies to task keyframes used for review.
 Monitoring feeds stay local.
 
+A failed read can leave independent measurements in the same batch. E skips
+missing dependencies and collects the remaining safe reads up to a write,
+guarded check or plan boundary. R receives these diagnostics in
+`failure.independent_observations`. They never advance the task cursor.
+Nonblocking tasks with an advisor use the same recovery loop. Without an
+advisor, local recovery uses configured retries and available compatible
+readers. The raw `call_tool` interface keeps its single-invocation contract
+and returns the original data or error with local diagnostics in the journal.
+
+A settings preview, requested pause or report response is logged as
+`operator_response`. A new assistance request uses `human_request`.
+Restoring either question after pause keeps its original identifier. Explicit
+task limits, operator restrictions and unresolved action receipts still apply.
+
 A confirmed `execute once` keeps its one-step scope throughout recovery.
 Use `execute` to continue the remaining plan after recovery. Restoring an
 unanswered question with `--wait-for-reply` does not start a recovery attempt.
 See [holding evidence](manipulation.md#restoring-holding-evidence-after-a-completed-lift).
+
+### Resuming after a holding decision
+
+1. Reattach to the existing question with `--wait-for-reply`. On
+   `recheck and continue`, E matches the original arm, instance, calibration,
+   closure and completed lift. An old report requires a corresponding decision
+   and receipts. A successful reuse logs `holding_decision_reused`. The original
+   `probe_lift` tool can appear once while E reads its receipt. It sends no lift.
+2. An accepted decision satisfies the holding prerequisite for that closure.
+   It preserves the measured residuals and `physical_proof`. Explicit grasp
+   verification still needs its own physical evidence. A report cannot
+   establish a destination pose, a missing orientation or task completion.
+3. R checks the arms and requests fresh views. E can collect stationary
+   alternatives after occlusion, a missing feature or a failed read. A step
+   can name required output fields in `required_features`. The observer locates
+   the target. It never decides whether the operator is holding it. If the
+   observer lacks a usable view, the operator wrist can also search. Only a
+   normal authorized plan can move an arm aside. Reacquire after motion.
+4. To use a left wrist exposure in the rear arm base, request
+   `capture_keyframe(camera="left_wrist", arm="rear", save=False)`. Use its
+   `T_base_camera` for camera points and only its rotation for directions.
+   A base result needs no further transformation. Pixel selections belong
+   to one exposure. A verified alternate binding appears under
+   `history.failure.independent_observations.handoff.binding`. An explicit
+   camera requirement or quality gate still governs its original step.
+5. If segmentation is unavailable, use current depth or geometric measurements.
+   Supply a persistent instance, a matching `target_id`, the current frame
+   and measured fact names to `find_object`. For example, use
+   `target="$selected.instance_ref", frame="$current", evidence=["center"]`
+   for a centre from a bounded `measure_region`. Omit `evidence` for automatic
+   discovery. Every explicitly named input must qualify. Use a top-level
+   `feature` for other landmarks so endpoints cannot supply the centre.
+   A masked or cropped point cloud can be fitted in camera, world or operator
+   coordinates. Keep the calibration reference tied to the capture, such as
+   `matrix="$current.T_base_camera"` in `transform_points`.
+6. Several fits to one depth frame count as one source. Use applicable task
+   limits in `evidence_limits`, including `agreement_m` for centres and
+   `max_ray_gap_m` and `max_error_px` for triangulation. E can use a uniquely
+   associated measurement. R can select a current candidate by `evidence_id`
+   if the identity is ambiguous. A line axis is unsigned. An insertion that
+   needs a keyed orientation must still locate the distinguishing feature.
+
+On failure E records the attempted methods and cameras. R gets the unresolved
+requirement and any usable independent observations. Only a remaining decision
+goes back to the operator. A matched answer reopens recovery for that issue.
+When the human budget is exhausted, `WAITING_INPUT` shows the deferred issue
+without a new callback. An explicit `/extend human=1` restores that question for an
+answer. Reconnecting alone never increases the budget.
+
+Run the archived regression from the repository root. It copies a matching
+paused SQLite checkpoint to a temporary directory and uses scripted model
+replies. The tests skip if the checkpoint, configuration or needed frame is
+unavailable. Device calls, action submission and networking are blocked.
+
+```bash
+HARNESS_VISION_SERVICE=off HF_HUB_OFFLINE=1 ./run.sh python -m unittest -v tests.resilience.test_archived_observation_resume
+```
+
+The fixed regressions use an in-memory or temporary simulation journal. For the
+optional v64 regression, point `FPMA_OFFLINE_ARCHIVE` at a closed SQLite backup.
+The test opens that backup as immutable and writes only to a second temporary copy.
+It prevents real device calls, action submission and model network access.
+
+```bash
+HARNESS_VISION_SERVICE=off HF_HUB_OFFLINE=1 ./run.sh python -B -m unittest -v \
+  tests.resilience.test_architecture_replay tests.resilience.test_archived_v64
+```
 
 ## 从仿真验证
 
@@ -73,7 +154,9 @@ See [holding evidence](manipulation.md#restoring-holding-evidence-after-a-comple
 | `/retry` | 已处理外部状况，重新进入原步骤。已完成的同路径动作复用回执 |
 | `/steps [{"tool":"measure","args":{"camera":"fixed"}}]` | 人工指定后续步骤，离线也能用，仍受未完成的质量检查和工位锁限制 |
 | `/verify {"id":"measured"}` | 由操作者给出任务验收条件。该操作不会自动判定成功 |
-| `/extend` | 只增加耗尽项的额度，可在后面附加建议。普通建议不会自动续费或增加总额度 |
+| `/extend` | Apply the default increment only when one resource is unambiguous. Otherwise display the current limits. |
+| `/extend 20` | Add 20 to the single blocking limit. |
+| `/extend requests=20 calls=100 human=2` | Apply named positive increments atomically. Specify `rounds` or `captures` separately if needed. Send guidance separately. |
 | `/pause`、`/cancel` | 暂停调度或主动取消。Ctrl+C 尝试保存为暂停，不代表设备停机 |
 
 ```bash
@@ -103,9 +186,33 @@ See [holding evidence](manipulation.md#restoring-holding-evidence-after-a-comple
 
 例如，`--max-rounds 30 --max-model-requests 45` 允许最多 30 轮主规划，所有计入上限的访问合计最多 45 次。完成第 3 轮后，本地修复一次、R 修订两次，主轮仍为 3，模型访问从 3 增至 5，工具调用另计。任一适用上限耗尽都会等待人工，不能通过重规划或重启绕过。
 
-人工额度也用尽时，任务保持 `WAITING_INPUT`，`human_budget_blocked=true`。系统暂存原问题，不再调用人工回调。此时只允许管理额度、暂停或取消。输入 `/extend` 追加人工名额后才发出原问题。若原问题是工具或模型额度不足，需对该问题再回复一次 `/extend`，避免一次授权同时购买不同额度。等待期间不会重复执行动作。
+A quota hold does not consume the human assistance budget. Partial extensions
+keep the blocked operation pending. Retrying the same extension on the same
+question is idempotent. If a new decision needs a human slot, the deferred
+question is restored after that slot becomes available. An extension grants
+neither motion permission nor an answer to an unrelated decision.
 
-`budget.calls` 默认 64，包含嵌套调用。未显式设置时，进入 `pick_object`、`place_object` 或 `pick_and_place` 会把本地调用额度扩到 128，以容纳复测和备用抓点。`budget.captures` 默认不单独限次。任务总预算跨计划修订和人工建议累计。`/extend` 将耗尽项翻倍，零额度至少加 1，工具调用至少增加 8 次。明确指定的模型总上限只在该项耗尽且用户追加时提高。
+The default `calls` limit is 64 including nested calls. Without an explicit
+limit, complex pick and place skills may raise it to 128. Captures have no
+separate default cap. A bare extension doubles one unambiguous exhausted
+limit, adding at least 8 calls or at least 1 unit for other dimensions.
+
+### Short plans and measurements
+
+An optional step field `when_true` takes a boolean reference such as
+`$inspection.ok`. Missing, stale or false observations stop the dependent
+operation and enter recovery. An expression cannot confer motion authority.
+A queued stop retains priority. Adjacent model-planned joint queries may reuse
+a matching `get_robot_state` sample once within 200 ms of acquisition. Use
+`fresh=true` on the step for a separate sample. This optimization does not
+serve dispatch guards or nested operations. A `snapshot_reused` event identifies
+the source and version. Tool charges apply to actual calls.
+
+An operator cleanup consisting of `remember` with optional image inspection
+or overlays returns the unfinished goal and remaining steps to planning.
+Only the original task can reach final verification. Past motion receipts,
+reported holding and measured co-motion remain distinct evidence. A paused
+job has no terminal success verdict.
 
 ### 每个故障如何计数
 

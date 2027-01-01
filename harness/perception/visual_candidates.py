@@ -3,7 +3,7 @@ import cv2
 import numpy as np
 
 
-def _depth_relief(depth):
+def _depth_relief(depth, *, keep_support=False):
     """Estimate local background behind protrusions, without filling missing samples."""
     valid = np.isfinite(depth) & (depth > 0)
     if not valid.any():
@@ -32,7 +32,10 @@ def _depth_relief(depth):
             support = labels[region] == i
             evidence = dict(support_pixels=area, median_depth_m=float(np.median(z[region][support])),
                             median_relief_m=float(np.median(relief[region][support])), fence_m=fence)
-            yield (x, y, w, h), evidence
+            if keep_support:
+                yield (x, y, w, h), evidence, support
+            else:
+                yield (x, y, w, h), evidence
             found = True
         if found:
             return

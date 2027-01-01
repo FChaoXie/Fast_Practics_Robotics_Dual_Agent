@@ -1,4 +1,5 @@
 """Verify the actual multimodal payload locally, with neither camera nor remote API."""
+from tests.replies import human_choice
 import base64
 from io import BytesIO
 from pathlib import Path
@@ -32,7 +33,7 @@ class SearchImageTests(TestCase):
         self.frame = dict(rgb=np.full((25, 39, 3), [0, 30, 255], np.uint8), frame_id="wrist-color-12",
                           camera="left_wrist", depth=np.ones((25, 39), dtype=np.float32))
         self.session.catalog.register("snapshot")(lambda: self.frame)
-        self.model = Mock(return_value={"question": "Please adjust the viewing direction"})
+        self.model = Mock(return_value=human_choice("Please adjust the viewing direction"))
         self.task = dict(goal="Find the part", steps=[dict(tool="snapshot"),
                          dict(tool="segment", args=dict(frame="$snapshot", target="part"))],
                          budget={"local_retries": 0})
@@ -125,13 +126,13 @@ class SearchImageTests(TestCase):
 
     def test_partial_batch_cannot_issue_actions_or_accept_an_empty_summary(self):
         self.model.side_effect = [
-            dict(image_summary="Images A and B show two surfaces.", steps=[dict(tool="move_l")]),
-            dict(steps=[dict(tool="move_l")]),
+            dict(probes=[], image_summary="Images A and B show two surfaces.", steps=[dict(tool="move_l")]),
+            dict(probes=[], steps=[dict(tool="move_l")]),
         ]
         planner = ModelPlanner(self.model)
         history = dict(image_batch=dict(partial=True))
         self.assertEqual(planner.plan({}, [], self.cell.inventory, history),
-                         {"image_summary": "Images A and B show two surfaces."})
+                         {"probes": [], "image_summary": "Images A and B show two surfaces."})
         with self.assertRaisesRegex(InvalidPlan, "image_summary"):
             planner.plan({}, [], self.cell.inventory, history)
 
@@ -140,8 +141,8 @@ class SearchImageTests(TestCase):
         self.task["budget"]["requests"] = 5
         self.model.side_effect = [
             ImagePayloadTooLarge(), ImagePayloadTooLarge(),
-            dict(image_summary="The first three views show the workbench.", steps=[dict(tool="move_l")]),
-            dict(question="Please identify the target."),
+            dict(probes=[], image_summary="The first three views show the workbench.", steps=[dict(tool="move_l")]),
+            human_choice("Please identify the target."),
         ]
         outcome = self.session.run(self.task, advisor=ModelPlanner(self.model), wait=False)
         self.assertEqual(outcome.status, "WAITING_INPUT", outcome.reason)
@@ -228,7 +229,7 @@ class SearchImageTests(TestCase):
             self.assertIn("create_tool", history["tool_request"]["available"])
             self.assertFalse(history["search_recovery"]["regions"]["identity_confirmed"])
             self.assertTrue(history["search_recovery"]["regions"]["candidates"])
-            return dict(steps=[dict(tool="segment", **{"as": "retry"}, args=dict(
+            return dict(probes=[], steps=[dict(tool="segment", **{"as": "retry"}, args=dict(
                 frame={"recovery_image_id": history["sam3_failure_image"]["id"]},
                 target="RAM stick", box_xyxy=[4, 6, 32, 12]))])
         self.model.side_effect = answer
@@ -272,9 +273,9 @@ class SearchImageTests(TestCase):
         self.frame["depth"][7:11, 5:31] = .7
         self.session.catalog.register("next_view")(lambda: dict(self.frame, frame_id="next"))
         self.model.side_effect = [
-            dict(steps=[dict(tool="next_view"), dict(tool="segment", target_id="bolt_7",
+            dict(probes=[], steps=[dict(tool="next_view"), dict(tool="segment", target_id="bolt_7",
                         args=dict(frame="$next_view", target="threaded metal fastener"))]),
-            dict(question="Confirm the proposed region?")]
+            human_choice("Confirm the proposed region?")]
         outcome = self.session.run(self.task, advisor=ModelPlanner(self.model), wait=False)
         self.assertFalse(outcome.actions)
         self.assertEqual(self.model.call_count, 2, outcome.reason)
@@ -334,7 +335,7 @@ class SearchImageTests(TestCase):
         def answer(_, context):
             history = context["history"]
             self.assertEqual(history["tool_request"]["tried"], ["old_span"])
-            return dict(steps=[
+            return dict(probes=[], steps=[
                 dict(tool="create_tool", args=dict(name="new_span", expression=dict(op="sub", values=[
                     dict(op="max", values=["$args.samples"]), dict(op="min", values=["$args.samples"])]))),
                 {"tool": "new_span", "as": "span", "args": history["failure"]["step"]["args"]}])

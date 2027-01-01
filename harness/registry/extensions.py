@@ -113,6 +113,27 @@ def invoke_package(packages, entrypoint, args=(), kwargs=None, *, hashes=None, s
         raise ValueError("Expected module:public_function")
     if not isinstance(args, (list, tuple)) or (kwargs is not None and not isinstance(kwargs, dict)):
         raise ValueError("Use positional args and keyword kwargs")
+    # Known dense resize requests can exceed the isolated worker's 1 MiB file
+    # limit even with single-digit channels. Do this before resolving packages.
+    if entrypoint in ("scipy.ndimage:zoom", "scipy.ndimage.interpolation:zoom"):
+        import numpy as np
+        source_data = args[0] if args else (kwargs or {}).get("input")
+        factor = args[1] if len(args) > 1 else (kwargs or {}).get("zoom")
+        if source_data is not None and factor is not None:
+            shape = np.shape(source_data)
+            if len(shape) == 3 and shape[-1] == 3:
+                scales = [factor] * len(shape) if isinstance(factor, (int, float)) else factor
+                if isinstance(scales, (tuple, list)) and len(scales) == len(shape):
+                    import math
+                    projected = math.prod(round(n * f) for n, f in zip(shape, scales))
+                    if projected * 3 > 1024 ** 2:
+                        raise ValueError("package_output_too_large: use inspect_image crop_xyxy and scale")
+    if entrypoint in ("scipy.ndimage:affine_transform", "scipy.ndimage.interpolation:affine_transform"):
+        import math
+        shape = args[3] if len(args) > 3 else (kwargs or {}).get("output_shape")
+        if (isinstance(shape, (list, tuple)) and all(isinstance(n, int) and n > 0 for n in shape)
+                and math.prod(shape) * 2 > 1024 ** 2):
+            raise ValueError("package_output_too_large: use inspect_image crop_xyxy and scale")
     request = dict(entrypoint=entrypoint, args=args, kwargs=kwargs or {})
     raw = json.dumps(request, default=lambda x: x.tolist(), allow_nan=False).encode()
     source = Path(source or ROOT / ".vendor" / "wheels").resolve()
@@ -126,7 +147,10 @@ def invoke_package(packages, entrypoint, args=(), kwargs=None, *, hashes=None, s
             result = subprocess.run(cmd, input=raw, cwd=temp, env=env, timeout=15, stdout=out, stderr=err)
             if result.returncode:
                 err.seek(0)
-                raise RuntimeError("Package worker failed: " + err.read(4096).decode(errors="replace")[-450:])
+                detail = err.read(4096).decode(errors="replace")[-450:]
+                if "File too large" in detail or out.tell() >= 1024 ** 2:
+                    raise ValueError("package_output_too_large: reduce output or use inspect_image")
+                raise RuntimeError("Package worker failed: " + detail)
             out.seek(0)
             value = json.load(out)
             json.dumps(value, allow_nan=False)
@@ -136,7 +160,7 @@ def invoke_package(packages, entrypoint, args=(), kwargs=None, *, hashes=None, s
 def register(catalog):
     @catalog.register("package_call", context=True)
     def package_call(ctx, packages, entrypoint, args=(), kwargs=None, hashes=None):
-        """Resolve binary packages, run module:public_function once in isolation. JSON args/kwargs, returns result and SHA-256 wheel lock. No device operations."""
+        """Resolve binary packages, run module:public_function once in isolation. JSON args/kwargs, returns result and SHA-256 wheel lock. Output limit 1 MiB. Use inspect_image for zoom. No device operations."""
         cfg = ctx.cell.config.get("packages", {})
         source = cfg.get("wheelhouse")
         if source:

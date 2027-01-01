@@ -21,7 +21,7 @@ const labels = {start:'Start',tool:'Tool',plan:'Plan',failure:'Issue',control:'C
   reasoning_request:'R request',reasoning_estimate:'Estimate',probe_selected:'Probe',probe_revision:'Revision',
   recommendation:'Critic',recommendation_result:'Planner choice',
   model_assessment:'R review',verification:'Verification',result:'Status',verification_generated:'Criteria',
-  human_request:'Help request',operator_command:'Command',recovery:'Recovery',recovery_state:'Recovery',completion_criteria:'Goal',
+  human_request:'Help request',operator_response:'Command result',operator_command:'Command',recovery:'Recovery',recovery_state:'Recovery',completion_criteria:'Goal',
   sam3_search:'Search',sam3_review:'SAM3 archive',sam3_review_error:'Archive error',
   search_recovery:'Region review',tool_request:'Tool request',
   stationary_feedback:'Stability',inter_arm_recheck:'Arm check',
@@ -275,6 +275,8 @@ function controls(d) {
   if (waiting) {
     if (j.question !== activePrompt) { by('advice').value=''; activePrompt = j.question; }
     text('question', j.reason);
+    text('budgetNotice', j.budget_notice || (j.exhausted_limits?.length ?
+      'Exhausted: ' + j.exhausted_limits.join(', ') + '. Blocking: ' + (j.budget_blockers?.join(', ') || 'none') + '.' : ''));
     const message = j.operator_update?.message;
     text('operatorMessage', message || '');
     const active = (j.parameter_overrides || []).map(r => r.tool + '.' + r.name + ' = ' + r.value + ' ' +
@@ -340,7 +342,7 @@ function progress(j) {
       const rounds = j.expected_rounds;
       labelNode.append(el('em','',' · '+rounds+(rounds===1?' round':' rounds')+' planned'));
     }
-    const nums = el('b','mono', item ? item.used+' / '+(item.limit == null ? '∞' : item.limit) : '—');
+    const nums = el('b','mono', item ? item.used+' / '+(item.limit == null ? key==='rounds' ? 'not set' : '∞' : item.limit) : '—');
     row.append(labelNode,nums);
     const bar = el('progress');
     bar.setAttribute('aria-label', label + ' used');
@@ -353,7 +355,7 @@ function progress(j) {
   if (hasReminder) {
     by('reminder').classList.toggle('strict',j.severity==='strict');
     text('severity',j.severity.toUpperCase());
-    text('pace', (j.remaining_percent == null ? '' : j.remaining_percent+'% left including this round · ') + paces[j.pace]);
+    text('pace', (j.effective_main_remaining == null ? '' : 'Up to '+j.effective_main_remaining+' more main rounds · ') + paces[j.pace]);
     text('instruction',j.reminder); by('instruction').parentElement.hidden=!j.reminder;
   }
 }
@@ -370,12 +372,13 @@ function listContent(host, key, render) {
 function plan(j) {
   const box = by('steps');
   const list = j ? j[view] : [];
-  const key = JSON.stringify([view,list,j && j.position,j && j.status,j && j.pending]);
+  const key = JSON.stringify([view,list,j && j.position,j && j.status,j && j.pending,j?.criterion_status]);
   listContent(box,key,() => {
     if (!list.length) box.append(el('div','empty',j ? 'No records to show' : 'Waiting for task to start'));
     list.forEach((item,i) => {
       const step = view === 'steps';
-      const achieved = step ? i < j.position : view==='criteria' && !j.pending.includes(item);
+      const verdict = view==='criteria' && j.criterion_status?.find(v => v.criterion === i);
+      const achieved = step ? i < j.position : verdict ? verdict.status==='verified' : view==='criteria' && !j.pending.includes(item);
       const current = step && i===j.position && !finalStates.includes(j.status);
       const row = el('div','step'+(achieved?' done':current?' current':''));
       const content = el('div');
@@ -386,7 +389,10 @@ function plan(j) {
           const info = details('Arguments', item.args); info.className='small'; info.dataset.id='s'+i; content.append(info);
         }
         if (current) row.append(el('span','tag ok','Current'));
-      } else content.textContent = item;
+      } else {
+        content.textContent = item;
+        if (verdict) content.append(el('div','small',[verdict.type,verdict.status,verdict.gap].filter(Boolean).join(' · ')));
+      }
       box.append(row);
     });
     if (view==='outline' && j && j.reference.length && JSON.stringify(j.reference)!==JSON.stringify(j.outline)) {
@@ -501,7 +507,17 @@ function request(action, reply, command) {
   const tips = {cancel:['Cancel this task?','You cannot resume a cancelled task. Motion commands already sent can still run.'],
     resume:['Resume task?','The task will resume where it paused. The arms may move.'],
     advise:['Send your reply?','The task may resume and move the arms after you reply.']};
-  if (command?.holding) tips.advise = [
+  if (reply?.startsWith('/extend')) {
+    const dimensions = [...new Set([...(j.exhausted_limits || []), ...(j.budget_blockers || [])])];
+    let info = 'Only the requested limits change. Unblocking a running task may resume motion.';
+    if (reply === '/extend') {
+      const key = dimensions[0], cap = j.budgets[key]?.limit;
+      info = dimensions.length === 1 && cap != null ?
+        key + ' ' + cap + ' → ' + (cap + Math.max(key === 'calls' ? 8 : 1, cap)) +
+        '. Unblocking a running task may resume motion.' : 'Show the budget status without changing any limits.';
+    }
+    tips.advise = ['Review budget request',info];
+  } else if (command?.holding) tips.advise = [
     command.conflict ? 'Confirm the holding report?' : 'Report that the object is held?',
     command.conflict ? 'Matching measured visual motion resumes the plan. The arms may move. Otherwise only independent observations are allowed.' :
       'A conflict will be explained before you decide. No repeated grasp or test lift.'
@@ -565,7 +581,11 @@ by('quickCommands').querySelectorAll('button[data-reply]').forEach(button => {
   };
 });
 by('retry').onclick=()=>request('advise','/retry');
-by('extend').onclick=()=>request('advise','/extend');
+by('extend').onclick=()=>{
+  const value=by('advice').value.trim();
+  if (value && !value.startsWith('/extend')) return notice('Use /extend 20 or /extend requests=20 calls=100.');
+  request('advise', value || '/extend');
+};
 by('more').onclick=()=>{const open=by('goal').classList.toggle('open');text('more',open?'Show less':'Show full goal');};
 by('history').onchange=()=>{selected=by('history').value; controls({...data,controls:false});poll();};
 by('fullscreen').onclick=()=>document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen();

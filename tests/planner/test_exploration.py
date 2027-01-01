@@ -73,6 +73,105 @@ class ExplorationTests(TestCase):
         self.assertEqual(self.selected(r), ["probe_grasp"])
         self.assertEqual(r.actions[0]["intent"]["device"], "left")
 
+    def test_view_precedes_trial_grasp_after_two_redundant_estimates(self):
+        r = self.run_steps([MEASURE, MEASURE], [GRASP, VIEW])
+        self.assertEqual(r.status, "SUCCEEDED", r.reason)
+        self.assertEqual(self.selected(r), ["probe_view"])
+        self.assertEqual(len(r.actions), 1)
+
+    def test_view_policy_uses_mount_and_prefers_the_observer(self):
+        from harness.planner.exploration import observe, schedule
+        self.cell.inventory.devices["rear_wrist"] = dict(kind="camera", mounted_on="rear")
+        rear = dict(VIEW, args=dict(VIEW["args"], camera="rear_wrist"))
+        for forbidden, selected in [(None, rear), ("rear", VIEW)]:
+            job = dict(task=dict(probes=[VIEW, rear]), steps=[], version=1, facts={})
+            for _ in range(2):
+                observe(job, MEASURE, dict(point_base_m=[0., 0., .4]), "")
+            def policy(catalog, job, name, *, args, **kw):
+                if name == "probe_view" and args["arm"] == forbidden:
+                    return "operator_policy"
+            with patch("harness.operator.directives.conflict", side_effect=policy):
+                self.assertIsNotNone(schedule(job, MEASURE, 0, session=self.s))
+            self.assertEqual(job["steps"][0]["args"], selected["args"])
+            self.assertNotIn("arm", job["steps"][0]["args"])
+            self.assertFalse(self.cell.backend.writes)
+
+    def test_human_ban_and_incomplete_motion_checks_veto_selection(self):
+        task = dict(goal="test", steps=[MEASURE, MEASURE], probes=[VIEW],
+                    constraints=dict(tool_policy=dict(disabled_tools=["probe_view"])),
+                    verification=dict(id="present"))
+        self.assertFalse(self.selected(self.s.run_task(task)))
+        with patch.object(self.cell.inventory, "dispatch_configuration_gap", return_value="inter_arm_configuration"):
+            self.assertFalse(self.selected(self.run_steps([MEASURE, MEASURE], rule=dict(id="present"))))
+        self.assertFalse(self.cell.backend.writes)
+
+    def test_authorized_bounded_xy_alignment_remeasures_without_changing_height(self):
+        bench = self.fixture()
+        bench.attached = True
+        self.cell.inventory.devices["left"]["rigid_markers"] = [RED]
+        args = dict(GRASP["args"], destination=[.002, 0., .24], axes="xy", max_translation_m=.002)
+        alignment = dict(tool="probe_alignment", args=args)
+        larger = dict(alignment, args=dict(args, max_translation_m=.006))
+        r = self.run_steps([MEASURE, MEASURE], [GRASP, VIEW, larger, alignment], dict(id="present"))
+        self.assertEqual(r.status, "SUCCEEDED", r.reason)
+        self.assertEqual(self.selected(r), ["probe_alignment"])
+        self.assertEqual(len(r.actions), 1)
+        self.assertTrue(r.facts["last_probe"]["aligned"])
+        self.assertEqual(self.log.load(r.job_id)["steps"][-1]["args"]["max_translation_m"], .002)
+        np.testing.assert_allclose(bench.tcp[:3, 3], [.002, 0., .4])
+
+    def test_view_replaces_unconfirmed_or_rotating_alignment(self):
+        args = dict(GRASP["args"], destination=[0., 0., .24], axes="xy", max_translation_m=.002)
+        for markers in (False, True):
+            if markers:
+                self.cell.inventory.devices["left"]["rigid_markers"] = [RED]
+                args.update(target_markers=["corner"], destination_markers=["edge"],
+                            max_rotation_rad=.1, rotation_tolerance_rad=.01)
+            r = self.run_steps([MEASURE, MEASURE], [dict(tool="probe_alignment", args=args), VIEW])
+            self.assertEqual(self.selected(r), ["probe_view"])
+
+    def test_filtered_candidates_do_not_hide_eligible_wrist(self):
+        step = dict(MEASURE, target_id="slot", feature="axis", scene="socket")
+        wrong = dict(VIEW, args=dict(VIEW["args"], T_base_camera=np.diag([-1., -1., 1., 1.]).tolist()))
+        probes = [dict(wrong, target_id="peg"), dict(wrong, feature="height"), dict(wrong, scene="table"),
+                  dict(wrong, args=dict(wrong["args"], target="peg")),
+                  dict(wrong, when_true="$missing.ok"), dict(wrong, args=dict(wrong["args"], extra=1)),
+                  dict(VIEW, target_id="slot", feature="axis", scene="socket")]
+        r = self.run_steps([step, step], probes)
+        self.assertEqual(r.status, "SUCCEEDED", r.reason)
+        self.assertEqual(self.selected(r), ["probe_view"])
+        self.assertEqual(self.log.load(r.job_id)["steps"][-1]["args"], VIEW["args"])
+
+    def test_same_physical_view_does_not_repeat_through_an_alias(self):
+        alias = dict(VIEW, args=dict(VIEW["args"], camera="$roles.wrist", save=True),
+                     roles={"wrist": "left_wrist"})
+        r = self.run_steps([MEASURE] * 4, [VIEW, alias], dict(id="present"))
+        self.assertEqual(r.status, "SUCCEEDED", r.reason)
+        self.assertEqual(self.selected(r), ["probe_view"])
+        self.assertEqual(len(r.actions), 1)
+
+    def test_safety_read_and_withdrawn_local_authorization_take_priority(self):
+        for tail in ([dict(MEASURE, probes=[])], [MEASURE, dict(tool="get_robot_state")]):
+            r = self.run_steps([MEASURE, *tail], [VIEW], dict(id="present"))
+            self.assertEqual(r.status, "SUCCEEDED", r.reason)
+            self.assertFalse(self.selected(r))
+            self.assertFalse(r.actions)
+
+    def test_duplicate_read_before_a_planned_view_never_produces_two_commands(self):
+        r = self.run_steps([MEASURE, MEASURE, MEASURE, VIEW], [VIEW], dict(id="present"))
+        self.assertEqual(r.status, "SUCCEEDED", r.reason)
+        self.assertFalse(self.selected(r))
+        self.assertEqual(len(r.actions), 1)
+
+    def test_changed_action_epoch_invalidates_stale_probe_selection(self):
+        from harness.planner.exploration import observe, schedule
+        job = dict(task=dict(probes=[VIEW]), steps=[], version=1, facts={})
+        for _ in range(2):
+            observe(job, MEASURE, dict(point_base_m=[0., 0., .4]), "", epoch="earlier")
+        self.assertIsNone(schedule(job, MEASURE, 0, session=self.s))
+        self.assertFalse(job["steps"])
+        self.assertIn("Refresh", job["probe_guidance"]["instruction"])
+
     def test_new_input_version_is_new_evidence(self):
         from harness.planner.exploration import observe
         job = dict(task={}, fact_versions={"points": 1})
@@ -102,6 +201,88 @@ class ExplorationTests(TestCase):
                 self.assertFalse(r.actions)
                 self.assertFalse(self.log.load(r.job_id)["probe_guidance"]["located"])
 
+    def hide_until_motion(self):
+        original = self.cell.backend.call
+
+        def occluded(arm, op, **args):
+            frame = original(arm, op, **args)
+            if op == "capture" and not self.cell.backend.writes:
+                frame["rgb"][:] = 0
+            return frame
+
+        return patch.object(self.cell.backend, "call", side_effect=occluded)
+
+    def test_two_occluded_reads_can_reacquire_by_authorized_view_without_contact(self):
+        step = dict(MEASURE, target_id="part")
+        view = dict(VIEW, target_id="part", args=dict(VIEW["args"], target=RED))
+        probes = [dict(GRASP, target_id="part"), dict(LIFT, target_id="part"),
+                  dict(VIEW, target_id="other"), VIEW, view]
+        task = dict(goal="Locate the part", steps=[step], probes=probes, verification=dict(id="measured"))
+        with self.hide_until_motion():
+            result = self.s.run(task, advisor=None, wait=False)
+        self.assertEqual(result.status, "SUCCEEDED", result.reason)
+        self.assertEqual(self.selected(result), ["probe_view"])
+        self.assertEqual([a["intent"]["operation"] for a in result.actions], ["move_l"])
+        events = self.log.events(result.job_id)
+        event = next(e for e in events if e["kind"] == "probe_selected")
+        self.assertEqual(event["attempts"], 2)
+        self.assertTrue(event["retry_original"])
+        self.assertEqual(sum(e["kind"] == "tool" and e["name"] == "measure" for e in events), 3)
+        self.assertFalse(any(e["kind"] == "human_request" for e in events))
+        self.assertEqual(self.log.load(result.job_id)["steps"][0]["args"], view["args"])
+
+    def test_revision_can_authorize_a_new_view_for_the_exhausted_read(self):
+        step = dict(MEASURE, target_id="part")
+        view = dict(VIEW, target_id="part", feature="center", args=dict(VIEW["args"], target=RED),
+                    expected_gain="Expose the hidden part", verify="Measure the part on a fresh frame")
+        model = Mock(return_value=dict(steps=[step], probes=[view]))
+        task = dict(goal="Locate the part", steps=[step], verification=dict(id="measured"))
+        with self.hide_until_motion():
+            result = self.s.run(task, advisor=ModelPlanner(model, require_plan=False), wait=False)
+        self.assertEqual(result.status, "SUCCEEDED", result.reason)
+        model.assert_called_once()
+        self.assertEqual(self.selected(result), ["probe_view"])
+        self.assertEqual(len(result.actions), 1)
+        self.assertFalse(self.log.load(result.job_id).get("human"))
+
+    def test_named_view_does_not_repair_invalid_inputs_or_overrule_restrictions(self):
+        from harness.planner.exploration import observe, schedule
+        step = dict(MEASURE, target_id="part")
+        view = dict(VIEW, target_id="part")
+        for error, probes in (("missing_extrinsics", [view]), ("stale_frame", [view]),
+                              ("target_occluded, missing_intrinsics", [view]),
+                              ("target_not_found", [VIEW, dict(view, target_id="fixture")]),
+                              ("target_not_found", [dict(view, when_true="$invalid.visible")]),
+                              ("target_not_found", [dict(GRASP, target_id="part"), dict(LIFT, target_id="part")])):
+            with self.subTest(error=error, probes=probes):
+                job = dict(task=dict(probes=probes), steps=[], version=1, facts={})
+                for _ in range(2):
+                    observe(job, step, {"camera": "fixed"}, error)
+                self.assertIsNone(schedule(job, step, 0, session=self.s))
+                self.assertFalse(job["steps"])
+        self.assertFalse(self.cell.backend.writes)
+
+    def test_new_inspection_quality_is_progress_before_a_probe(self):
+        inspection = dict(MEASURE, tool="inspect", args=dict(MEASURE["args"], criteria=dict(min_pixels=1)))
+        result = self.run_steps([MEASURE, MEASURE, inspection], [VIEW], dict(id="present"))
+        self.assertEqual(result.status, "SUCCEEDED", result.reason)
+        self.assertFalse(result.actions)
+        self.assertTrue(result.facts["inspect"]["quality"]["ok"])
+        self.assertIn("quality_passed", self.log.load(result.job_id)["pose_attempts"]["features"])
+
+    def test_view_does_not_preempt_image_delivery_or_use_stale_geometry(self):
+        from harness.planner.exploration import observe, schedule
+        view = dict(VIEW, target_id="part")
+        self.s.pending_images["review"] = [dict(id="queued")]
+        for name, row in (("inspect_image", dict(id="queued")),
+                          ("measure", dict(point_camera_m=[0., 0., .4], stale=True))):
+            step = dict(tool=name, target_id="part")
+            job = dict(id="review", task=dict(probes=[view]), steps=[], version=1, facts={})
+            for _ in range(2):
+                observe(job, step, row, "")
+            self.assertIsNone(schedule(job, step, 0, session=self.s))
+            self.assertFalse(job["steps"])
+
     def test_full_frame_depth_is_not_a_target_for_a_trial_close(self):
         self.fixture()
         measurement = dict(tool="measure", args=dict(camera="fixed"))
@@ -119,13 +300,14 @@ class ExplorationTests(TestCase):
                 self.assertEqual(r.status, "SUCCEEDED", r.reason)
                 self.assertFalse(self.selected(r))
 
-    def test_read_only_composite_counts_once_per_estimate(self):
+    def test_read_only_composite_counts_once_per_feature(self):
         for i in (1, 2):
             name = "reading_" + str(i)
             self.s.create_skill(name=name, effect="observation", steps=[MEASURE] * i)
             r = self.run_steps([dict(tool=name)], rule=dict(id="present"))
             self.assertEqual(r.status, "SUCCEEDED", r.reason)
-            self.assertEqual(self.selected(r), ["probe_view"] * (i-1))
+            self.assertFalse(self.selected(r))
+            self.assertEqual(self.log.load(r.job_id)["pose_attempts"]["count"], 1)
 
     def test_only_physical_planning_interrupts_another_duplicate(self):
         for physical in (False, True):
@@ -133,8 +315,8 @@ class ExplorationTests(TestCase):
                 outline = ["Estimate the target position with measure"]
                 if physical:
                     outline.append("Use probe_view to change the viewpoint and check the target")
-                plan = Mock(side_effect=[dict(outline=outline, estimated_rounds=2, steps=[MEASURE]*3),
-                                         dict(steps=[VIEW])])
+                plan = Mock(side_effect=[dict(probes=[], outline=outline, estimated_rounds=2, steps=[MEASURE]*3),
+                                         dict(probes=[dict(step_ref="view")], steps=[dict(VIEW, step_id="view")])])
                 self.s.planner = ModelPlanner(plan)
                 r = self.s.run_task(dict(goal="test", verification=dict(id="measured")))
                 self.assertEqual(r.status, "SUCCEEDED", r.reason)
@@ -153,10 +335,13 @@ class ExplorationTests(TestCase):
         self.assertEqual(self.selected(r), ["probe_view"])
 
     def test_accept_probe_added_by_r_before_third_repeat(self):
+        read = dict(MEASURE, target_id="part")
+        view = dict(VIEW, target_id="part", feature="center",
+                    expected_gain="Change projection", verify="Measure at the new view")
         plan = Mock(side_effect=[
-            dict(outline=["Estimate the target position with measure", "Use probe_view to change the viewpoint and check the target"],
-                 estimated_rounds=2, steps=[MEASURE, MEASURE, dict(tool="replan")]),
-            dict(steps=[dict(MEASURE, **{"as": "reviewed"})], probes=[VIEW])])
+            dict(probes=[], outline=["Estimate the target position with measure", "Use probe_view to change the viewpoint and check the target"],
+                 estimated_rounds=2, steps=[read, read, dict(tool="replan")]),
+            dict(steps=[dict(read, **{"as": "reviewed"})], probes=[view])])
         self.s.planner = ModelPlanner(plan)
         r = self.s.run_task(dict(goal="test", verification=dict(id="measured")))
         self.assertEqual(r.status, "SUCCEEDED", r.reason)
@@ -204,6 +389,43 @@ class ExplorationTests(TestCase):
         self.assertEqual(self.selected(r), ["probe_lift"])
         self.assertEqual([a["intent"]["device"] for a in r.actions], ["left", "left"])
 
+    def test_trial_grasp_uses_configured_tolerance_only_when_omitted(self):
+        for tolerance in (0, None):
+            self.fixture()
+            args = dict(camera="fixed", target=RED)
+            if tolerance is not None:
+                args["tolerance_m"] = tolerance
+            task = dict(goal="Try grasping", feedback_monitor=dict(grasp_localization_tol_m=.001),
+                        steps=[MEASURE, MEASURE], probes=[dict(GRASP, args=args)],
+                        verification=dict(id="grasp_candidate" if tolerance is None else "present"))
+            result = self.s.run_task(task)
+            self.assertEqual(result.status, "SUCCEEDED", result.reason)
+            self.assertEqual(self.selected(result), ["probe_grasp"] if tolerance is None else [])
+
+    def test_verified_release_allows_fresh_trials_of_same_object(self):
+        bench = self.fixture()
+        place = dict(tool="place_object", args=dict(GRASP["args"], approach_m=.04, destination=[.015, .006, .4]))
+        tcp = bench.tcp.copy()
+        tcp[:3, 3] = place["args"]["destination"]
+        move = dict(tool="move_l", args=dict(arm="left", T_base_tcp="$task.args.pick_pose"))
+        read = dict(MEASURE, target_id="part")
+        survey = [read, read, dict(tool="replan")]
+        grasp = dict(GRASP, target_id="part", feature="center",
+                     expected_gain="Close on the part", verify="Read closing feedback")
+        lift = dict(LIFT, target_id="part", feature="center",
+                    expected_gain="Measure co-motion", verify="Measure after the lift")
+        model = Mock(side_effect=[dict(steps=survey, probes=[grasp]), dict(steps=survey, probes=[lift]),
+                                  dict(steps=[dict(place, step_id="place"), dict(move, step_id="move"), *survey],
+                                       probes=[dict(step_ref="place"), dict(step_ref="move"), grasp]),
+                                  dict(steps=[read, read], probes=[lift])])
+        self.s.planner = ModelPlanner(model, require_plan=False)
+        result = self.s.run_task(dict(goal="Two grasp cycles", args=dict(pick_pose=tcp.tolist()),
+                                      budget=dict(calls=220, requests=6),
+                                      verification=dict(id="present")))
+        self.assertEqual(result.status, "SUCCEEDED", result.reason)
+        self.assertEqual(self.selected(result), ["probe_grasp", "probe_lift"] * 2)
+        self.assertEqual([args["width_m"] for op, args in bench.writes if op == "set_gripper_width"], [0., .07, 0.])
+
     def test_baseline_rechecked_after_stalled_previews(self):
         self.fixture()
         pose = np.eye(4).tolist()
@@ -236,3 +458,95 @@ class ExplorationTests(TestCase):
         r = self.s.call_tool("probe_lift", **LIFT["args"], contact_effort_nm=.2)
         self.assertIn("missing_grasp_baseline", r["gaps"])
         self.assertFalse(bench.writes)
+
+    def test_same_gap_survives_rewording_method_alias_target_switch_and_restart(self):
+        import json
+        from harness.planner.exploration import observe, needs_revision, schedule
+        job = dict(task=dict(goal="Observe the object then move it", intent="assembly"), plan_source="model",
+                   cell=self.cell.id, steps=[], facts={})
+        a = dict(tool="measure_region", target_id="slot", args=dict(frame="$first"), evidence_needed="locate")
+        b = dict(tool="measure", target_id="slot", args=dict(selector="$renamed"), evidence_needed="try again")
+        point = dict(camera="fixed", point_camera_m=[0., 0., .4])
+        observe(job, a, point, "")
+        observe(job, dict(a, target_id="latch"), point, "")
+        job = json.loads(json.dumps(job))
+        observe(job, b, point, "")
+        self.assertEqual(job["pose_attempts"]["count"], 2)
+        self.assertTrue(needs_revision(job, a, self.s))
+        self.assertFalse(needs_revision(job, dict(a, feature="normal"), self.s))
+        self.assertFalse(needs_revision(job, dict(a, tool="fit_plane"), self.s))
+        self.assertFalse(needs_revision(job, dict(a, args=dict(camera="left_wrist")), self.s))
+        self.assertIsNone(schedule(job, a, 0, session=self.s, before_repeat=True))
+        self.assertTrue(job["probe_guidance"]["alternatives"])
+        self.assertFalse(self.cell.backend.writes)
+        observe(job, a, point, "", epoch="completed_motion")
+        self.assertEqual(job["pose_attempts"]["count"], 1)
+
+    def test_unlocated_no_probe_generates_permitted_static_options_only(self):
+        from harness.planner.exploration import observe, schedule
+        job = dict(task=dict(goal="Locate", constraints=dict(tool_policy=dict(allowed_cameras=["left_wrist"]))),
+                   facts={}, steps=[])
+        step = dict(tool="segment", target_id="slot", args=dict(target="slot", camera="fixed"))
+        for _ in range(2):
+            observe(job, step, {}, "target_not_found")
+        self.assertIsNone(schedule(job, step, 0, session=self.s))
+        self.assertFalse(job["steps"])
+        choices = job["probe_guidance"]["alternatives"]
+        self.assertEqual([s["tool"] for s in choices], ["capture_keyframe"])
+        self.assertEqual(choices[0]["args"]["camera"], "left_wrist")
+        self.assertFalse(self.cell.backend.writes)
+
+    def test_useful_axis_and_changed_source_reset_only_the_relevant_counter(self):
+        from harness.planner.exploration import observe
+        job = dict(task={})
+        step = dict(tool="measure_region", target_id="part", args={})
+        point = dict(point_base_m=[0., 0., .4], camera="fixed")
+        observe(job, step, point, "")
+        observe(job, step, point, "")
+        self.assertEqual(job["pose_attempts"]["count"], 2)
+        observe(job, dict(step, tool="fit_line"), dict(point, axis=[1., 0., 0.]), "")
+        self.assertEqual(job["pose_attempts"]["count"], 1)
+        observe(job, step, dict(point, camera="left_wrist"), "")
+        self.assertEqual(job["pose_attempts"]["count"], 1)
+        observe(job, step, point, "")
+        self.assertEqual(job["pose_attempts"]["count"], 2)
+
+    def test_instance_aliases_and_failed_view_summary(self):
+        from harness.planner.exploration import observe, schedule
+        same = dict(instance_ref=dict(instance_id="selected", target="socket"))
+        job = dict(task={}, facts=dict(one=same, two=same), steps=[])
+        step = dict(tool="find_object", args=dict(target="$one.instance_ref"))
+        other = dict(step, args=dict(target="$two.instance_ref"))
+        observe(job, step, dict(camera="fixed"), "occluded")
+        observe(job, other, dict(camera="left_wrist"), "missing_depth")
+        self.assertIsNone(schedule(job, step, 0, session=self.s))
+        guidance = job["probe_guidance"]
+        self.assertEqual(guidance["count"], 2)
+        self.assertFalse(guidance["alternatives"])
+        self.assertEqual(guidance["views"]["fixed"]["result"], "occluded")
+        self.assertEqual(guidance["views"]["left_wrist"]["result"], "missing_depth")
+        self.assertFalse(self.cell.backend.writes)
+
+    def test_detail_review_accepts_another_view_and_one_corrected_wrapper_not_renaming(self):
+        """Replay the relevant shape of #4224 -> #4234. No package or image leaves the process."""
+        from harness.planner.exploration import observe, needs_revision
+        job = dict(task=dict(intent="assembly", goal="Locate then align"), plan_source="model", steps=[],
+                   cell=self.cell.id, facts={}, fact_nodes={})
+        for camera in ("fixed", "left_wrist"):
+            job["facts"][camera] = dict(camera=camera)
+            job["fact_nodes"][camera] = dict(tool="capture_keyframe", frames=[camera])
+            job["fact_nodes"][camera+"_crop"] = dict(tool="render_overlay", frames=[camera])
+        scope = dict(target_id="slot", feature="slot_key")
+        observe(job, dict(tool="to_world", **scope, args=dict(frame="$fixed", uv=[10, 20])), [0., 0., .4], "")
+        wrapper = dict(tool="inspect_image", **scope, args=dict(image="$detail"))
+        observe(job, wrapper, None, "KeyError: 'rgb'")
+        self.assertTrue(needs_revision(job, wrapper, self.s))
+        corrected = dict(wrapper, args=dict(image="$detail.result"))
+        self.assertFalse(needs_revision(job, corrected, self.s))
+        observe(job, corrected, dict(id="detail"), "")
+        observe(job, dict(wrapper, args=dict(image="$fixed_crop")), dict(id="crop"), "")
+        for i in range(65):
+            duplicate = dict(wrapper, args=dict(image="$alias"+str(i)), evidence_needed=f"Try {i}")
+            self.assertTrue(needs_revision(job, duplicate, self.s))
+        self.assertFalse(needs_revision(job, dict(wrapper, args=dict(image="$left_wrist_crop")), self.s))
+        self.assertFalse(self.cell.backend.writes)

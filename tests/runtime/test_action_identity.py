@@ -8,7 +8,7 @@ import numpy as np
 
 from harness import Journal, ToolSession, Workcell, read_cell
 from harness.runtime.execution import Invocation, NotDispatched
-from harness.runtime.journal import Unresolved
+from harness.runtime.journal import StaleCheckpoint, Unresolved
 
 
 class ActionIdentity(unittest.TestCase):
@@ -108,7 +108,12 @@ class ActionIdentity(unittest.TestCase):
                 self.assertEqual(result.status, "WAITING_INPUT")
                 self.assertIn("Plan a new action step", result.reason)
                 self.assertEqual(len(result.actions), 1)
-                # A new step may deliberately use the new target.
+                # A new step may deliberately use the new target, but never
+                # from a checkpoint that predates the completed recovery.
+                with self.assertRaises(StaleCheckpoint):
+                    Invocation(self.session, job, "v2/0").invoke(step["tool"], job["steps"][0]["args"])
+                self.assertEqual(len(self.log.actions(job["id"])), 1)
+                job = self.log.load(job["id"])
                 new = Invocation(self.session, job, "v2/0").invoke(step["tool"], job["steps"][0]["args"])
                 self.assertNotEqual(new["action_id"], result.actions[0]["id"])
 

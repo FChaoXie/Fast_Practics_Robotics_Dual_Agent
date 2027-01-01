@@ -229,8 +229,62 @@ def estimate_clearance(outer_m, inner_m):
     return {"diametral_m": difference, "radial_m": difference / 2}
 
 
+def _error_bound(uncertainty_m):
+    if (isinstance(uncertainty_m, bool) or not isinstance(uncertainty_m, (int, float))
+            or not np.isfinite(uncertainty_m) or uncertainty_m < 0):
+        raise ValueError("Specify a finite nonnegative combined error bound in metres")
+    return float(uncertainty_m)
+
+
+def projected_clearance(moving_points, fixed_points, normal, uncertainty_m):
+    """Project two measured N×3 envelopes in one frame onto the fixed-to-moving normal.
+    Supply swept samples for a path. Returns the signed lower bound for the supplied samples
+    only. This calculation cannot check unseen surfaces or certify a trajectory.
+    """
+    moving, fixed = _xyz(moving_points), _xyz(fixed_points)
+    direction = np.asarray(normal, dtype=float)
+    length = np.linalg.norm(direction)
+    bound = _error_bound(uncertainty_m)
+    if direction.shape != (3,) or not np.isfinite(length) or length <= 0:
+        raise ValueError("Expected a finite directed normal")
+    if not len(moving) or not len(fixed):
+        return dict(gaps=["missing_clearance_samples"])
+    axis = direction / length
+    separation = float(np.min(moving @ axis) - np.max(fixed @ axis))
+    if not np.isfinite(separation):
+        raise ValueError("Nonfinite separation")
+    return dict(separation_m=separation, clearance_m=separation - bound, uncertainty_m=bound,
+                scope="supplied_samples", normal=axis.tolist())
+
+
+def compare_axial_offsets(source_ends, source_mark, reference_ends, reference_mark, uncertainty_m, tolerance_m):
+    """Compare end correspondences after hypothetical centering. Order both measured endpoint
+    pairs in the same intended direction. Use metres and a combined offset error bound.
+    An ambiguous outcome never selects an orientation or authorizes motion.
+    """
+    def offset(ends, mark):
+        a, b = _xyz(ends)
+        point = _xyz([mark])[0]
+        length = np.linalg.norm(b - a)
+        if not np.isfinite(length) or length <= 0:
+            raise ValueError("Two distinct endpoints are required")
+        return float((point - (a + b) / 2) @ ((b - a) / length))
+
+    bound, tolerance = _error_bound(uncertainty_m), _error_bound(tolerance_m)
+    source, reference = offset(source_ends, source_mark), offset(reference_ends, reference_mark)
+    errors = dict(direct=abs(source - reference), reversed=abs(-source - reference))
+    if not all(np.isfinite(v) for v in errors.values()):
+        raise ValueError("Nonfinite offsets")
+    remaining = [k for k, v in errors.items() if v - bound <= tolerance]
+    orientation = remaining[0] if len(remaining) == 1 and errors[remaining[0]] + bound <= tolerance else None
+    return dict(orientation=orientation, remaining_hypotheses=remaining, centered_mismatch_m=errors,
+                source_offset_m=source, reference_offset_m=reference, uncertainty_m=bound,
+                tolerance_m=tolerance, scope="centered_hypotheses")
+
+
 def register(catalog):
     for fn in (to_world, to_pixel, cloud, transform_points, crop_cloud, merge_clouds,
                filter_cloud, cloud_stats, cross_section, height_profile, fit_line,
-               fit_plane, estimate_obb, fit_circle, estimate_alignment, estimate_clearance):
+               fit_plane, estimate_obb, fit_circle, estimate_alignment, estimate_clearance,
+               projected_clearance, compare_axial_offsets):
         catalog.register(fn.__name__)(fn)

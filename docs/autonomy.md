@@ -37,23 +37,23 @@
 {
   "estimated_rounds": 12,
   "completion_criteria": [
-    "工件位于指定插槽，缺口朝向正确",
-    "相对就位参照，两端均达到所需深度",
-    "两侧卡扣都已锁定",
-    "夹爪已释放，机械臂撤离后工件仍稳定"
+    "The module is in the designated slot with its notch aligned to the key.",
+    "Both ends reach the required depth relative to the seating reference.",
+    "Both latches are locked.",
+    "The module stays seated after the gripper opens and withdraws."
   ],
   "verification": {"id": "model"},
   "outline": [
-    "使用 get_workcell 和 get_robot_state 核对可用双臂、相机、关节及夹爪开度。",
-    "使用 capture_multi 采集多路图像，核对时间和标定信息。",
-    "使用 segment 逐机位区分内存条、指定槽和卡扣，必要时用 probe_view 换视角辨认缺口。",
-    "使用 measure_assembly 融合实例点云，取得抓取和插槽候选位置，用 point_cloud 复核方向。",
-    "使用 check_motion 检查抓取路径，使用 pick_object 试夹、试提并核实物体随夹爪移动。",
-    "抓稳后用 placement_pose 按实测抓取关系和插槽坐标系生成接近位姿和目标 TCP，使用 check_motion 预演。",
-    "使用 move_l 移到槽上方，使用 align_objects 根据可见方向特征修正位置和姿态，复测两种残差。",
-    "使用 capture_keyframe 核对缺口和槽方向。仅在有适用插入控制与反馈的工位执行插入，缺少能力时交给恢复流程。",
-    "使用 measure_end_levels 测两端高度，使用 capture_multi 和 segment 核验深度参照与两个卡扣状态。",
-    "确认可释放后用 set_gripper_width 松开，用 move_l 撤离，再用 capture_keyframe 复核指定槽、就位深度和锁扣。"
+    "Use get_workcell and get_robot_state to check available arms, cameras, joints and jaw openings.",
+    "Use capture_multi to collect initial views and check timestamps and calibration.",
+    "Use segment and find_object to localize the module and determine a grasp approach.",
+    "Use check_motion and pick_object for a new grasp, or continue with the accepted grasp.",
+    "After a checked transport lift, use segment and probe_view as needed to locate the specified slot, key and latches.",
+    "Use placement_pose with the measured grasp and slot frames, then check_motion to preview the approach.",
+    "Use move_l to approach the slot and align_objects to correct and remeasure position and orientation.",
+    "Use capture_keyframe to check the notch and slot orientation. Request assistance if controlled insertion or feedback is unavailable.",
+    "Use measure_end_levels to check both ends, then capture_multi and segment to check the depth reference and latches.",
+    "After seating, use place_object with release_evidence to open in place, move_l to withdraw and capture_keyframe to verify seating and locks."
   ],
   "steps": [
     {"tool": "get_workcell", "as": "cell"},
@@ -68,11 +68,11 @@
 
 预计轮数按主规划轮计算，包含当前主轮。第 2 个主轮最多变动首估的 20%，向上取整且至少一轮，越界的修订会忽略，执行步骤保留。第 3 个主轮起已有估计锁定。第一份回复格式错误时，后续仍要补齐首次有效估计。修复、只读验收和未决动作诊断不改变已有预估，也不推进主轮。每轮的 `history.progress.round` 和 `model_requests` 分别表示当前主轮与累计前台模型访问数。
 
-督促优先按主轮上限计算，未指定时参考原模型请求上限，均无限制时参考预估轮数。含当前主轮剩余 10 轮以内为 `strict`，此前为 `normal`。未指定两个上限时初始前台额度为 3，每次实际访问模型修复可按需补 1 个名额，全任务最多额外补 15 个。明确设置模型访问上限后不自动补额。详见[预算与日志](recovery.md#预算与日志)。
+Pacing uses the smaller remaining allowance for main rounds and model requests after the current reservation. Fewer than ten remaining opportunities or reaching the estimate triggers `strict`. The estimate does not cap the task. 未指定两个上限时初始前台额度为 3，每次实际访问模型修复可按需补 1 个名额，全任务最多额外补 15 个。明确设置模型访问上限后不自动补额。详见[预算与日志](recovery.md#预算与日志)。
 
 ### 五档进度提醒
 
-`history.progress.remaining_percent` 按含当前主轮的剩余轮数除以用于督促的总轮数计算。没有已知总轮数时不显示百分比。分档使用未舍入的比例，`severity` 按最后十轮独立判断。默认三轮都是 `strict`，百分比依次约为 100%、66.67% 和 33.33%。用 30 轮时，第 21 轮剩余 10 轮，约为 33.33%，此时是 `strict` 和 `act`。
+The remaining percentage uses the limiting resource after reservation. With a cap of 30, round 21 leaves 9, or 30%. The table gives the base pace. Under strict pressure the pace changes to `unblock` or `finish`. If both limits are absent, the estimate provides a reference when available. Verification and dispatch conditions still apply.
 
 | 剩余比例 | `pace` | E 对 R 的要求 |
 |---|---|---|
@@ -130,14 +130,80 @@
 
 没有任何目标掩码时，执行端使用独立的 [搜索失败计数](learned_vision.md#连续漏检如何换工具)。同一相机下，同一物体在不同轮次或不同帧改写描述后仍可通过步骤顶层的 `target_id` 关联。未指定时按已知别名或描述关联。执行端会记录 `search_recovery`，工具不足时用 `tool_request` 告诉 R 已试过什么、失败原因和可用的扩展工具。R 可以组合技能、创建只读工具或说明仍需哪种能力。仅收到请求不代表已创建工具，查看后续 `tool` 事件确认。
 
-### 两次定位后如何推进
+### R reply contract
 
-- R 可以直接给出试探步骤。已经具备执行条件时无需等待两轮。E 也会从步骤、当前计划或任务的 `probes` 中选择未尝试的合格候选。已有明确的下一条动作、停止或质量检查时先执行原步骤。
-- `find_object`、`locate`、`measure`、`measure_assembly`、`measure_end_levels`、`estimate_obb`、`fit_plane` 等计入定位。单纯拍照、分割和构建点云不计。跨方法、跨机位估计同一物体时，要在每个步骤和候选的顶层给相同 `target_id`，例如 `{"tool":"estimate_obb","target_id":"part_A","args":{"cloud":"$points"}}`。没有标识时按选择器和设备等信息关联。当前只跟踪最近一个目标，目标、场景或工位动作变化后重新累计。
-- 只有同一目标、同一目的、同一方法和相同输入版本的估计才累计重复次数。两次重复且已有粗定位时，才考虑计划中的受限试探。点云统计、包围盒估计、直线拟合分别提供不同证据，可以依次完成。显式说明缺失证据的 `evidence_needed` 优先。只读组合技能和 `run_recipe` 汇总内部估计，外层测量和其内部实现不重复计数。写入型技能遵循自身回执和闭环逻辑。预演与运动学计算保留连续两次结果相同或连续失败时的判定。
-- 换视、近距观察使用 `probe_view` 和腕机观察位。自动 `probe_alignment` 限于平面纠偏并要求正的 `max_translation_m`。角度纠偏还须满足[方向特征与限幅要求](manipulation.md)。`probe_grasp` 在现有 TCP 处试夹，`probe_lift` 需要同臂同目标的有效试夹基线。质量检查未过只允许合格换视并按原条件复测。目标完全未知先补证，回执未知先对账，插入方向未知不能尝试下压。`probe_sim` 和 `probe_contact` 只可显式规划。
-- 若没有可用候选，E 在 `history.probe_guidance` 中说明原因。模型操作计划对已粗定位的同一目标第三次重复估计前，E 会请求 R 变更策略。若确有具体缺失证据，可在该步骤顶层写非空的 `evidence_needed` 说明原因。纯观测任务保留按需重复测量的能力。无法推进时进入恢复，系统不自行编造运动坐标。
-- PiPER 的夹爪开度、力矩变化和视觉定位共同建立试夹基线。只有随后试提观察到目标随 TCP 共移，才确认持物。`held=False` 表示空夹，`held=null` 表示证据不足。详见[试夹与试提](manipulation.md)。
+E chooses the request mode. Every R response includes a top-level JSON array named `probes`.
+The same rule applies to custom planners. Local task files, direct operator commands and critic C
+have separate interfaces. An invalid reply consumes its request quota and cannot replace the plan.
+
+| Request | Required response |
+| --- | --- |
+| Action plan, continuation or motion repair | Include an eligible candidate or a unique `step_ref` to a physical action in this batch. |
+| Stalled observation | Answer `history.viewpoint_request` with a distinct `probe_view` for the requested target and feature. Alternatively cite current measured fields in `evidence_ready` and reference the next action. |
+| No legal action | Send `probes: []` with a `blocker` containing a reason, missing inputs or rejected options, kind, scope and whether human input is required. Include a specific question when requesting a decision. |
+| Observation-only task, image summary, diagnosis, settings interpretation, final or post-task review | Explicitly include `probes: []`. A review cannot substitute or authorize an active motion. |
+
+A fragment for an already planned action uses `"probes": [{"step_ref": "adjust"}]`.
+The referenced step has `"step_id": "adjust"`. Only the original step executes, with its own prerequisites.
+For an independent view proposal, R can supply the following fragment after producing a current
+optical goal and a boolean preview. Its references are illustrative.
+
+```json
+{
+  "probes": [{
+    "candidate_id": "view-b",
+    "tool": "probe_view",
+    "target_id": "fixture",
+    "feature": "edge",
+    "args": {"camera": "$sensor", "T_base_camera": "$optical_goal"},
+    "when_true": "$preview.reachable",
+    "expected_gain": "Expose the hidden end of the edge.",
+    "verify": "Locate both endpoints in the next exposure."
+  }]
+}
+```
+
+A phase can name a target, instance, feature, required measurement fields and an `evidence` map from
+each field to its live reference. A `phase_contract` with `action_scope` set to `non_contact` requires
+positive measured `clearance_m` for manipulation motion. Inter-arm collision checks alone cannot
+supply this field. If the operator requires stopping after alignment, E reports available residuals,
+marks missing values unknown and waits. A later need for contact assistance can be listed in
+`deferred_blockers` with scope `future`. Task-wide capability requirements remain in force.
+
+E distinguishes a completed movement from evidence gained on the new exposure. Compare
+`probe_selected`, `probe_feedback` and the original action receipt. A recovery question enters
+local, model and human arbitration. Each correction consumes the applicable budget. Stop, pause,
+pending receipts and the operator's current instructions retain priority throughout recovery.
+
+### When E stops measuring and acts
+
+R should schedule the shortest batch for the current operation. For instance, a checked grasp or transport lift can proceed before the slot key and latch locations are known. Alignment and insertion still require their own geometry, capabilities and feedback.
+
+- **Current evidence is sufficient.** A planned action may use `when_true="$reading.quality.ok"` and list measurement fields in `required_features`. The preceding `inspect`, `inspect_region`, `find_object`, `probe_view` or `activate_observe` must use explicit criteria. Match `target_id`, `feature` and `scene` to the action. Give the action a unique `step_id`. E can skip redundant intervening reads marked `optional_for` with that ID. A preview of a different feature or target also needs an independent, unconditional acquisition under another name after the action. E records `phase_advanced` and checks the action again at dispatch. Skipped reads produce no facts.
+- **Two observations yield no progress.** E tracks each target, instance, scene and requested feature across methods and replans until the workcell changes. A newly measured axis, another useful view or the first passing quality check counts as progress. Renaming a variable or repeating a measurement with slightly different pixels does not. Complementary measurements, required checks, queued image reviews and already planned actions retain their order.
+- **A probe is authorized.** E uses the step, plan or task `probes` list in that order. An explicit scope may narrow the candidate set. A malformed reply cannot withdraw an earlier plan or dispatch its probes. E prefers the smallest eligible XY correction with a positive `max_translation_m`, then an observer or operator wrist view. If a target is occluded or missing, only a `probe_view` with the matching `target_id` and a known independent wrist pose can reacquire it. E checks the real moving arm, device restrictions, outstanding receipts and motion protections. A failed quality gate must pass again after the view changes.
+- **A new trial is appropriate.** R can plan `probe_grasp` or `probe_lift` directly as soon as their prerequisites are met. E can also select them from authorized candidates. A test lift needs a live candidate on the same arm and target. A completed closure or lift cannot be replayed to resolve uncertainty. A verified opening permits a new trial, even for the same object. See [operator controls](operator-control.md#one-decision-per-grasp).
+- **No candidate fits.** E sends a targeted `history.viewpoint_request` with missing evidence and rejection reasons. R can propose a new view. E rechecks eligibility before dispatch. Read-only recovery never initiates motion. Missing geometry cannot authorize contact.
+
+#### Example of a current-stage decision
+
+This excerpt uses the synthetic red sample already at the open fingers in the offline grasp fixture. Its single-pixel image and example tolerances are specific to that fixture.
+
+```json
+[
+  {"tool": "find_object", "as": "reading", "target_id": "part",
+   "args": {"camera": "fixed", "arm": "left", "target": {"lower": [200,0,0], "upper": [255,50,50]},
+            "criteria": {"min_valid_pixels": 1}}},
+  {"tool": "measure", "as": "extra", "target_id": "part", "optional_for": "trial",
+   "args": {"camera": "fixed", "selector": {"lower": [200,0,0], "upper": [255,50,50]}}},
+  {"tool": "probe_grasp", "step_id": "trial", "target_id": "part",
+   "when_true": "$reading.quality.ok", "required_features": ["point_base_m"],
+   "args": {"camera": "fixed", "arm": "left", "target": {"lower": [200,0,0], "upper": [255,50,50]},
+            "tolerance_m": 0.01}}
+]
+```
+
+When the measured position is present and the quality check passes, E records `phase_advanced` and goes straight to the planned trial. The trial still verifies the target at the fingers. Failure to obtain a valid candidate prevents a lift. A release restriction such as `Do not release the gripper until after insertion.` allows this initial trial and protects the subsequent grasp.
 
 ## 一个可执行的本地试探示例
 

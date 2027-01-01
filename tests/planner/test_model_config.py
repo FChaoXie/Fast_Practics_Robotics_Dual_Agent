@@ -7,6 +7,8 @@ from unittest import TestCase
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
+import numpy as np
+
 from harness.planner.planning import JsonModel, english_prompt
 
 
@@ -44,6 +46,15 @@ class ModelConfig(TestCase):
             self.assertIn(prompt, system["content"])
             self.assertEqual(json.loads(user["content"]), context)
 
+    def test_r_transport_declares_probes_on_both_reply_modes(self):
+        from harness.planner.probe_contract import PLANNING, READ_ONLY
+        for instruction in (PLANNING, READ_ONLY):
+            JsonModel(api_key="dummy")(english_prompt(instruction), {})
+            payload = json.loads(self.send.call_args.args[0].data)
+            schema = payload["response_format"]["json_schema"]["schema"]
+            self.assertEqual(schema["required"], ["probes"])
+            self.assertEqual(schema["properties"]["probes"]["type"], "array")
+
     def test_default_reads_file_only_at_call_time(self):
         model = JsonModel()
         self.file.write_text("  file-example\n", encoding="utf-8-sig")
@@ -67,6 +78,36 @@ class ModelConfig(TestCase):
             model("Return JSON", {})
         self.send.assert_not_called()
 
+    def test_teamorouter_astra_high_for_text_and_images(self):
+        endpoint = "https://api.teamorouter.com/v1/chat/completions"
+        os.environ.update(HARNESS_ENDPOINT=endpoint, HARNESS_MODEL="gpt-6.3-astra",
+                          HARNESS_API_KEY="router-example")
+        image = {"rgb": np.zeros((2, 2, 3), dtype=np.uint8)}
+        for context in ({}, {"history": {"images": [image]}}):
+            with self.subTest(images=bool(context)):
+                self.send.reset_mock()
+                model = JsonModel()
+                self.assertEqual(model("Return JSON", context), {"steps": []})
+                self.send.assert_called_once()
+                req = self.send.call_args.args[0]
+                self.assertEqual(req.full_url, endpoint)
+                self.assertEqual(req.get_header("Authorization"), "Bearer router-example")
+                payload = json.loads(req.data)
+                self.assertEqual(payload["model"], "gpt-6.3-astra")
+                self.assertEqual(payload.get("reasoning_effort"), "high")
+                self.assertNotIn("store", payload)
+                self.assertNotIn("response_format", payload)
+
+    def test_teamorouter_effort_does_not_change_credentials_or_other_routes(self):
+        endpoint = "https://api.teamorouter.com/v1/chat/completions"
+        self.file.write_text("file-example", encoding="utf-8")
+        os.environ["OPENAI_API_KEY"] = "official-example"
+        req = self.request(JsonModel(endpoint=endpoint + "/"))
+        self.assertIsNone(req.get_header("Authorization"))
+        self.assertEqual(json.loads(req.data).get("reasoning_effort"), "high")
+        other = self.request(JsonModel(endpoint=endpoint, model="alternative"))
+        self.assertNotIn("reasoning_effort", json.loads(other.data))
+
     def test_overrides(self):
         self.file.write_text("file-example", encoding="utf-8")
         os.environ.update(OPENAI_API_KEY="env-example", HARNESS_MODEL="alternative")
@@ -88,6 +129,7 @@ class ModelConfig(TestCase):
         self.assertEqual(req.full_url, os.environ["HARNESS_ENDPOINT"])
         self.assertIsNone(req.get_header("Authorization"))
         self.assertNotIn("store", json.loads(req.data))
+        self.assertNotIn("reasoning_effort", json.loads(req.data))
         os.environ["HARNESS_API_KEY"] = "custom-example"
         self.assertEqual(self.request(model).get_header("Authorization"), "Bearer custom-example")
 

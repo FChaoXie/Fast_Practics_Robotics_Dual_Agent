@@ -1,4 +1,5 @@
 """Human suggestions survive revisions without becoming physical evidence."""
+from tests.replies import human_choice
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -39,7 +40,7 @@ class AdviceTests(TestCase):
                             status="WAITING_INPUT", task=dict(goal=goal)))
 
     def test_matching_answer_survives_restart_and_replanning(self):
-        ask = ModelPlanner(Mock(return_value={"question": "Where is the target?"}))
+        ask = ModelPlanner(Mock(return_value=human_choice("Where is the target?")))
         result = ToolSession(self.cell, journal=self.db, planner=ask).run(
             dict(goal="Measure the RAM module", verification={"id": "measured"}), wait=False)
         text = "The RAM module is at the bottom-left corner of the motherboard. You can see it in the fixed camera. If it is hidden, try another viewpoint."
@@ -48,8 +49,8 @@ class AdviceTests(TestCase):
         self.assertFalse(self.db.advise(result.job_id, result.version, result.question_id, "Upper right of the motherboard"))
         db = Journal(self.path)
         self.addCleanup(db.close)
-        model = Mock(side_effect=[{"steps": [{"tool": "capture"}, {"tool": "replan"}]},
-                                  {"steps": [{"tool": "measure"}]}])
+        model = Mock(side_effect=[{"probes": [], "steps": [{"tool": "capture"}, {"tool": "replan"}]},
+                                  {"probes": [], "steps": [{"tool": "measure"}]}])
         session = ToolSession(self.cell, journal=db, planner=ModelPlanner(model, require_plan=False))
         out = session.follow(result.job_id, wait=False)
         self.assertEqual(out.status, "SUCCEEDED", out.reason)
@@ -83,8 +84,18 @@ class AdviceTests(TestCase):
         self.db.save(job)
         job = self.answer("In the rear wrist camera, the RAM module is at the lower right of the motherboard.")
         self.assertEqual(search_hint(job, "DIMM", "rear_wrist")["direction"], "lower_right")
-        self.answer("Correction, the upper right of the motherboard.")
-        for command in ("/retry", "/extend", '/steps [{"tool":"capture"}]', '/verify {"id":"measured"}'):
+        job = self.answer("Correction, the upper right of the motherboard.")
+        # With no spent limit a bare /extend only reports status. It must leave
+        # both the active question and the operator's camera guidance intact.
+        self.assertTrue(self.db.advise("test", job["version"], job["question"], "/extend"))
+        current = self.db.load("test")
+        self.assertEqual(current["question"], job["question"])
+        self.assertNotIn("advice", current)
+        self.assertEqual(current["human_advice"], job["human_advice"])
+        self.assertIn("Limits unchanged", current["budget_notice"])
+        self.assertFalse(self.db.advise("test", job["version"], job["question"], "/extend 20 and move"))
+        self.assertEqual(current, self.db.load("test"))
+        for command in ("/retry", '/steps [{"tool":"capture"}]', '/verify {"id":"measured"}'):
             job = self.answer(command)
         self.assertEqual(len(active_advice(job)), 2)
         first, old, latest = job["human_advice"]
@@ -136,8 +147,8 @@ class AdviceTests(TestCase):
         reply = ("I moved the RAM module. Capture a fresh image. " if fresh else "") + "Lower left of the motherboard"
         self.assertTrue(self.db.advise(first.job_id, first.version, first.question_id, reply))
         revision = [dict(steps[0], step_id="new_photo_after_operator_move"), *steps[1:]] if fresh else steps
-        model = Mock(side_effect=[dict(steps=revision),
-                                  dict(steps=[{"tool": "mask_stats", "args": {"mask": "$part.masks.0"}}])])
+        model = Mock(side_effect=[dict(probes=[], steps=revision),
+                                  dict(probes=[], steps=[{"tool": "mask_stats", "args": {"mask": "$part.masks.0"}}])])
         final = session.follow(first.job_id, advisor=ModelPlanner(model), wait=False)
         self.assertEqual(final.status, "SUCCEEDED", final.reason)
         self.assertFalse(final.actions)
@@ -162,7 +173,7 @@ class AdviceTests(TestCase):
             with self.subTest(gap=gap):
                 session = ToolSession(self.cell, journal=self.db)
                 advisor = Mock(spec=["plan"])
-                advisor.plan.return_value = {"question": "Try another viewpoint?"}
+                advisor.plan.return_value = human_choice("Try another viewpoint?")
                 reader = Mock(return_value={"gaps": [gap]})
                 session.catalog.register("identify")(reader)
                 result = session.run(dict(goal="Find the target", steps=[dict(tool="identify")]),
@@ -188,7 +199,7 @@ class AdviceTests(TestCase):
     def test_exhausted_guided_search_goes_to_replanning(self):
         session = ToolSession(self.cell, journal=self.db)
         advisor = Mock(spec=["plan"])
-        advisor.plan.return_value = {"question": "Please mark the target location"}
+        advisor.plan.return_value = human_choice("Please mark the target location")
         reader = Mock(return_value={"gaps": ["target_not_found"], "attempts": [{"purpose": "proposal"}]})
         session.catalog.register("identify")(reader)
         result = session.run(dict(goal="Find the target", steps=[dict(tool="identify")]), advisor=advisor, wait=False)
@@ -199,7 +210,7 @@ class AdviceTests(TestCase):
     def test_image_policy_is_explicit_without_dashboard_or_hardware(self):
         self.cell.config["platform"] = "piper"  # still uses the synthetic backend
         for allow in (False, True):
-            model = Mock(return_value={"steps": [{"tool": "measure"}]})
+            model = Mock(return_value={"probes": [], "steps": [{"tool": "measure"}]})
             session = ToolSession(self.cell, journal=self.db)
             task = dict(goal="Inspect", verification={"id": "measured"}, steps=[
                 {"tool": "capture"}, {"tool": "inspect_image", "args": {"image": "$capture"}},

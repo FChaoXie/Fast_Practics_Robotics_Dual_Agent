@@ -8,10 +8,12 @@ from time import monotonic
 from harness.runtime.observations import current, references, reference_paths, frames_for
 from harness.registry.tool_contracts import variant
 from harness.registry.catalog import substitute
-from .projection import project, BOUNDS, TOTAL, RISKS
-from .ranking import select
+from harness.analysis.experience.motion import digest
+from .projection import project, method, BOUNDS, TOTAL, MAX_HINTS
+from .conditions import comparable, conditional, scope, solved
+from .ranking import select, singleton
 
-VERSION = 1
+VERSION = 2
 
 
 def _inputs(session, job, name, args, roles=None):
@@ -68,12 +70,12 @@ def _exposure(session, job, step, raw, args):
     return True, ready
 
 
-def _goals(session, job, history, entry, rows, available):
+def _goals(session, job, history, entry, available):
     """Prioritize a known remaining effect. Never infer an action from past jobs."""
     task = job["task"]
     restricted = entry in ("independent", "diagnosis")
     steps = history.get("remaining", [])
-    if entry in ("diagnosis", "repair"):
+    if entry in ("diagnosis", "repair", "resume", "replan") and job.get("failure"):
         failure = job.get("failure", {})
         failed = failure.get("step")
         origin = (failure.get("origin") or {}).get("tool")
@@ -95,24 +97,11 @@ def _goals(session, job, history, entry, rows, available):
     if required:
         for effect in required:
             if effect not in completed:
-                yield effect, None, dict(args=task.get("inputs", {}).get(effect, task.get("args", {})))
+                yield effect, None, dict(args=task.get("inputs", {}).get(effect, task.get("args", {})),
+                                         feature=task.get("feature"), target_id=task.get("target_id"),
+                                         required_features=task.get("required_features"))
+                return
         return
-    # Unstructured goals can support a single common initial read or an independent
-    # observation. Other replans need a specified unfinished operation.
-    if entry not in ("initial", "independent", "diagnosis"):
-        return
-    votes = Counter()
-    seen = set()
-    for row in rows:
-        key = row["job_id"], row["effect"]
-        if (key not in seen and not row["nested"] and row.get("writes") is False
-                and row.get("observation") is True and row["outcome"] != "unknown"
-                and row["canonical"] in available):
-            votes[row["effect"]] += 1
-            seen.add(key)
-    for effect, count in votes.most_common(3):
-        if count >= 3 and effect not in completed:
-            yield effect, None, dict(args=task.get("inputs", {}).get(effect, task.get("args", {})))
 
 
 def _eligible(session, job, step, providers, available, rows, reasons, deadline, *, independent=False):
@@ -142,6 +131,7 @@ def _eligible(session, job, step, providers, available, rows, reasons, deadline,
         target = args.get("target")
         instance = job.get("visual_instances", {}).get(target.get("instance_id")) if isinstance(target, dict) else None
         live_instance = (instance and instance.get("calibration") == session.cell.revision
+                         and instance.get("target_id") in (None, step.get("target_id"))
                          and target == dict(instance_id=target["instance_id"], target=instance["target"]))
         signature = session.catalog.input_signatures.get(canonical)
         wrapper = session.catalog.input_signatures.get(name)
@@ -167,8 +157,10 @@ def _eligible(session, job, step, providers, available, rows, reasons, deadline,
             reasons["invalid_input"] += 1
             continue
         params = signature.parameters
+        needs_frame = "frame" in params and (params["frame"].default is Parameter.empty
+                                             or args.get("frame") is not None)
         if (any(p.default is Parameter.empty and p.kind not in (Parameter.VAR_KEYWORD, Parameter.VAR_POSITIONAL)
-                and args.get(k) is None for k, p in params.items()) or "frame" in params and not frame):
+                and args.get(k) is None for k, p in params.items()) or needs_frame and not frame):
             reasons["missing_input"] += 1
             continue
         if (conflict(session.catalog, job, name, args=args, target_id=step.get("target_id"),
@@ -185,6 +177,9 @@ def _eligible(session, job, step, providers, available, rows, reasons, deadline,
                     or row.get("output") != spec["output"] or row.get("side_effects") is None
                     or set(row["side_effects"]) != set(session.catalog.specs[name].side_effects)):
                 reasons["contract"] += 1
+                continue
+            if not comparable(job, step, row, args):
+                reasons["scope"] += 1
                 continue
             mode = row["variant"]
             if (mode != variant(canonical, args) or mode == "box_xyxy" and (not box or "box_xyxy" not in params)
@@ -205,87 +200,135 @@ def _eligible(session, job, step, providers, available, rows, reasons, deadline,
 def _retrieve(session, job, history, entry, available, limit, start):
     from harness.analysis import experience
     family = experience.classify(job["task"])["family"]
-    path = experience.default_path(session.log)
     reasons = Counter()
     result = dict(family=family, rank=[], filters=reasons, advice={}, tokens=0)
-    if not family or not path or not path.is_file():
+    if (job.get("signal") or job.get("operator_scope", {}).get("mode") == "once"
+            or session.log.outstanding(job["cell"]) or session.log.motion_lock(job["cell"])):
+        reasons["control_hold"] += 1
+        return result
+    goal = next(_goals(session, job, history, entry, available), None)
+    if not goal:
+        reasons["no_objective"] += 1
+        return result
+    effect, equivalent, step = goal
+    feature, required = scope(job, step)
+    if not feature and effect not in job["task"].get("required_effects", []):
+        reasons["no_feature"] += 1
+        return result
+    if solved(session, job, step):
+        reasons["already_satisfied"] += 1
+        return result
+    if (job.get("holding_decisions") or job.get("holding_report")) and equivalent in (
+            "check_holding", "probe_lift", "probe_grasp", "verify_grasp", "grasp_object"):
+        reasons["holding_decision"] += 1
+        return result
+    path = experience.default_path(session.log)
+    found = {}
+    if family and path and path.is_file():
+        found = experience.lookup(path, family, session.cell.inventory.platform, effect=effect,
+                                  exclude_job=job["id"], timeout_ms=90)
+        if "cases" not in found:
+            reasons["index_unavailable"] += 1
+            return result
+    else:
         reasons["unclassified" if not family else "empty"] += 1
-        return result
-    from harness.operator.directives import conflict
-    if conflict(session.catalog, job, "", candidate=True):
-        reasons["operator"] += 1
-        return result
-    first = next(_goals(session, job, history, entry, [], available), None)
-    effect = first[0] if first and first[1] else None
-    found = experience.lookup(path, family, session.cell.inventory.platform, effect=effect,
-                              exclude_job=job["id"], timeout_ms=90)
-    rows = found["decisions"]
-    failure = job.get("failure", {})
-    error = experience.normalize_error(failure["error"]) if failure.get("error") else None
-    risk = next((e["error"] for e in found["errors"] if e["error"] == error and error in RISKS), None)
+    failure = job.get("failure") or {}
     failed = (failure.get("origin") or {}).get("tool") or (failure.get("step") or {}).get("tool")
     failed = session.catalog.specs.get(job.get("tool_aliases", {}).get(failed, failed))
-    if entry == "independent" or job.get("holding_decisions") or job.get("holding_report"):
-        risk = None
-    for effect, equivalent, step in _goals(session, job, history, entry, rows, available):
-        if monotonic() - start >= .1:
-            raise TimeoutError
-        providers = session.catalog.effect_providers(
-            session.cell.inventory, effect=None if equivalent else effect,
-            equivalent_to=equivalent, backend=session.cell.backend)
+    error = (experience.normalize_error(failure.get("error"))
+             if failed and failed.effect == effect and failure.get("error") else None)
+    target = step.get("args", {}).get("target")
+    if isinstance(target, str) and target.startswith("$"):
+        target = (_inputs(session, job, equivalent, {"target": target}, step.get("roles")) or {}).get("target")
+    instance = target.get("instance_id") if isinstance(target, dict) else step.get("instance_id")
+    result.update(target_id=step.get("target_id"), feature=feature,
+                  scope_key=digest([job["id"], job.get("phase"), effect, step.get("target_id"), instance,
+                                    feature, sorted(required), error, job.get("criteria_version"),
+                                    (job.get("phase_contract") or {}).get("criteria_version")]))
+    special = conditional(session, job, history, step, error, found.get("cases", ()), available,
+                          reasons, limit, _inputs)
+    if special:
+        (advice, cost), mode, channel, camera = special
+        if session.experience_mode != "risks" or "risk" in advice:
+            if not cost:
+                reasons["budget"] += 1
+            return dict(result, advice=advice, tokens=cost, variant=mode, channel=channel, camera_key=camera)
+    if session.experience_mode == "risks":
+        reasons["risk_only"] += 1
+        return result
+    providers = session.catalog.effect_providers(
+        session.cell.inventory, effect=None if equivalent else effect,
+        equivalent_to=equivalent, backend=session.cell.backend)
+    if providers["unbound"]:
         reasons["unbound"] += len(providers["unbound"])
-        matches = providers["matches"]
-        if not matches:
-            continue
-        source = session.resolve(equivalent) if equivalent else matches[0]
-        stage = source["recovery_stage"]
-        matches = [p for p in matches if p["output"] == source["output"] and
-                   p["recovery_stage"] == stage and p["side_effects"] == source["side_effects"]]
-        compatible, allowed, box = _eligible(session, job, step, matches, available, rows, reasons,
-                                             start + .1, independent=entry in ("diagnosis", "independent"))
-        # An independent destination read is a first choice, even during grasp recovery.
-        recovery_error = error if failed and failed.effect == source["effect"] and entry != "independent" else None
-        ranked = select(compatible, allowed=allowed, stage=stage, effect=source["effect"],
-                        has_box=box, error=recovery_error)
-        if session.experience_mode == "risks":
-            ranked = []
-        warning = risk if recovery_error and not reasons["operator"] and any(
-            p["name"] in available and p["retry_safe"] and not p["writes"] for p in matches) else None
-        advice, cost = project(ranked, stage=stage, limit=limit, risk=warning)
-        if advice:
-            result.update(advice=advice, tokens=cost, rank=ranked)
-            break
+    matches = providers["matches"]
+    if not matches:
+        reasons["no_provider"] += 1
+        return result
+    source = session.resolve(equivalent) if equivalent else matches[0]
+    stage = source["recovery_stage"]
+    matches = [p for p in matches if p["output"] == source["output"] and
+               p["recovery_stage"] == stage and p["side_effects"] == source["side_effects"]]
+    compatible, allowed, box = _eligible(session, job, step, matches, available,
+                                         found.get("decisions", ()), reasons, start + .1,
+                                         independent=entry == "diagnosis")
+    if error:
+        tried = {r.get("tool") for r in failure.get("attempted_reads", ())}
+        tried.add(failed.canonical or failed.name)
+        compatible = [r for r in compatible if r["canonical"] not in tried]
+    options = dict(allowed=allowed, stage=stage, effect=effect, has_box=box, error=error)
+    ranked = select(compatible, **options)
+    if ranked:
+        advice, cost = project(ranked, stage=stage, limit=limit)
+        result.update(advice=advice, tokens=cost, rank=ranked, variant=ranked[0]["mode"], channel="ranking")
+    elif feature and step.get("target_id") and (choice := singleton(compatible, **options)):
+        tool, mode, n = choice
+        advice, cost = method(tool, mode, feature, n, "passed", limit)
+        result.update(advice=advice, tokens=cost, variant=mode, channel="verified")
     if not result["tokens"]:
         reasons["no_applicable_evidence"] += 1
     return result
 
 
 def attach(session, job, history, entry, specs):
-    """Reserve once, before checkpointing the charged request. Failure leaves history intact."""
+    """The caller checkpoints the reservation with the request before dispatch."""
     mode = session.experience_mode
-    if mode == "off" or entry not in BOUNDS or not BOUNDS[entry] or "task_experience" in history:
+    if mode == "off" or entry not in BOUNDS or entry in ("review", "image_batch") or "task_experience" in history:
         return
     start = monotonic()
+    prior = job.get("experience_decisions", [])
     try:
         budget = min(BOUNDS[entry], TOTAL - job.get("experience_tokens", 0))
-        if budget <= 0:
-            return
-        record = _retrieve(session, job, history, entry, {s["name"] for s in specs}, budget, start)
+        if budget <= 0 or len(prior) >= MAX_HINTS:
+            record = dict(advice={}, tokens=0, filters={"budget": 1})
+        else:
+            record = _retrieve(session, job, history, entry, {s["name"] for s in specs}, budget, start)
         if monotonic() - start >= .1:
             raise TimeoutError
     except Exception as exc:
         record = dict(advice={}, tokens=0, filters={type(exc).__name__: 1})
-    tokens = record.pop("tokens")
+    size = record.pop("tokens")
+    key = digest([record.get("scope_key"), record.get("channel"), record["advice"]])
+    block = None
+    if not size:
+        block = next(iter(record["filters"]), "no_applicable_evidence")
+    elif key in prior:
+        block = "duplicate"
+    elif mode == "shadow":
+        block = "shadow"
+    reserved = 0 if block else size
     record.update(entry=entry, request=job.get("requests", 0), mode=mode, version=VERSION,
-                  elapsed_ms=round(1000*(monotonic()-start), 3), estimated_tokens=tokens,
-                  tokens=0 if mode == "shadow" else tokens)
+                  elapsed_ms=round(1000*(monotonic()-start), 3), estimated_bytes=size,
+                  reserved_bytes=reserved, tokens=reserved, blocked_by=block,
+                  decision=key, delivery="reserved" if reserved else "not_attached")
     try:
         session.log.event(job["id"], "recommendation", **record)
     except Exception:
         return
-    if record["tokens"]:
+    if reserved:
         history["task_experience"] = record["advice"]
-        job["experience_tokens"] = job.get("experience_tokens", 0) + tokens
+        job["experience_decisions"] = [*prior, key]
+        job["experience_tokens"] = job.get("experience_tokens", 0) + reserved
     return record
 
 
@@ -303,13 +346,24 @@ def record_choice(session, job, record, plan, advisor, start):
                 canonical = spec.canonical or spec.name
                 args = step.get("args", {})
                 resolved = _inputs(session, job, canonical, args, step.get("roles"))
+                if resolved is None and canonical == "find_object":
+                    # A new frame produced by an earlier step is not live yet.
+                    # Identify the planned method without granting input validity.
+                    resolved = _inputs(session, job, canonical,
+                                       {k: v for k, v in args.items() if k != "frame"}, step.get("roles"))
                 mode = variant(canonical, resolved) if resolved is not None else None
-                selected.append(dict(tool=canonical, mode=mode))
+                camera = (resolved or args).get("camera")
+                selected.append(dict(tool=canonical, mode=mode, target_id=step.get("target_id"),
+                                     feature=step.get("feature"), camera=digest(camera)))
         hint = record["advice"]
         planned = None
         if record["tokens"] and hint.get("tool"):
             tool = session.catalog.specs[hint["tool"]]
-            planned = dict(tool=tool.canonical or tool.name, mode=hint.get("mode", "default")) in selected
+            planned = any(item["tool"] == (tool.canonical or tool.name)
+                          and item["mode"] == record.get("variant", "default")
+                          and record.get("target_id") in (None, item["target_id"])
+                          and record.get("feature") in (None, item["feature"])
+                          and record.get("camera_key") in (None, item["camera"]) for item in selected)
         usage = getattr(getattr(advisor, "model", None), "usage", None)
         session.log.event(job["id"], "recommendation_result", request=record["request"], selected=selected,
                           adopted=planned, usage=usage if isinstance(usage, dict) else None,

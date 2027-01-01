@@ -73,7 +73,8 @@ class OperatorLimits(unittest.TestCase):
         charge_request(job, "repair")
         self.assertEqual(job["repair_credit"], 1)
         self.save(job, max_model_requests=2)
-        self.assertEqual((job["repair_credit"], reasoning(job)["rounds_limit"]), (1, 2))
+        self.assertEqual((job["repair_credit"], reasoning(job)["requests_limit"]), (1, 2))
+        self.assertIsNone(reasoning(job)["rounds_limit"])
         charge_request(job, "repair")
         with self.assertRaises(BudgetSpent):
             charge_request(job, "repair")
@@ -149,23 +150,23 @@ class OperatorLimitJournal(unittest.TestCase):
         self.assertEqual(job["recovery_incidents"]["latest"]["used"]["model"], 0)
         self.assertEqual(repair_caps(job, "vision")["total"], 5)
 
-    def test_human_hold_then_tool_cap_edit_requires_two_separate_confirmations(self):
+    def test_absolute_settings_still_require_explicit_confirmation_without_charging_human(self):
         result = self.session.run(dict(goal="Observe", steps=[dict(tool="measure")],
                                        verification={"id": "measured"}, budget=dict(human=0, calls=0)),
                                   advisor=None, wait=False)
         self.assertEqual(result.status, "WAITING_INPUT")
         original = self.log.load(result.job_id)
-        self.assertTrue(original["human_budget_blocked"])
+        self.assertTrue(original["budget_wait"])
         prompt = self.reply(result, "scope=task max_human_requests=2")
         self.assertEqual(self.log.load(result.job_id)["limits"], original["limits"])
         restored = self.reply(prompt, "confirm settings")
-        self.assertEqual(restored.reason, original["deferred_question"])
+        self.assertIn("Settings saved", restored.reason)
         task = self.log.load(result.job_id)
-        self.assertEqual((task["human"], task["limits"]["human"], task["limits"]["calls"]), (1, 2, 0))
+        self.assertEqual((task.get("human", 0), task["limits"]["human"], task["limits"]["calls"]), (0, 2, 0))
         pending = self.reply(restored, "max_tool_calls=10")
         saved = self.reply(pending, "confirm settings")
         task = self.log.load(result.job_id)
-        self.assertEqual((task["human"], task["limits"]["calls"], task.get("calls", 0)), (1, 10, 0))
+        self.assertEqual((task.get("human", 0), task["limits"]["calls"], task.get("calls", 0)), (0, 10, 0))
         self.assertEqual(saved.status, "WAITING_INPUT")
         done = self.reply(saved, "/retry")
         self.assertEqual(done.status, "SUCCEEDED", done.reason)
@@ -173,7 +174,7 @@ class OperatorLimitJournal(unittest.TestCase):
 
     def test_pause_while_held_preserves_human_budget_proposal_and_original_question(self):
         result = self.session.run(dict(goal="Observe", steps=[dict(tool="measure")],
-                                       budget=dict(human=0, calls=0)), advisor=None, wait=False)
+                                       budget=dict(human=0, calls=20)), advisor=None, wait=False)
         original = self.log.load(result.job_id)
         proposal = self.reply(result, "max_human_requests=1")
         with patch("harness.supervision.Supervisor._input", return_value="/pause"):

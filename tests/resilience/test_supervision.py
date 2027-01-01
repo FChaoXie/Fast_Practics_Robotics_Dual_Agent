@@ -1,4 +1,5 @@
 """Local faults, model revision, durable prompts and acknowledgements, without network or hardware."""
+from tests.replies import human_choice
 import json
 from pathlib import Path
 import subprocess
@@ -44,7 +45,7 @@ class Supervision(unittest.TestCase):
 
     def test_local_then_advisor_then_success(self):
         advisor = Mock(spec=["plan"])
-        advisor.plan.return_value = dict(steps=[{"tool":"measure","as":"reading","args":{"camera":"left_wrist"}}])
+        advisor.plan.return_value = dict(probes=[], steps=[{"tool":"measure","as":"reading","args":{"camera":"left_wrist"}}])
         self.bench.bad_frames = 2
         result = self.s.run(measurement(), advisor=advisor, wait=False)
         self.assertEqual(result.status, "SUCCEEDED")
@@ -70,7 +71,7 @@ class Supervision(unittest.TestCase):
     def test_advice_resolves_planner_question(self):
         self.bench.bad_frames = 2
         advisor = Mock(spec=["plan"])
-        advisor.plan.side_effect = [{"question":"Which camera?"}, {"steps":measurement()["steps"]}]
+        advisor.plan.side_effect = [human_choice("Which camera?"), {"probes": [], "steps":measurement()["steps"]}]
         self.s.on_pause = lambda r: self.db.advise(r.job_id,r.version,r.question_id,"fixed")
         result = self.s.run(measurement(), advisor=advisor)
         self.assertEqual(result.status,"SUCCEEDED")
@@ -80,7 +81,9 @@ class Supervision(unittest.TestCase):
         task = width_task()
         task.verification["target"] = .025
         advisor = Mock(spec=["plan"])
-        advisor.plan.return_value = {"steps":jaw_steps("left",.025)}
+        revised = jaw_steps("left", .025)
+        revised[0]["step_id"] = "set_width"
+        advisor.plan.return_value = {"probes": [{"step_ref": "set_width"}], "steps": revised}
         result = self.s.run(task, advisor=advisor, wait=False)
         self.assertEqual(result.status, "SUCCEEDED")
         self.assertEqual(self.stages(result), ["local_refresh","model_revision"])
@@ -89,7 +92,7 @@ class Supervision(unittest.TestCase):
         task = dict(goal="Grasp", verification={"id":"grasp"}, steps=[
             {"tool":"grasp_object","args":{"width_m":.017,"arm":"left"}}])
         advisor = Mock(spec=["plan"])
-        advisor.plan.return_value = {"steps":task["steps"]}
+        advisor.plan.return_value = {"probes": [], "steps":task["steps"]}
         result = self.s.run(task, advisor=advisor, wait=False)
         self.assertEqual(result.status,"WAITING_INPUT")
         self.assertEqual(len(self.bench.writes),1)
@@ -125,7 +128,7 @@ class Supervision(unittest.TestCase):
                                        {"tool":"replan"}],verification={"id":"measured"})
         with patch("harness.planning.urlopen") as send:
             send.return_value.__enter__.return_value.read.return_value = json.dumps({
-                "choices":[{"message":{"content":json.dumps({"steps":measurement()["steps"]})}}]
+                "choices":[{"message":{"content":json.dumps({"probes": [], "steps":measurement()["steps"]})}}]
             }).encode()
             result = self.s.run(task, advisor=ModelPlanner(JsonModel(api_key="test")),wait=False)
         self.assertEqual(result.status,"SUCCEEDED",result.reason)
@@ -173,7 +176,7 @@ class Supervision(unittest.TestCase):
     def test_unchanged_replan_turn_reaches_human(self):
         steps = [{"tool":"measure"}, {"tool":"replan"}]
         advisor = Mock(spec=["plan"])
-        advisor.plan.return_value = {"steps":steps}
+        advisor.plan.return_value = {"probes": [], "steps":steps}
         result = self.s.run({"goal":"Inspect the image", "steps":steps}, advisor=advisor, wait=False)
         self.assertEqual(result.status,"WAITING_INPUT")
         self.assertIn("new steps",result.reason)

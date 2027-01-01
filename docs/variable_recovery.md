@@ -1,5 +1,26 @@
 # FPMA 变量更新、恢复与离线验证
 
+## Execution epochs and live values
+
+A new job starts with an empty fact store. A dashboard reattachment preserves the existing
+question. An executor that actually resumes an existing job claims a new `run_epoch` once.
+The journal compares the job ID, execution epoch and `checkpoint_version` on save and dispatch.
+A late callback cannot overwrite a newer snapshot. Receipts stay attached to their action IDs.
+
+- Prefer symbolic references to measurements, including inside nested arguments and `when_true`.
+  On refresh the old branch becomes unavailable first. Pure descendants can be recomputed.
+  Missing measurements remain unavailable until acquisition succeeds.
+- Identify equivalent outputs with `target_id`, `feature` and, when tools differ, a common
+  `semantic_id`. Use distinct `sample_id` values for independent exposures in a multi-view estimate.
+  A different instance or reference frame requires an explicit new association.
+- If a plan copies measured numbers, include the exact source references in `depends_on`.
+  The copy is pinned to those versions. Regenerate it after a dependency changes. An unbound
+  legacy model pose needs a new plan on restart. Pixel coordinates belong to one exposure.
+- Inspect `history.fact_versions`, `history.unavailable_facts` and the action intent's
+  `input_versions` to trace the command. The history area keeps the most recent archived value
+  per name for review. It supplies no live evidence. Existing holding decisions, operator
+  restrictions, action receipts and spent quotas survive restarts.
+
 ## 从一次内存条定位失败看恢复的边界
 
 历史任务 `6f8fb6456504498d9b75bfef48baf609` 中，左腕第一次选择的槽位位于候选列表索引 1。后腕分割失败后，旧执行器刷新了左腕的输入，新分割只剩索引 0。后续步骤仍读取 `$slot4_left_seg.masks.1`，导致越界。即使手动改成 0，也无法保证以后索引 0 一直代表同一物体。

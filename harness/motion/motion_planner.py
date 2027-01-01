@@ -142,6 +142,7 @@ def _check_path(cell, arm, path, trajectory, peer_q_rad, guard):
 def _walk(cell, arm, start, goal, q, samples, step_limit, alternate_seeds, timing, peer_q_rad, guard):
     """Track the Cartesian line with seeded IK, retaining the first failing sample."""
     path = [q.tolist()]
+    seed_attempts = 0
     max_pos = max_rot = 0.
     # PiPER normally receives a flange target. Interpolate the commanded frame
     # for the dual-arm prediction, converting samples back to TCP for robot_ik.
@@ -158,7 +159,7 @@ def _walk(cell, arm, start, goal, q, samples, step_limit, alternate_seeds, timin
         # Retain every original timing knot even for sparse two-point requests.
         stride = int(np.ceil(max(6, distance / .025, angle / np.deg2rad(10)) / (samples-1)))
         if (samples-1)*stride + 1 > cell.inter_arm.budget:
-            return dict(gaps=["inter_arm_sample_budget"])
+            return dict(gaps=["inter_arm_sample_budget"], seed_attempts=0)
     poses = geometry.preview_motion(start, goal, (samples-1)*stride + 1)
     for index, pose in enumerate(poses[1:], 1):
         if guard is not None or peer_q_rad is not None:
@@ -166,7 +167,8 @@ def _walk(cell, arm, start, goal, q, samples, step_limit, alternate_seeds, timin
         # First try to stay on the preceding elbow branch. An alternative branch is
         # useful only if that solution is missing or exceeds an explicit step bound.
         solutions = []
-        for seed in (path[-1], *alternate_seeds):
+        for attempt, seed in enumerate((path[-1], *alternate_seeds), 1):
+            seed_attempts += 1
             fit = kinematics.robot_ik(cell, arm, pose, seed)
             if fit["gaps"]:
                 continue
@@ -177,11 +179,13 @@ def _walk(cell, arm, start, goal, q, samples, step_limit, alternate_seeds, timin
                 break
         if not solutions:
             return dict(gaps=["ik_solution_not_found"], failed_sample=index,
+                        seed_attempts=seed_attempts, failed_sample_seed_attempts=attempt,
                         position_error_m=fit["position_error_m"], rotation_error_rad=fit["rotation_error_rad"])
         fit = solutions[-1][1]
         if step_limit is not None and not np.all(np.abs(np.subtract(fit["q_rad"], path[-1])) <= step_limit):
             fit = min(solutions, key=lambda pair: pair[0])[1]
             return dict(gaps=["joint_step_exceeded"], failed_sample=index,
+                        seed_attempts=seed_attempts, failed_sample_seed_attempts=attempt,
                         max_step_rad=float(np.max(np.abs(np.subtract(fit["q_rad"], path[-1])))))
         path.append(fit["q_rad"])
         max_pos = max(max_pos, fit["position_error_m"])
@@ -193,7 +197,7 @@ def _walk(cell, arm, start, goal, q, samples, step_limit, alternate_seeds, timin
         if dense["gaps"]:
             trajectory["gaps"] = list(dict.fromkeys(trajectory["gaps"] + dense["gaps"]))
     return dict(_check_path(cell, arm, path, trajectory, peer_q_rad, guard),
-                q_rad=path[-1], trajectory=trajectory,
+                q_rad=path[-1], trajectory=trajectory, seed_attempts=seed_attempts,
                 max_position_error_m=max_pos, max_rotation_error_rad=max_rot)
 
 
@@ -205,6 +209,8 @@ def plan_nearby(cell, arm, T_base_tcp, seed_rad, *, translation_tolerance_m=None
 
     Offsets use base XYZ and base rotation vectors. Return the first feasible path.
     No tolerance means no displacement. All joint inputs use corrected radians.
+    distinct_targets counts Cartesian endpoints, seed_attempts counts IK
+    solver calls over the sampled lines, including alternate initializers.
     """
     samples = _count(samples, 2, "samples")
     budget = _count(max_candidates, 1, "max_candidates")
@@ -215,7 +221,8 @@ def plan_nearby(cell, arm, T_base_tcp, seed_rad, *, translation_tolerance_m=None
     arm = info["arm"]
     check = check_joint_limits(cell, arm, q)
     result = dict(arm=arm, reachable=None, T_base_tcp=None, q_rad=None, trajectory=None,
-                  candidates=[], gaps=check["gaps"], collision_checked=False)
+                  candidates=[], gaps=check["gaps"], collision_checked=False,
+                  distinct_targets=0, seed_attempts=0)
     if result["gaps"]:
         return result
     start = kinematics.robot_fk(cell, arm, q)["T_base_tcp"]
@@ -223,6 +230,7 @@ def plan_nearby(cell, arm, T_base_tcp, seed_rad, *, translation_tolerance_m=None
                   max_acceleration_rad_s2=max_acceleration_rad_s2)
     alternates = [kinematics._joints(seed) for seed in seeds_rad]
     alternates.append((lo+hi)/2)
+    targets = set()
     for index, delta in enumerate(_offsets(translation_tolerance_m, rotation_tolerance_rad)):
         if index >= budget:
             result["search_truncated"] = True
@@ -234,6 +242,14 @@ def plan_nearby(cell, arm, T_base_tcp, seed_rad, *, translation_tolerance_m=None
                        peer_q_rad, _guard)
         entry = dict(index=index, delta_m=delta[:3].tolist(), rotvec_rad=delta[3:].tolist(),
                      **{k: v for k, v in report.items() if k not in ("q_rad", "trajectory")})
+        targets.add(tuple(goal.flat))
+        result["distinct_targets"] = len(targets)
+        result["seed_attempts"] += report.pop("seed_attempts", 0)
+        if report["gaps"] and "first_failed_path" not in result:
+            # The short planner history omits the full candidate table.
+            result["first_failed_path"] = {k: entry[k] for k in (
+                "index", "gaps", "failed_sample", "failed_sample_seed_attempts", "seed_attempts",
+                "collision_checked", "delta_m", "rotvec_rad") if k in entry}
         result["candidates"].append(entry)
         if "inter_arm" in report:
             result.update(inter_arm=report["inter_arm"], collision_checked=report["collision_checked"])

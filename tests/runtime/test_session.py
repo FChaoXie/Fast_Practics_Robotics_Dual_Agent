@@ -1,3 +1,4 @@
+from tests.replies import human_choice
 import tempfile
 from pathlib import Path
 import unittest
@@ -39,8 +40,9 @@ class SessionTests(unittest.TestCase):
         bench = FaultBench(*read_cell("sim"))
         s.cell.backend = bench
         bench.bad_frames = 1
-        steps = [jaw_steps("left", .016)[0], dict(tool="measure", args=dict(camera="fixed"))]
-        s.planner = ModelPlanner(lambda system, data: dict(steps=steps, estimated_rounds=2,
+        steps = [dict(jaw_steps("left", .016)[0], step_id="adjust"),
+                 dict(tool="measure", args=dict(camera="fixed"))]
+        s.planner = ModelPlanner(lambda system, data: dict(probes=[dict(step_ref="adjust")], steps=steps, estimated_rounds=2,
                 outline=["Adjust the opening with set_gripper_width and remeasure depth with measure"]))
         result = s.run_task(dict(goal="Observe changes in gripper width", verification={"id": "measured"}))
         self.assertEqual(result.status, "SUCCEEDED", result.reason)
@@ -79,9 +81,9 @@ class SessionTests(unittest.TestCase):
         def model(prompt, data):
             inputs.append(data)
             if not data["history"]["facts"]:
-                return dict(outline=["Read joint angles with get_joints", "Verify the end effector pose with get_end_pose"],
+                return dict(probes=[], outline=["Read joint angles with get_joints", "Verify the end effector pose with get_end_pose"],
                             estimated_rounds=2, steps=[dict(tool="get_joints"), dict(tool="replan")])
-            return dict(steps=[dict(tool="get_end_pose", args={"arm": "$get_joints.arm"})])
+            return dict(probes=[], steps=[dict(tool="get_end_pose", args={"arm": "$get_joints.arm"})])
         s = self.session(planner=ModelPlanner(model))
         result = s.run_task(dict(goal="Inspect the same arm", verification={"id": "present", "value": "$get_end_pose.T_base_tcp"}))
         self.assertEqual(result.status, "SUCCEEDED", result.reason)
@@ -92,8 +94,8 @@ class SessionTests(unittest.TestCase):
     def test_one_shot_advice_reaches_r_and_does_not_verify_by_itself(self):
         def model(prompt, context):
             if not context["history"]["advice"]:
-                return {"question": "Which camera?"}
-            return {"outline":["Use measure to read depth from the selected camera"], "estimated_rounds":2,
+                return human_choice("Which camera?")
+            return {"probes": [], "outline":["Use measure to read depth from the selected camera"], "estimated_rounds":2,
                     "steps": [{"tool":"measure","args":{"camera":context["history"]["advice"]}}]}
         s = self.session(planner=ModelPlanner(model))
         first = s.run_task(dict(goal="Measure", verification={"id": "measured"}))

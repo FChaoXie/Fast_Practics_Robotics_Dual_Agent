@@ -1,7 +1,7 @@
 """Task observation lineage and transient value detection."""
 import numpy as np
 
-from harness.registry.tool_contracts import SINGLE_FRAME_TOOLS
+from harness.registry.tool_contracts import CATEGORY, SINGLE_FRAME_TOOLS
 
 
 class ImagePixels(list):
@@ -113,8 +113,23 @@ def frame_paths(value, *, nodes=None, alias=None):
     return paths
 
 
-def current(job, key):
+def live_input(node):
+    """Also recognize numeric readings and previews written by pre-epoch executors."""
+    if node.get("identity_only"):
+        return False
+    return bool(node.get("observation_derived") or node.get("frames") or node.get("live_input")
+                or CATEGORY.get(node.get("tool")) in ("feedback", "capture", "vision")
+                or node.get("tool") in ("check_motion", "plan_nearby", "preview_motion", "preview_contacts",
+                                        "check_trajectory", "check_inter_arm_collision", "get_transform",
+                                        "preview", "preview_view", "inspect_image"))
+
+
+def current(job, key, *, purpose="live"):
     """Validate every ancestor, including checkpoints that have no dependency ledger yet."""
+    if purpose == "history":
+        return key in job.get("historical_facts", {}) or key in job["facts"]
+    if purpose != "live":
+        raise ValueError("Unknown fact purpose")
     versions = job.get("fact_versions", {})
     nodes = job.get("fact_nodes", {})
     todo, seen = [key], set()
@@ -127,9 +142,11 @@ def current(job, key):
             return False
         node = nodes.get(name)
         if node is None:
-            if name in versions:
+            if name in versions or job.get("run_epoch", 0) > 1:
                 return False
             continue
+        if live_input(node) and node.get("run_epoch") != job.get("run_epoch"):
+            return False
         if node["status"] not in ("valid", "frozen") or node["version"] != versions.get(name):
             return False
         for parent, version in node["deps"].items():

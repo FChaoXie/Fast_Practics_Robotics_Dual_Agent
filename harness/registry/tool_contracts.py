@@ -35,7 +35,7 @@ _MEMBERS = {
     "geometry": (
         "point_cloud cloud crop_cloud merge_clouds filter_cloud cloud_stats cross_section "
         "height_profile fit_line fit_plane fit_circle estimate_obb estimate_alignment "
-        "estimate_clearance measure_assembly measure_end_levels check_ram_edges"
+        "estimate_clearance projected_clearance compare_axial_offsets measure_assembly measure_end_levels check_ram_edges"
     ),
     "planning": (
         "solve_ik solve_fk robot_ik robot_fk placement_pose preview_motion preview_contacts "
@@ -77,7 +77,7 @@ ESTIMATES = {"find_object", "locate", "measure", "measure_region", "measure_colo
              "inspect", "inspect_region", "measure_assembly", "check_ram_edges", "measure_end_levels",
              "fit_line", "fit_plane", "fit_circle", "estimate_obb", "cloud_stats", "depth_stats",
              "triangulate", "to_world", "deproject"}
-COMPUTE = {"preview", "preview_view", "preview_motion", "plan_nearby", "check_motion",
+COMPUTE = {"projected_clearance", "compare_axial_offsets", "preview", "preview_view", "preview_motion", "plan_nearby", "check_motion",
            "evaluate_view", "compare_views", "solve_fk", "solve_ik", "robot_fk", "robot_ik",
            "propose_view", "relative_pose", "check_quality", "verify_view",
            "check_joint_limits", "check_trajectory", "check_inter_arm_collision"}

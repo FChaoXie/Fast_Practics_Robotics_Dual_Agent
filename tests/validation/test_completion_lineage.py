@@ -29,7 +29,8 @@ class CompletionLineageTests(unittest.TestCase):
     def assess(self, task, sequence, *, same_frame=False):
         # An optimistic reviewer cannot manufacture the missing receipts or
         # increase the number of actual exposures by mentioning an alias.
-        steps = [*sequence, {"tool": "capture", "as": "a"},
+        commands = [dict(step, step_id=f"operation-{i}") for i, step in enumerate(sequence)]
+        steps = [*commands, {"tool": "capture", "as": "a"},
                  {"tool": "inspect_image", "as": "first", "args": {"image": "$a"}}]
         if not same_frame:
             steps.append({"tool": "capture", "as": "b"})
@@ -39,8 +40,8 @@ class CompletionLineageTests(unittest.TestCase):
         def reply(prompt, context):
             review = context["history"]["completion"]
             if not review["review_only"]:
-                return dict(steps=steps)
-            return dict(assessment=dict(success=True, checks=[
+                return dict(probes=[dict(step_ref=row["step_id"]) for row in commands], steps=steps)
+            return dict(probes=[], assessment=dict(success=True, checks=[
                 dict(criterion=i, satisfied=True, evidence=["$first", "$last_image"], reason="Visible.")
                 for i in range(len(review["criteria"]))]))
 

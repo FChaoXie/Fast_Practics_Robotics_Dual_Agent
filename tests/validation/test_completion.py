@@ -11,15 +11,20 @@ READ = {"tool": "measure", "as": "reading"}
 OPEN = {"tool": "set_gripper_width", "args": {"width_m": .02}}
 WIDTH = {"tool": "get_gripper_feedback", "as": "feedback"}
 GOAL = "Insert the part into the specified slot and confirm that the latches at both ends are locked."
+MISSING_POSE = dict(kind="evidence", reason="No measured target yet", missing=["target pose"])
 
 
 def initial(*steps, **options):
-    return dict(steps=list(steps), estimated_rounds=3, outline=[
+    commands = {"move_j", "set_gripper_width", "pick_and_place"}
+    planned = [dict(step, step_id=f"motion-{i}") if step["tool"] in commands else step
+               for i, step in enumerate(steps)]
+    probes = [dict(step_ref=step["step_id"]) for step in planned if "step_id" in step]
+    return dict(probes=probes, steps=planned, estimated_rounds=3, outline=[
         "Use measure to locate the part", "Use move_l to reach the specified position", "Use capture_multi to verify the final state"], **options)
 
 
 def verdict(*refs, success=True):
-    return dict(assessment=dict(success=success, checks=[
+    return dict(probes=[], assessment=dict(success=success, checks=[
         dict(criterion=i, satisfied=True, evidence=[ref], reason="The observed reading matches the target.")
         for i, ref in enumerate(refs)]))
 
@@ -36,7 +41,7 @@ class CompletionTests(unittest.TestCase):
         return ToolSession(self.cell, journal=self.db, planner=ModelPlanner(self.model))
 
     def test_original_zero_motion_counterexample_even_with_false_assessment(self):
-        plan = initial(READ, verification={"id": "measured"})
+        plan = initial(READ, verification={"id": "measured"}, blocker=MISSING_POSE)
         r = self.session(plan, verdict("$reading")).run_task(dict(goal=GOAL))
         self.assertEqual(r.status, "REVIEW", r.reason)
         self.assertIn("missing_confirmed_operation", r.reason)
@@ -79,7 +84,8 @@ class CompletionTests(unittest.TestCase):
     def test_criteria_survive_revisions_and_cannot_be_replaced_by_a_single_check(self):
         criteria = ["The gripper is open", "Opening is 20 mm"]
         plan = initial(OPEN, {"tool":"replan"}, completion_criteria=criteria, verification={"id":"model"})
-        correction = dict(steps=[WIDTH], completion_criteria=["A reading is available"])
+        correction = dict(probes=[], steps=[WIDTH], completion_criteria=["A reading is available"],
+                          blocker=dict(kind="evidence", reason="Awaiting feedback", missing=["opening"]))
         r = self.session(plan, correction, verdict("$feedback", "$feedback")).run_task(dict(goal="Open the gripper to 20 mm"))
         self.assertEqual(r.status, "REVIEW", r.reason)
         self.assertIn("incomplete_goal_coverage", r.reason)
@@ -103,7 +109,7 @@ class CompletionTests(unittest.TestCase):
                 self.assertIn("invalid_or_stale_evidence", r.reason)
 
     def test_disallow_forged_and_unguarded_assessments_and_dispatch(self):
-        for reply in ({"assessment": "Success"}, {"assessment":{"success":True}}, verdict("$reading", success=False),
+        for reply in ({"probes": [], "assessment": "Success"}, {"probes": [], "assessment":{"success":True}}, verdict("$reading", success=False),
                       dict(verdict("$reading"), steps=[OPEN]), verdict("$reading", "$reading")):
             with self.subTest(reply=reply):
                 r = self.session(initial(READ), reply).run_task(dict(goal="Check the state of the part"))
@@ -159,7 +165,7 @@ class CompletionTests(unittest.TestCase):
             dict(goal="Measure the height of the inserted part"))
         self.assertEqual(r.status, "SUCCEEDED", r.reason)
         self.assertFalse(r.actions)
-        r = self.session(initial(READ), verdict("$reading.median_m")).run_task(
+        r = self.session(initial(READ, blocker=MISSING_POSE), verdict("$reading.median_m")).run_task(
             dict(goal="Check that the slot is clear, then place the target at the slot opening."))
         self.assertIn("missing_confirmed_operation", r.reason)
 
@@ -233,7 +239,7 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual(r.status,"SUCCEEDED",r.reason)
 
     def test_missing_usable_evidence_skips_futile_review(self):
-        s = self.session(initial({"tool":"capture"}), dict(steps=[READ]), verdict("$reading"))
+        s = self.session(initial({"tool":"capture"}), dict(probes=[], steps=[READ]), verdict("$reading"))
         r = s.run(dict(goal="Determine the state of the part",budget={"requests":3}),wait=False)
         self.assertEqual(r.status,"SUCCEEDED",r.reason)
         self.assertEqual([c.args[1]["history"]["completion"]["review_only"]
@@ -250,17 +256,17 @@ class PaceTests(unittest.TestCase):
     def test_all_percentage_boundaries_independent_of_strict_window(self):
         for remaining, stage in ((100,"plan"),(80,"plan"),(79,"reuse"),(50,"reuse"),(49,"act"),
                                  (30,"act"),(29,"unblock"),(11,"unblock"),(10,"unblock"),
-                                 (9,"finish"), (1,"finish")):
-            info = reasoning({"requests":101-remaining,"task":{"budget":{"requests":100}}})
+                                 (9,"finish"), (1,"finish"), (0,"finish")):
+            info = reasoning({"requests":100-remaining,"task":{"budget":{"requests":100}}})
             self.assertEqual(info["pace"],stage)
             self.assertEqual(info["remaining_percent"],remaining)
-            self.assertEqual(info["severity"],"strict" if remaining<=10 else "normal")
+            self.assertEqual(info["severity"],"strict" if remaining<10 else "normal")
             self.assertIn(f"{remaining}%",info["round_instruction"])
 
     def test_unlimited_and_zero_limits(self):
         job = {"requests":1, "task":{"budget":{"requests":None}}}
         self.assertIsNone(reasoning(job)["remaining_percent"])
         job.update(requests=8,expected_rounds=10)
-        self.assertEqual(reasoning(job)["remaining_percent"],30)
+        self.assertEqual(reasoning(job)["remaining_percent"],20)
         job.update(limits={"requests":0})
         self.assertEqual(reasoning(job)["remaining_percent"],0)

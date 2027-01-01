@@ -1,10 +1,12 @@
 """Goal-level evidence shared by E's local checks and R's read-only assessment."""
 from __future__ import annotations
 
+from copy import deepcopy
 import re
 
 from harness.registry.catalog import substitute
-from harness.validation.verification import LOCAL_RULES, gaps_of, verify
+from harness.validation import process
+from harness.validation.verification import LOCAL_RULES, gaps_of, measured_hold, verify
 from harness.runtime.observations import current, references
 from harness.registry.tool_contracts import DERIVED
 
@@ -18,7 +20,74 @@ def set_criteria(job, items):
     if not isinstance(items, list) or not all(isinstance(x, str) and x.strip() for x in items):
         raise ValueError("completion_criteria must be an array of nonempty strings.")
     job["completion_criteria"] = list(dict.fromkeys(x.strip() for x in items))
-    job["pending_criteria"] = criteria(job)
+    _statuses(job)
+
+
+def _statuses(job):
+    # Indexing always starts at the original goal. Appending mandatory checks
+    # cannot invalidate prior indices, but replacing text must lose its verdict.
+    previous = job.get("criterion_status", [])
+    rows = []
+    for index, goal in enumerate(criteria(job)):
+        kind = process.category(job, index, goal)
+        if index < len(previous) and previous[index].get("text") == goal and previous[index].get("type") == kind:
+            row = dict(previous[index])
+        else:
+            row = dict(criterion=index, text=goal, status="pending", evidence=[])
+        row["type"] = kind
+        row["requires"] = process.REQUIRES[row["type"]]
+        rows.append(row)
+    job["criterion_status"] = rows
+    _publish_pending(job)
+    return rows
+
+
+def _publish_pending(job):
+    job["pending_criteria"] = [r["text"] for r in job["criterion_status"] if r["status"] != "verified"]
+
+
+def _refresh(job, epoch, revision):
+    rows = _statuses(job)
+    for row in rows:
+        if row["status"] != "verified":
+            continue
+        for ref in row["evidence"]:
+            if ref.startswith("@") and not process.matches(
+                    job, row["text"], row["type"], job.get("process_witnesses", {}).get(ref, {})):
+                row.update(status="stale", gap="process_mismatch:" + ref)
+                break
+        for key, version in row.get("versions", {}).items():
+            source = job.get("observation_sources", {}).get(key)
+            if (not source or source.get("version") != version or source.get("after_action") != epoch
+                    or source.get("calibration") != revision or not current(job, key)
+                    or job.get("fact_nodes", {}).get(key, {}).get("stale_input")):
+                row.update(status="stale", gap="source_changed:" + key)
+                break
+    if any(row["status"] != "verified" for row in rows[1:]) and rows[0]["status"] == "verified":
+        rows[0].update(status="pending", gap="incomplete_goal_coverage")
+    _publish_pending(job)
+    return rows
+
+
+def progress_context(session, job, actions):
+    """Review-only witnesses are never available to tool substitution or current state checks."""
+    witnesses = process.collect(session, job, actions)
+    rows = _refresh(job, session.log.latest_action(job["cell"]), session.cell.revision)
+    return dict(process=witnesses, status=[{k: deepcopy(v) for k, v in row.items()
+                                          if k not in ("text", "versions")} for row in rows])
+
+
+def local_result(job, rule, gaps):
+    """Record the original goal's local verdict, never certify uncited subgoals."""
+    goal = _statuses(job)[0]
+    goal.update(status="pending" if gaps else "verified",
+                evidence=["$" + key for key in sorted(set(references(rule)))], versions={})
+    goal["verifier"] = (rule or {}).get("id")
+    if gaps:
+        goal["gap"] = str(gaps[0])[:250]
+    else:
+        goal.pop("gap", None)
+    _publish_pending(job)
 
 
 def local_checks(rule, verifiers, facts, last, evidence):
@@ -210,7 +279,7 @@ def freshness_gaps(session, job, rule):
 
 
 def needs_review(job, rule, missing, available):
-    if (not rule or missing or job["task"].get("completion_criteria")
+    if (not rule or missing or job.get("completion_criteria") or job["task"].get("completion_criteria")
             or job["task"].get("constraints", {}).get("min_final_images")):
         return True
     if intent(job) == "assembly":
@@ -221,8 +290,6 @@ def needs_review(job, rule, missing, available):
             return True
     if rule != job.get("generated_rule"):
         return False
-    if job.get("completion_criteria"):
-        return True
     goal = job["task"]["goal"].strip()
     # A successful capture proves acquisition only. Keep raw frames out of
     # the evidence sent for visual judgements, even when upload is permitted.
@@ -323,7 +390,8 @@ def record(session, job, key, step, tool, value):
         if not proof:
             kind = None
         else:
-            metadata["outcome"] = next((flag for flag in ("placed", "aligned", "held") if proof.get(flag) is True), None)
+            metadata["outcome"] = next((flag for flag in ("placed", "aligned", "held")
+                                        if proof.get(flag) is True and (flag != "held" or measured_hold(proof))), None)
             if not metadata["outcome"]:
                 metadata["supplemental"] = True
     elif kind == "recipe":
@@ -341,10 +409,11 @@ def record(session, job, key, step, tool, value):
     ledger.pop(key, None)
     if kind and value is not None and not gaps_of(value):
         ledger[key] = dict(metadata, kind=kind)
-    # A new sample can change the verdict. Never cache R's decision across steps.
+    # A final verdict is never reused. Display progress on unrelated criteria
+    # until their own sources, calibration, or action epoch change.
     job.pop("assessment", None)
-    if job.get("completion_criteria"):
-        job["pending_criteria"] = criteria(job)
+    if job.get("completion_criteria") or job.get("criterion_status"):
+        _refresh(job, session.log.latest_action(job["cell"]), session.cell.revision)
 
 
 def available(session, job, images=()):
@@ -369,14 +438,14 @@ def current_effects(job, available):
         if isinstance(record, dict):
             proof = job["evidence"].get(record.get("observation_id"), {})
             for field, label in states.items():
-                if proof.get(field) is True:
+                if proof.get(field) is True and (field != "held" or measured_hold(proof)):
                     results[key] = label
                     break
     return results
 
 
 # A reference to metadata or a model hint alone cannot support even one condition.
-_METADATA = {"arm", "camera", "frame_id", "frame_ids", "time_s", "stamp", "sdk_timestamp", "clock",
+_METADATA = {"arm", "camera", "frame_id", "frame_ids", "time_s", "stamp", "sdk_timestamp", "clock", "selected_index",
              "observation_id", "action_id", "last_action_id", "receipt", "calibration_version", "sync",
              "sync_id", "id", "shape", "array", "dtype", "gaps", "target", "destination", "offset_m",
              "T_camera_candidate", "T_base_camera", "T_world_camera", "R_base_goal", "source", "hints", "unknown", "selection", "selection_status", "status", "method", "frame"}
@@ -439,51 +508,105 @@ def _object_outcome(job, row, ref, criterion):
         "measure_assembly", "find_object", "locate", "segment", "measure", "inspect", "measure_region")
 
 
+def _identifies(job, row, ref):
+    # The reviewer must see the objects. A scalar score, depth, readiness
+    # flag, or final assembly boolean carries no identity on its own.
+    if row.get("supplemental"):
+        return False
+    if row["kind"] == "image":
+        return True
+    value = substitute(ref, job["facts"])
+    if row["kind"] == "assembled":
+        return isinstance(value, dict) and bool(value.get("target") and value.get("destination"))
+    if row["kind"] != "visual" or row["tool"] not in (
+            "measure_assembly", "find_object", "locate", "segment", "measure", "inspect", "measure_region"):
+        return False
+    return isinstance(value, dict) or isinstance(value, list) and ref.endswith(".objects")
+
+
 def assessment_gaps(job, assessment, sources):
-    """R supplies the semantic judgement. E owns coverage, evidence identity and freshness."""
+    """Require full coverage in this assessment. Progress labels alone never authorize success."""
     goals = criteria(job)
-    job["pending_criteria"] = goals
+    status = _statuses(job)
     if not isinstance(assessment, dict) or not isinstance(assessment.get("checks"), list):
+        status[0].update(status="pending", gap="missing_structured_assessment")
+        _publish_pending(job)
         return ["missing_structured_assessment"]
     gaps = []
     if assessment.get("success") is not True:
         gaps.append("goal_not_confirmed")
     transfer = intent(job) in ("transfer", "assembly")
-    covered = set()
-    exposures = set()
+    covered, seen, exposures = set(), set(), set()
     for check in assessment["checks"]:
         index = check.get("criterion") if isinstance(check, dict) else None
-        if type(index) is not int or not 0 <= index < len(goals) or index in covered:
+        if type(index) is not int or not 0 <= index < len(goals) or index in seen:
             gaps.append("invalid_criterion")
             continue
-        explanation = check.get("reason")
-        if check.get("satisfied") is not True or not isinstance(explanation, str) or not explanation.strip():
-            gaps.append(f"unconfirmed_criterion:{index}")
-            continue
+        seen.add(index)
+        record = status[index]
+        record.pop("verifier", None)
+        kind = record["type"]
         refs = check.get("evidence")
-        if not isinstance(refs, list) or not refs:
-            gaps.append(f"missing_evidence:{index}")
-            continue
-        used = [_reference(ref, job["facts"], sources) for ref in refs]
-        if not all(used):
-            gaps.append(f"invalid_or_stale_evidence:{index}")
-        elif transfer and (index == 0 or goals[index] in job.get("assembly_criteria", ())) and not any(
-                _object_outcome(job, row, ref, goals[index]) for row, ref in zip(used, refs)):
-            gaps.append("missing_object_outcome_observation")
+        explanation = check.get("reason")
+        record.update(evidence=[ref for ref in refs if isinstance(ref, str)] if isinstance(refs, list) else [],
+                      versions={})
+        record.pop("gap", None)
+        record.pop("reason", None)
+        gap = None
+        state = "pending"
+        if check.get("satisfied") is not True or not isinstance(explanation, str) or not explanation.strip():
+            gap = "unconfirmed_criterion"
+            if check.get("satisfied") is False and record["evidence"]:
+                state = "conflict"
+        elif not isinstance(refs, list) or not refs or not all(isinstance(r, str) for r in refs):
+            gap = "missing_evidence"
         else:
-            covered.add(index)
-            # Aliases and re-queued copies of one exposure count only once.
-            # Only citations for the goal or final outcome prove the final state.
-            if index == 0 or goals[index] in job.get("assembly_criteria", ())[-1:]:
-                for row in used:
-                    if row["kind"] == "image" and not row.get("supplemental"):
-                        exposures.update(row.get("frames", ()))
+            historic = [r for r in refs if r.startswith("@")]
+            current_refs = [r for r in refs if not r.startswith("@")]
+            used = [_reference(r, job["facts"], sources) for r in current_refs]
+            if (any(not process.matches(job, goals[index], kind, job.get("process_witnesses", {}).get(ref, {}))
+                    for ref in historic) or not all(used)):
+                gap, state = "invalid_or_stale_evidence", "stale"
+            elif kind in ("first_observation", "lift_pair") and not historic:
+                gap = "missing_process_evidence"
+            elif (kind == "identification" and goals[index] in job.get("assembly_criteria", ())
+                  and not any(_identifies(job, row, ref) for row, ref in zip(used, current_refs))):
+                gap = "missing_identification_observation"
+            elif transfer and kind in ("goal", "final_pose", "assembled") and not any(
+                    _object_outcome(job, row, ref, goals[index]) for row, ref in zip(used, current_refs)):
+                gap = "missing_object_outcome_observation"
+            else:
+                covered.add(index)
+                record.update(status="verified", versions={r[1:].split(".", 1)[0]: row.get("version")
+                                                         for r, row in zip(current_refs, used)})
+                # Process witnesses and aliases cannot inflate final exposure counts.
+                if kind in ("goal", "assembled"):
+                    for row in used:
+                        if row["kind"] == "image" and not row.get("supplemental"):
+                            exposures.update(row.get("frames", ()))
+        if gap:
+            record.update(status=state, gap=gap)
+            if isinstance(explanation, str):
+                record["reason"] = explanation[:250]
+            gaps.append(f"{gap}:{index}")
+    for index in sorted(set(range(len(goals))) - seen):
+        row = status[index]
+        # Missing review coverage blocks the final verdict without erasing
+        # independent history that was already verified on an earlier pass.
+        if not (row["status"] == "verified" and row["type"] in ("first_observation", "lift_pair")
+                and row.get("evidence") and all(process.matches(
+                    job, row["text"], row["type"], job.get("process_witnesses", {}).get(ref, {}))
+                    for ref in row["evidence"])):
+            row.update(status="pending", gap="missing_criterion")
+        gaps.append(f"missing_criterion:{index}")
     minimum = job["task"].get("constraints", {}).get("min_final_images", 0)
     if len(exposures) < minimum:
         gaps.append(f"insufficient_final_images:{len(exposures)}/{minimum}")
-    if gaps:
-        covered.discard(0)
-    job["pending_criteria"] = [goal for i, goal in enumerate(goals) if i not in covered]
+    if gaps and status[0]["status"] == "verified" and (
+            assessment.get("success") is not True or len(exposures) < minimum or "invalid_criterion" in gaps
+            or all(row["status"] == "verified" for row in status[1:])):
+        status[0].update(status="pending", gap="goal_not_confirmed")
+    _publish_pending(job)
     if len(covered) != len(goals):
         gaps.append("incomplete_goal_coverage")
     return gaps

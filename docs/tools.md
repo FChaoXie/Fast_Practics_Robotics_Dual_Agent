@@ -1,6 +1,6 @@
 # 工具与技能目录
 
-内置 118 个调用名称，按 11 个功能类别组织。类别用于检索，所有任务都可跨类组合工具。
+内置 120 个调用名称，按 11 个功能类别组织。类别用于检索，所有任务都可跨类组合工具。
 在项目根目录执行 `./run.sh python -B -m tools.report_capabilities` 可从注册表重新生成本文档。
 下表仅解析配置，不打开驱动。✓ 表示满足静态依赖，缺项显示缺少的资源。静态绑定无法确认设备在线、算法精度或任务完成。
 副作用列包含依赖项可能产生的影响。device 表示可能写设备，file_optional 包括按选项保存的关键帧，image_queue 表示图片入队，上传还要满足任务策略。
@@ -9,12 +9,12 @@ vision_service 表示可能使用视觉服务。registry、memory、file、netwo
 
 | 工位 | 静态可绑定 | 可绑定且可能写设备 |
 |---|---:|---:|
-| sim | 109 | 25 |
-| replay | 75 | 0 |
-| mujoco | 102 | 17 |
-| mujoco_dual | 109 | 24 |
-| piper_left | 113 | 23 |
-| piper | 114 | 23 |
+| sim | 111 | 25 |
+| replay | 77 | 0 |
+| mujoco | 104 | 17 |
+| mujoco_dual | 111 | 24 |
+| piper_left | 115 | 23 |
+| piper | 116 | 23 |
 
 ## 1. 工位与设备反馈 · 9
 
@@ -297,7 +297,7 @@ Project a 3D world point to floating-point pixel coordinates [u,v] in the origin
 pixel uv
 
 
-## 5. 点云、几何拟合与装配测量 · 17
+## 5. 点云、几何拟合与装配测量 · 19
 
 用 `--category geometry` 或 `search_tools(category="geometry")` 检索。
 
@@ -317,6 +317,8 @@ pixel uv
 | `estimate_obb` | 本名 | estimate_obb | geometry | visual | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `estimate_alignment` | 本名 | estimate_alignment | geometry | — | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `estimate_clearance` | 本名 | estimate_clearance | geometry | — | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `projected_clearance` | 本名 | projected_clearance | geometry | — | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `compare_axial_offsets` | 本名 | compare_axial_offsets | geometry | — | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `measure_assembly` | 本名 | measure_assembly | vision | visual | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `measure_end_levels` | 本名 | measure_end_levels | vision | visual | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `check_ram_edges` | measure_end_levels | measure_end_levels | vision | visual | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
@@ -382,6 +384,18 @@ Compute the offset delta_m from source to target, the 3D distance distance_m and
 #### `estimate_clearance(outer_m, inner_m)`
 
 Compute diametral and radial clearance from the bore and pin diameters. Negative values indicate interference.
+
+#### `projected_clearance(moving_points, fixed_points, normal, uncertainty_m)`
+
+Project two measured N×3 envelopes in one frame onto the fixed-to-moving normal.
+Supply swept samples for a path. Returns the signed lower bound for the supplied samples
+only. This calculation cannot check unseen surfaces or certify a trajectory.
+
+#### `compare_axial_offsets(source_ends, source_mark, reference_ends, reference_mark, uncertainty_m, tolerance_m)`
+
+Compare end correspondences after hypothetical centering. Order both measured endpoint
+pairs in the same intended direction. Use metres and a combined offset error bound.
+An ambiguous outcome never selects an orientation or authorizes motion.
 
 #### `measure_assembly(frame=None, part=None, target=None, reference='camera', T_reference_camera=None, *, views=None, static_scene=False, masks=None, geometry=None)`
 

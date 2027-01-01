@@ -9,7 +9,7 @@ import sys
 import threading
 
 from harness.perception.models import learned_vision
-from harness.perception.models.vision_service import VisionDisconnected, _TIMEOUT, _dispatch, _send_header, exchange_frames
+from harness.perception.models.vision_service import VisionDisconnected, _TIMEOUT, _dispatch, _send_error, exchange_frames
 
 
 class _Pipes:
@@ -148,7 +148,7 @@ def _serve(parent_pid, writer):
             return
         except Exception as exc:
             try:
-                _send_header(stream, error=f"{type(exc).__name__}: {str(exc)[:512]}")
+                _send_error(stream, exc)
             except BrokenPipeError:
                 return
 

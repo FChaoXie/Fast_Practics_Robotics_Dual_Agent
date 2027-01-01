@@ -2,7 +2,7 @@
 
 2026 年 12 月 29 日核对 GitHub [main · 9674f16](https://github.com/FChaoXie/Fast_Practics_Robotics_Dual_Agent/tree/9674f163c5e043094610d3ec128e39468840f5ab)。本地对照资料为同一提交的 `TOOL_REFERENCE.md`、`TASK_RECOVERY.md`、`RECOVERY.md`、`AUTONOMY.md`、`dual_agent/` 和 `portable_demo/main.csv`。
 
-**原有 63 个名称都在新目录中。** 新项目使用独立实现，共 118 个内置名称，含别名。六个工位都可以查询这些名称。能否执行取决于设备、输入、模型与动作状态。真机尚需逐项验收。
+**原有 63 个名称都在新目录中。** 新项目使用独立实现，共 120 个内置名称，含别名。六个工位都可以查询这些名称。能否执行取决于设备、输入、模型与动作状态。真机尚需逐项验收。
 
 | 核对范围 | 原有名称 | 已注册且有处理函数 |
 |---|---:|---:|

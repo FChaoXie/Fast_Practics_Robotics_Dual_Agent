@@ -127,7 +127,7 @@ class CloudGeometryTests(TestCase):
     def test_registry_can_be_composed_with_camera_tools(self):
         catalog = Catalog()
         pc.register(catalog)
-        self.assertEqual(len(catalog.specs), 16)
+        self.assertEqual(len(catalog.specs), 18)
         self.assertFalse(any(spec.writes for spec in catalog.specs.values()))
         log = Journal(":memory:")
         self.addCleanup(log.close)
@@ -147,3 +147,25 @@ class CloudGeometryTests(TestCase):
             })
             self.assertEqual(result.status, "SUCCEEDED", result.reason)
             self.assertFalse(result.actions)
+
+
+class PrealignmentGeometry(TestCase):
+    def test_clearance_is_signed_and_accounts_for_the_full_supplied_sweep(self):
+        result = pc.projected_clearance([[0, 0, .04], [0, 0, .012]], [[0, 0, 0], [0, 0, .01]], [0, 0, 2], .003)
+        self.assertAlmostEqual(result["clearance_m"], -.001)
+        self.assertEqual(result["scope"], "supplied_samples")
+        self.assertIn("gaps", pc.projected_clearance([], [[0, 0, 0]], [0, 0, 1], .003))
+        with self.assertRaises(ValueError):
+            pc.projected_clearance([[0, 0, 0]], [[0, 0, 0]], [0, 0, 0], 0)
+
+    def test_end_correspondences_need_a_distinguishable_hypothesis(self):
+        ends = [[-.03, 0, 0], [.03, 0, 0]]
+        other = [[1, 1, 0], [1, 1.06, 0]]
+        def compare(y, uncertainty):
+            return pc.compare_axial_offsets(ends, [.005, 0, 0], other, [1, y, 0], uncertainty, .001)
+        self.assertEqual(compare(1.035, .0001)["orientation"], "direct")
+        self.assertEqual(compare(1.025, .0001)["orientation"], "reversed")
+        self.assertIsNone(compare(1.025, .010)["orientation"])
+        self.assertIsNone(compare(1.032, .0001)["orientation"])
+        with self.assertRaises(ValueError):
+            compare(1.025, -.001)

@@ -11,12 +11,16 @@ from pathlib import Path
 
 import numpy as np
 
-from harness.planner.advice import active_advice
+from harness.planner.advice import active_advice, operator_instruction
 from harness.planner.planning_context import current_summary
 from harness.skills.compat_tools import image_upload_allowed
-from harness.planner.planning import ModelPlanner, english_prompt
-from harness.planner.progress import charge_request, reasoning
+from harness.planner.probe_contract import readonly
+from harness.planner.planning import ModelPlanner, english_prompt, readonly_reply
+from harness.planner.observation_policy import OBSERVATION_POLICY
+from harness.planner.progress import BudgetSpent
 from harness.resilience.recovery import path_of
+
+_REVIEWABLE = ("visual_only", "inconclusive", "contradicted")
 
 
 def describe_failure(error, observation):
@@ -129,51 +133,66 @@ def review(session, advisor, job, retryable):
                    before_lift=deepcopy(before), repairs=deepcopy(job.get("repairs", {})),
                    image_upload_allowed=image_upload_allowed(job, session.cell))
     history["current_task_summary"] = current_summary(job)
-    charge_request(job, "repair")
-    session._checkpoint(job)
+    from harness.planner import request_log
     try:
         history["images"] = _images(session, job, observations)
         history["human_advice"] = active_advice(job)
+        history["operator_instruction"] = operator_instruction(job)
         if policy := active_policy(session.catalog, job):
             history["operator_tool_policy"] = policy
         allowed = []
-        if close or isinstance(assessment, dict) and assessment.get("assessment") in ("visual_only", "inconclusive"):
+        from harness.grasp.holding_reports import active_report, pending_report
+        pending = pending_report(session, job)
+        current = active_report(session, job)
+        if current:
+            history["holding_report"] = deepcopy(current)
+        if pending or close or isinstance(assessment, dict) and assessment.get("assessment") in _REVIEWABLE:
             from harness.grasp.holding_reports import observation_tools
             from harness.planner.planning_context import capability_index
             allowed = observation_tools(session, job)
             history.update(roles=session.cell.inventory.resolve_roles(),
                            remaining=deepcopy(job["steps"][job["position"]+1:]),
                            observation_tools=capability_index(allowed))
-        history["progress"] = reasoning(job, review_only=True)
-        session.log.event(job["id"], "reasoning_request", **history["progress"],
-                          attached_image_ids=[item["id"] for item in history["images"]],
-                          image_upload_allowed=history["image_upload_allowed"])
-        record = suggestions.attach(session, job, history, "diagnosis", allowed)
-        if record and record["tokens"]:
-            session._checkpoint(job)
-        task = deepcopy(job["task"])
-        started = monotonic()
-        if isinstance(advisor, ModelPlanner):
-            result = advisor.model(english_prompt(
-                "Review the failed operation and the local recovery evidence only. Distinguish completed "
-                "actions from missing observations. Explain the failing measurement and its own tolerance. "
-                "Give priority to visual tracking of the same object across fresh images and measured TCP "
-                "motion over an isolated effort reading. A saved pre-lift image is historical. "
-                "Do not replace a plan, change a setting, declare task success or request motion. "
-                "Return JSON {advice: string, retry_observation: boolean}. For an uncertain grasp with a "
-                "latest image you may also return visual_grasp ('held', 'not_held' or 'uncertain') and "
-                "frame_id of that image. For a positive visual report, observation_steps may contain "
-                "independent read-only destination observations with tool, args and as from observation_tools. "
-                "Use the latest confirmed destination and human guidance. No repeated grasp "
-                "or lift. Request a fresh observation only if permitted and useful."), dict(task=task, history=history))
-        else:
-            result = advisor.plan(task, session.search(), session.cell.inventory, history)
+        with request_log.attempt(session, job, "repair", history, review_only=True, purpose="recovery_review",
+                                 model=getattr(advisor, "model", None)):
+            record = suggestions.attach(session, job, history, "diagnosis", allowed)
+            if record and record["tokens"]:
+                session._checkpoint(job)
+            task = request_log.task_view(job)
+            started = monotonic()
+            if isinstance(advisor, ModelPlanner):
+                result = readonly_reply(advisor.model, english_prompt(
+                    OBSERVATION_POLICY + "\n"
+                    "Review the failed operation and the local recovery evidence only. Distinguish completed "
+                    "actions from missing observations. Explain the failing measurement and its own tolerance. "
+                    "Give priority to visual tracking of the same object across fresh images and measured TCP "
+                    "motion over an isolated effort reading. A saved pre-lift image is historical. "
+                    "Do not replace a plan, change a setting, declare task success or request motion. "
+                    "Return JSON {advice: string, retry_observation: boolean}. For an uncertain grasp with a "
+                    "latest image you may also return visual_grasp ('held', 'not_held' or 'uncertain') and "
+                    "frame_id of that image. Use only the original permitted camera or the operator wrist. "
+                    "Only a structured visual_grasp with a matching current frame can resolve uncertainty. "
+                    "When holding_report is present preserve that decision. If additional geometry is needed, "
+                    "return observation_steps "
+                    "with tool, args and as from observation_tools to recover independent measurements. "
+                    "Use fresh captures from stationary cameras. When a wrist view is inadequate, the other wrist "
+                    "may assist localization in the operator base. Never assign a grasp review to the observer. "
+                    "Keep the original lift camera for motion comparisons. Change failed methods, use discover_regions, "
+                    "evaluate_view or measure_region where available if segmentation fails. No old frame references. "
+                    "The latest human instructions and confirmed destination have priority. No repeated grasp "
+                    "or lift. Request a fresh observation only if permitted and useful."), dict(task=task, history=history))
+            else:
+                result = readonly(advisor.plan(task, session.search(), session.cell.inventory, history))
         suggestions.record_choice(session, job, record, result, advisor, started)
         if not isinstance(result, dict):
             raise ValueError("Expected a review object")
         advice = result.get("advice") or result.get("question")
         report = dict(advice=advice if isinstance(advice, str) else "",
                       retry_observation=retryable and result.get("retry_observation") is True)
+        if pending:
+            steps = result.get("observation_steps", result.get("steps"))
+            if isinstance(steps, list) and steps:
+                report.update(observation_steps=steps, retry_observation=False)
         verdict = result.get("visual_grasp")
         frame = result.get("frame_id")
         from harness.grasp.holding_reports import pending_path
@@ -181,11 +200,23 @@ def review(session, advisor, job, retryable):
         matching_lift = (isinstance(assessment, dict) and assessment == stage.get("latest_assessment")
                          and assessment.get("action_id") == stage.get("lift", {}).get("action_id")
                          and assessment.get("review_frame_id") == frame
-                         and assessment.get("assessment") in ("visual_only", "inconclusive"))
+                         and assessment.get("assessment") in _REVIEWABLE
+                         and assessment.get("contact") not in ("lost", "fault"))
         matching_close = (close and isinstance(obs, dict) and obs.get("arm") == close["arm"]
                           and obs.get("target") == close["target"] and "ambiguous_grasp" in obs.get("gaps", []))
         action_id = assessment["action_id"] if matching_lift else close["action_id"] if matching_close else None
-        if (action_id and isinstance(frame, str) and frame and frame == latest.get("frame_id")
+        arm = assessment.get("arm") if matching_lift else close["arm"] if matching_close else None
+        state = job.get("grasp_baselines", {}).get(arm, {})
+        target = state.get("target")
+        expected = dict(action_id=action_id, arm=arm, target=target, close_id=state.get("action_id"),
+                        instance_id=target.get("instance_id") if isinstance(target, dict) else None)
+        camera = latest.get("camera") if isinstance(latest, dict) else None
+        mount = session.cell.inventory.devices.get(camera, {}).get("mounted_on")
+        if (action_id and not current and camera in session.cell.inventory.candidates("camera")
+                and (mount == arm or mount not in session.cell.inventory.candidates("arm"))
+                and not state.get("invalid_gaps") and all(result.get(k, v) == v for k, v in expected.items())
+                and latest.get("arm") == arm and latest.get("calibration_version") == session.cell.revision
+                and isinstance(frame, str) and frame and frame == latest.get("frame_id")
                 and action_id == latest.get("last_action_id") == session.log.latest_action(job["cell"])
                 and frame in session.recovery_frames.get(job["id"], {})
                 and any(i["phase"] == "latest" and i["id"] == frame for i in history["images"])
@@ -193,6 +224,8 @@ def review(session, advisor, job, retryable):
             report.update(visual_grasp=verdict, frame_id=frame, action_id=action_id)
             if verdict == "held" and isinstance(result.get("observation_steps"), list):
                 report["observation_steps"] = result["observation_steps"]
+    except BudgetSpent:
+        raise
     except Exception as exc:
         report = dict(error=f"{type(exc).__name__}: {exc}", retry_observation=False)
     failure["review"] = report

@@ -1,4 +1,5 @@
 """Versioned replies on a synthetic bench. No robot, model or camera connections."""
+from tests.replies import human_choice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -21,7 +22,7 @@ class OperatorCommandTests(TestCase):
         self.bench.tcp[2, 3] = .4
         self.cell = Workcell(*read_cell("sim"), backend=self.bench)
         self.advisor = Mock(spec=["plan"])
-        self.advisor.plan.return_value = dict(advice="Inspect the reported measurement.", retry_observation=False)
+        self.advisor.plan.return_value = dict(probes=[], advice="Inspect the reported measurement.", retry_observation=False)
 
     def session(self, **opts):
         return ToolSession(self.cell, journal=self.log, library=self.library, **opts)
@@ -190,7 +191,7 @@ class OperatorCommandTests(TestCase):
         state = self.waiting()
         pending = self.reply(state, "执行一次 tolerance=5mm")
         self.assertTrue(self.log.advise(state.job_id, pending.version, pending.question_id, "Which camera?"))
-        planner = ModelPlanner(Mock(return_value=dict(question="Which one?")), require_plan=False)
+        planner = ModelPlanner(Mock(return_value=human_choice("Which one?")), require_plan=False)
         other = self.session().follow(state.job_id, advisor=planner, wait=False)
         self.assertNotIn("operator_update", planner.model.call_args.args[1]["history"])
         result = self.reply(other, "confirm")
@@ -223,7 +224,7 @@ class OperatorCommandTests(TestCase):
 
     def test_latest_plain_instruction_reaches_planner_with_original_baseline(self):
         state = self.waiting()
-        model = Mock(side_effect=[dict(question="What camera?"), dict(question="What next?")])
+        model = Mock(side_effect=[human_choice("What camera?"), human_choice("What next?")])
         planner = ModelPlanner(model, require_plan=False)
         for reply in ("Use the fixed camera.", "Use the left wrist camera instead."):
             self.assertTrue(self.log.advise(state.job_id, state.version, state.question_id, reply))

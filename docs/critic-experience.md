@@ -10,8 +10,8 @@ Set `--experience` on `run` or `resume`. The command line overrides `HARNESS_EXP
 |---|---|
 | `off` | Skip background experience indexing and recommendation lookup for this session. The existing event journal and terminal review still operate. |
 | `shadow` | Build the local index and log what would have been suggested. Send no experience to R. |
-| `risks` | Allow a short warning when the current error matches a known historical risk. |
-| `recommend` | Allow a compatible tool suggestion and optionally one fallback or warning on an existing request. |
+| `risks` | Allow a structured risk fact without recommending a tool. |
+| `recommend` | Attach at most one compatible method or one warning to an existing request. |
 
 The [offline comparison](critic-evaluation.md) explains the default. The synthetic pilot did not establish a completion-time or success-rate benefit. Detailed group D is available only in the offline experiment.
 
@@ -25,7 +25,7 @@ Run these commands from the repository root. Replace `JOB_ID` with a real job id
 ./run.sh critic JOB_ID
 ```
 
-For an isolated copy, pass `--database /path/to/tasks.sqlite3` **before** the subcommand. The default journal uses a sibling `experience.sqlite3`. A named journal such as `trial.sqlite3` uses `trial.experience.sqlite3`. A memory-only journal has no automatic disk index. Rebuild once to include jobs created before this feature. A family query reads the latest available index. An individual query updates its selected job. If a derived file is damaged or has a different schema, preserve it separately and rebuild from the intact journal.
+For an isolated copy, pass `--database /path/to/tasks.sqlite3` **before** the subcommand. The default journal uses a sibling `experience.sqlite3`. A named journal such as `trial.sqlite3` uses `trial.experience.sqlite3`. A memory-only journal has no automatic disk index. Rebuild once to include jobs created before this feature. A family query reads the latest available index. An individual query updates its selected job. On the first write to a v1 index, C replays its indexed jobs from the journal in one transaction. An explicit rebuild includes all jobs. An incompatible or unreadable index suppresses optional hints.
 
 The asynchronous writer coalesces checkpoints, reads new events by sequence number and recomputes the changed job's summary in a transaction. Paused tasks and terminal tasks share one entry per job. Compare `goal_seq`, `plan_seqs`, `correction_seqs`, stages, failure episodes and recovery evidence with the original event sequence. Counter fields distinguish tool calls, unique completed receipts, failure records, recorded incident IDs and inferred episodes. A single fault can surface at several levels. Suggested causes are hypotheses until supported by evidence.
 
@@ -46,9 +46,22 @@ journal.event(job_id, "stage_verification", source="simulator", passed=verified,
               target_id=tool_event["target_id"], frame_id=verified_frame_id)
 ```
 
+## Single-job cases
+
+C keeps the formal ranking separate from cold-start advice. For a first choice, a compatible independently checked method may be suggested before the three-job threshold. Conflicting outcomes, rework or a tied ranking suppress this fallback. A natural-language goal alone supplies no feature or input contract.
+
+For alternate stationary localization, C links the failed operation, incident, requested view, capture, measured point, handoff and executed consumer. The plan must read the exact handoff field and the resolved value must agree. Frame, base, calibration, target, instance and run must be consistent. Later invalidations or negative labels withdraw the conclusion. The local case keeps event references. The compact suggestion contains no old inputs.
+
+- `used` describes a measured center that a later operation consumed. Its original `unknown` label remains outside statistics. It cannot establish orientation, precision, grasp or contact.
+- `passed` describes a validated feature, or a count for a formal ranking. `n` counts distinct source jobs.
+- `when` describes a prerequisite such as refreshing a stale exposure while retaining the instance.
+- `risk` describes an observed search limitation. The current job can diagnose a single endpoint at zero tolerance with several IK seeds even when there is no independent sample. C omits the sample count in that case. An IK failure before a collision check leaves collision status unchecked.
+
+Check `jobs[].cases`, `motion_previews`, `stale_inputs` and `recommendations` in the experience report. Review the original journal for numerical inputs. A recommendation event records the filtering reasons and any reservation. A returned model request confirms delivery. An interrupted request consumes its reservation conservatively. Adoption, execution and independent verification are separate outcomes.
+
 ## Operator decisions and recovery
 
-[Operator controls](operator-control.md) describes explicit tool choices, bans, input methods, target restrictions, setting scopes and version-matched replies. An unparsed correction remains available to R and suppresses optional tool recommendations. Use the documented commands or structured policy for deterministic enforcement. General prose still requires interpretation.
+[Operator controls](operator-control.md) describes explicit tool choices, bans, input methods, target restrictions, setting scopes and version-matched replies. C checks the actual proposed tool and its dependencies. A movement restriction can still permit a stationary camera. Unresolved relevant restrictions suppress optional advice. Use the documented commands or structured policy for deterministic enforcement. General prose still requires interpretation.
 
 Reattaching an unanswered question does not request a plan. The next actual planning request receives a summary of the current checkpoint. A recorded lift and proof of holding are separate. An accepted operator report can survive an inconclusive observation for that same trial. Evidence of loss, a different closure or incompatible calibration cannot be treated as supporting it. Missing physical proof permits independent observations and geometry only. Those outputs stay separate from motion inputs.
 
@@ -56,15 +69,14 @@ Reattaching an unanswered question does not request a plan. The next actual plan
 
 Only the optional `history.task_experience` field consumes the recommendation allowance. R receives at most one current-stage choice. The counter reserves a conservative UTF-8 byte ceiling on the serialized increase, including the field name and surrounding JSON syntax. It is separate from the provider's reported usage for the full request. The counter persists across restarts.
 
-| Request | Maximum reserved tokens |
+| Request | Maximum added UTF-8 bytes |
 |---|---:|
-| Initial planning | 240 |
-| First planning after resume | 160 |
-| Subsequent planning | 120 |
-| Repair, diagnosis or independent observation | 96 |
-| Waiting, image batches and final assessment | 0 |
-| Cumulative per task | 1,200 |
+| Initial, resume, replan, repair or diagnosis | 96 |
+| Independent observation, waiting, image batches or final assessment | 0 |
+| Cumulative per task | 384 and at most four reservations |
 
-Missing data, incompatible schema, an exhausted allowance or a failed lookup leaves the request without optional advice. Results that exceed the 100 ms lookup target are discarded. There is no additional planning request for advice. Controls, evidence and acceptance criteria have their own independent paths.
+A decision fingerprint covers the task, stage, objective, instance, feature, failure and evidence. Replanning, renaming a variable and restarting do not reset it. Shadow decisions reserve zero bytes. The legacy `experience_tokens` field records bytes. Use provider usage for actual whole-request tokens.
 
-Terminal review is queued on success or cancellation. The default online allowance is one attempt. Set `run --max-review-requests 0` for a local review. An explicit model-request ceiling also limits automatic review to the remaining requests. See [terminal review](critic.md) for accounting and explicit candidate validation and release.
+The lookup deadline is 90 ms within a 100 ms selection budget. Missing data, over-budget suggestions and failed lookups leave the request without optional advice. Controls, evidence and acceptance criteria retain their independent paths.
+
+Terminal review defaults to local processing. See [terminal review](critic.md) for the explicit one-request reservation and accounting.

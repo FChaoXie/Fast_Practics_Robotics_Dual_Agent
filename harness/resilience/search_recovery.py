@@ -1,8 +1,83 @@
 """Read-only recovery for a failed instance search. Region proposals have no object identity."""
+from copy import deepcopy
+
 from harness.planner.advice import search_hint, target_key
 from harness.planner.exploration import digest
-from harness.planner.progress import limits
+from harness.planner.progress import BudgetSpent, limits
 from harness.operator.directives import active_policy, conflict
+
+
+def _exposure(ctx, frame):
+    """Cache per task, camera, exposure, calibration and action, never just by target."""
+    from harness.runtime.observations import frame_metadata
+    info = frame_metadata(frame)
+    if not info or not info.get("camera") or info.get("stale"):
+        return None
+    return (ctx.job["id"], str(info["camera"]), info["frame_id"], ctx.cell.revision,
+            ctx.session.log.latest_action(ctx.cell.id))
+
+
+def remember_regions(ctx, frame, output):
+    """An explicit full-frame read and an automatic search share the same proposals."""
+    if not isinstance(frame, dict) or not isinstance(output, dict):
+        return
+    key = _exposure(ctx, frame)
+    if not key:
+        return
+    cache = ctx.session.region_proposals
+    cache[key] = deepcopy(output)
+    if len(cache) > 32:
+        del cache[next(iter(cache))]
+
+
+def prepare_regions(ctx, frame):
+    """Collect optional, unlabelled proposals before identifying an object in this frame."""
+    from harness.runtime.execution import Invocation, observation_only
+    from harness.runtime.journal import ActionInterrupted, MotionLocked, Unresolved
+    if not isinstance(ctx, Invocation) or not isinstance(frame, dict) or frame.get("rgb") is None:
+        return {}
+    if ctx.region_context is not None and getattr(ctx, "_proposal_frame", None) is frame:
+        return ctx.region_context
+    ctx._proposal_frame = frame
+    context = ctx.region_context = {}
+    job, session = ctx.job, ctx.session
+    name = "discover_regions"
+    budget = job["task"].get("budget", {})
+    args = dict(frame=frame)
+    target_id = (ctx.search_scope or {}).get("target_id")
+    if name not in session.catalog.specs or not session.resolve(name)["bound"]:
+        context["fallback_skipped"] = "unavailable"
+    elif conflict(session.catalog, job, name, args=args, target_id=target_id):
+        context["fallback_skipped"] = "operator_policy"
+    elif budget.get("max_read_methods", 4) < 2:
+        context["fallback_skipped"] = "budget"
+    else:
+        key = _exposure(ctx, frame)
+        maximum = limits(job)["calls"]
+        if key and key in session.region_proposals:
+            context["regions"] = deepcopy(session.region_proposals[key])
+        elif maximum is not None and job.get("calls", 0) >= maximum:
+            context["fallback_skipped"] = "budget"
+        else:
+            # A named side branch keeps the original child indices and physical
+            # receipt paths stable, including across upgrades of a paused job.
+            prior = job.pop("failure_origin", None)
+            stamp = getattr(session, "_read_stamp", None)
+            try:
+                reader = Invocation(session, job, ctx.path + ".regions", search_scope=ctx.search_scope)
+                with observation_only(session, independent=True):
+                    context["regions"] = reader.invoke(name, args)
+            except (ActionInterrupted, MotionLocked, Unresolved, BudgetSpent):
+                raise
+            except Exception as exc:
+                # Region proposals cannot invalidate a usable primary observation.
+                context["fallback_error"] = f"{type(exc).__name__}: {exc}"[:200]
+            finally:
+                job.pop("failure_origin", None)
+                if prior is not None:
+                    job["failure_origin"] = prior
+                session._read_stamp = stamp
+    return context
 
 
 def recover_search(ctx, frame, target, result):
@@ -54,23 +129,11 @@ def _recover(ctx, tool, frame, target, result, reason, prompts):
     request = dict(tool=tool, target=target, target_id=target_id, camera=camera, frame_id=frame.get("frame_id"),
                    failed_searches=count, prompts=prompts, reason=reason,
                    effect=ctx.session.catalog.specs[tool].effect, fallback="discover_regions")
-    budget = job["task"].get("budget", {})
-    maximum = limits(job)["calls"]
-    if (maximum is not None and job.get("calls", 0) >= maximum
-            or budget.get("max_read_methods", 4) < 2 or budget.get("max_recoveries", 5) < 1):
-        request["fallback_skipped"] = "budget"
-    elif "discover_regions" not in ctx.session.catalog.specs:
-        request["fallback_skipped"] = "unavailable"
-    elif conflict(ctx.session.catalog, job, "discover_regions", args=dict(frame=frame), target_id=target_id):
-        request["fallback_skipped"] = "operator_policy"
-    else:
-        try:
-            # Full image avoids compounding an inaccurate reference crop.
-            request["regions"] = ctx.call("discover_regions", frame=frame)
-        except (ValueError, RuntimeError, TypeError, LookupError) as exc:
-            request["fallback_error"] = str(exc)[:200]
-    request["instruction"] = ("Review the proposed boxes against the image. Segment again with a box prompt or use another observation. "
-                              "If necessary, compose a skill or define a read-only tool and explain the missing capability.")
+    request.update(prepare_regions(ctx, frame))
+    request["instruction"] = ("Use any valid current measurement first. Proposals alone do not identify an object. "
+                              "Try a bounded region, point cloud or matching landmarks on calibrated views. "
+                              "A box must come from the exact image it describes. If its view is blocked, request "
+                              "the other wrist for localization in the operator base. Do not repeat the same search.")
     if active_policy(ctx.session.catalog, job):
         request["instruction"] = ("Respect the operator's selected tool, target and prompt mode. Supply missing "
                                   "inputs from current observations or report which capability is missing.")

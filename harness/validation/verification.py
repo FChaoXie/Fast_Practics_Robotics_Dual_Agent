@@ -38,6 +38,19 @@ def gaps_of(result):
     return result.get("gaps") or result.get("quality", {}).get("gaps", [])
 
 
+def measured_hold(source):
+    """An operator decision may be followed by a real paired lift measurement."""
+    if (source.get("held") is not True or source.get("physical_proof") is False
+            or source.get("holding_state") == "reported_held"):
+        return False
+    if source.get("holding_source") not in ("operator", "model"):
+        return True
+    rise = source.get("lift_m")
+    return bool(source.get("previous_frame_id") and source.get("frame_id")
+                and source["previous_frame_id"] != source["frame_id"]
+                and type(rise) in (float, int) and np.isfinite(rise) and rise > 0)
+
+
 def _placement_gaps(rule, source, facts):
     """Recheck both post-withdrawal samples against the requested final position."""
     allowed = {"id", "value", "arm", "target", "destination", "destination_m", "place_offset_m", "tolerance_m"}
@@ -93,6 +106,8 @@ def verify(rule, facts, last, evidence=None):
             return ["missing_observation"]
         source = (evidence or {}).get(value.get("observation_id"), {})
         key = {"grasp": "held", "grasp_candidate": "candidate"}.get(kind, kind)
+        if kind == "grasp" and not measured_hold(source):
+            return ["missing_grasp_observation"]
         for field in ("arm", "target"):
             if field in rule and source.get(field) != substitute(rule[field], facts):
                 return [f"wrong_{field}"]

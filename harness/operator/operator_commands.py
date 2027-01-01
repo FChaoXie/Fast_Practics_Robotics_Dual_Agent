@@ -130,6 +130,8 @@ def _parse_command(text):
     # The supervisor binds these labels to a completed closure or lift at the cursor.
     # They never authorize a first lift or confirm a different operation.
     label = " ".join(text.lower().split())
+    if label.rstrip(".") in ("revoke holding", "not held", "object lost"):
+        return dict(mode="revoke_holding", values={})
     if label in ("confirm holding", "confirm holding again", "i confirm the object is held",
                  "i confirm the object is held.", "已确认抓取", "再次确认抓取", "人工确认已抓住物体",
                  "已确认抓住物体",

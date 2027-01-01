@@ -64,7 +64,7 @@ python -m harness doctor --platform piper
 | `piper_left` | 左 PiPER、左腕 Gemini 305、固定 D435i | 单臂部署，`gemini305` 指向左腕 |
 | `piper` | 左、后 PiPER，两台 Gemini 305，一台 D435i | 实际工位的双臂配置，SDK 在首次访问设备时加载 |
 
-`--platform` 也可直接给工位 JSON 路径。切换平台无需修改规划器或任务。当前 118 个名称按 [11 个功能类别](docs/tools.md) 检索，含兼容名。双臂 PiPER 有 114 项满足静态依赖，单臂有 113 项。可用 `./run.sh catalog --platform piper --category viewpoint` 查看视角类。默认 PiPER 缺少直接持物反馈，`grasp_object` 不会发出闭爪命令，试抓、试提与放置请按[架构约定](docs/architecture.md#执行与验收约定)组合。双臂胶囊检测需要两条臂，虚拟接触技能 `probe_sim` 只供仿真使用。按作用检查跨工位覆盖可用 `./run.sh catalog --platform mujoco_dual --compare-with piper`。双臂 MuJoCo 的 102 类作用中，双 PiPER 可静态匹配 100 类，缺少实测探触和接触预演，详见[效果和反馈](docs/effects.md)。已对照原项目 GitHub main 快照 `9674f16`，58 个初始工具加 5 个相关技能名称均已注册。具体差异见[原工具和恢复流程对照](docs/main_parity.md)。实际执行依赖设备是否具备相应功能。例如零臂回放没有机械臂回执，单独固定相机无法执行腕机移动。工位清单能描述现有资源，不能证明硬件在线或动作已经完成。
+`--platform` 也可直接给工位 JSON 路径。切换平台无需修改规划器或任务。当前 120 个名称按 [11 个功能类别](docs/tools.md) 检索，含兼容名。双臂 PiPER 有 114 项满足静态依赖，单臂有 113 项。可用 `./run.sh catalog --platform piper --category viewpoint` 查看视角类。默认 PiPER 缺少直接持物反馈，`grasp_object` 不会发出闭爪命令，试抓、试提与放置请按[架构约定](docs/architecture.md#执行与验收约定)组合。双臂胶囊检测需要两条臂，虚拟接触技能 `probe_sim` 只供仿真使用。按作用检查跨工位覆盖可用 `./run.sh catalog --platform mujoco_dual --compare-with piper`。双臂 MuJoCo 的 102 类作用中，双 PiPER 可静态匹配 100 类，缺少实测探触和接触预演，详见[效果和反馈](docs/effects.md)。已对照原项目 GitHub main 快照 `9674f16`，58 个初始工具加 5 个相关技能名称均已注册。具体差异见[原工具和恢复流程对照](docs/main_parity.md)。实际执行依赖设备是否具备相应功能。例如零臂回放没有机械臂回执，单独固定相机无法执行腕机移动。工位清单能描述现有资源，不能证明硬件在线或动作已经完成。
 
 ```bash
 ./run.sh catalog --platform piper --query view
@@ -165,7 +165,7 @@ It requires `WAITING_INPUT` or a `PAUSED` checkpoint with the original question,
 no queued reply, no outstanding receipt and no motion lock. Camera previews and
 vision services may start. The executor waits for a reply before running any
 task step. An ordinary resume from `PAUSED` may immediately retry a step.
-See [grasp recovery](docs/manipulation.md#rechecking-a-suspended-grasp-before-a-test-lift).
+See [when a human instruction ends](docs/operator-control.md#when-a-human-instruction-ends), [grasp recovery](docs/manipulation.md#rechecking-a-suspended-grasp-before-a-test-lift) and [release decisions and final acceptance](docs/operator-control.md#one-decision-per-grasp).
 
 ### Reply to the current step
 
@@ -173,8 +173,8 @@ At `WAITING_INPUT`, enter a command as the entire reply in the terminal or
 dashboard. The executor applies it to the current job, plan version and question.
 E parses exact commands locally. Prefix a change with `scope=once`, `scope=step`,
 `scope=stage`, `scope=grasp`, `scope=task` or `scope=workcell`. Use `explain conflict`
-to review a proposal. A confirmed holding report can resume the plan when it
-matches a measured visual series. For free-form
+to review a proposal. A confirmed holding decision can resume the plan for
+the matching closure and target. For free-form
 instructions, R gives the latest reply priority over earlier guidance. Named
 commands select one registered tool or skill. Use the parameter names shown
 in its signature. Supply a JSON object for arrays and nested arguments.
@@ -192,6 +192,7 @@ in its signature. Supply a JSON object for arrays and nested arguments.
 | `width_tol_m=1mm` | Propose a jaw opening tolerance for a new grasp, existing pre-lift candidate or fresh review of a completed lift. |
 | `contact_effort_nm=0.3Nm` | Propose a minimum measured contact torque. This does not set the gripper drive torque. |
 | `confirm holding` | Report an observed grasp after a completed close or lift. Read E's conflict report and repeat the command to confirm the same observation. |
+| `revoke holding` | Withdraw the uniquely identified holding decision without moving or opening the gripper. |
 | `confirm skip verify_grasp` or `确认跳过 verify_grasp` | If E offers this specific omission, remove only the standalone summary and attempt the next listed operation once. Its built-in checks still run. |
 | `discard changes` or `撤销提议` | Discard a pending proposal and leave the current step unchanged. |
 | `confirm settings` or `确认修改` | Save the proposed changes without running the step. |
@@ -200,22 +201,24 @@ in its signature. Supply a JSON object for arrays and nested arguments.
 After an execution failure, E first refreshes the observation or diagnoses the
 recorded cause. If necessary, R reviews the evidence before another request for
 help. Recovery uses the original receipt paths, including inside custom skills.
-A completed trial lift is rechecked with fresh observations. The dashboard
+A completed trial lift is matched to its original receipt. E reuses an accepted
+decision for that trial or obtains fresh evidence if a review is still needed. The dashboard
 offers **Recheck only** and **Recheck & continue** for that pending step.
 You can also type `recheck only` or `recheck and continue`. These replies
 require the original completed lift receipt and cannot start a first lift.
 For a completed lift, confirmed review settings affect only new measurements
 of that trial. The dashboard distinguishes the current and original limits.
 Reports include XY and signed Z errors, tracking method and multi-frame scatter.
-An accepted operator report or R's visual report can advance independent
-destination observations without another grasp check. Transport, release and
-insertion still require measured evidence. Neither report repeats a grasp or lift.
+An accepted decision resolves the holding prerequisite for that grasp. It never
+supplies a missing pose, a physical measurement or a final verification result.
+See [observation recovery](docs/recovery.md#resuming-after-a-holding-decision)
+for alternative views and measurements.
 See [restoring holding evidence](docs/manipulation.md#restoring-holding-evidence-after-a-completed-lift).
 
 When a change conflicts with an existing setting, the executor displays the
 proposal and waits for a second reply. Review the values before confirming.
-A different proposal replaces the previous one. Settings review, saving and
-discarding share the current human request budget. The dashboard provides
+A different proposal replaces the previous one. Reviewing, saving and
+discarding settings do not consume another human request. The dashboard provides
 shortcuts for executing one step, saving a change, applying it once or
 discarding it. A confirmation is bound to the question that displayed the
 change. Regular device, motion, receipt and grasp checks still run.
@@ -225,6 +228,8 @@ for units, scope and an example.
 ## 接入模型与改进技能
 
 R 的规划、恢复、验收和复盘提示统一要求使用英文。任务目标与方位提示建议使用英文。机器标识、变量名和原始观测保留原值。针对同一目标更换描述时，在步骤顶层沿用同一个 `target_id`。
+
+FPMA sends `reasoning_effort="high"` for `gpt-6.3-astra` on the default OpenAI Chat Completions endpoint and on `https://api.teamorouter.com/v1/chat/completions`. To use TeamoRouter, set `HARNESS_ENDPOINT` to that full URL and supply its key through `HARNESS_API_KEY` before starting the executor. The selected provider receives the task context and any attached images.
 
 默认 `--planner auto` 以本地步骤或所需效果开局，必要时让模型修订。纯文字目标或 `--planner model` 由模型首轮规划。通过 `HARNESS_MODEL` 指定账号可访问的模型。当前沿用主分支默认名称 `gpt-6.3-astra`，能否调用取决于账号权限和网络。默认 OpenAI 接口按 `HARNESS_API_KEY`、`OPENAI_API_KEY`、密钥文件的顺序读取密钥。密钥文件默认为项目根目录的单行 `apikey.txt`，可用 `HARNESS_API_KEY_FILE` 指定项目外的私密文件。指定其他 `HARNESS_ENDPOINT` 时仅使用显式配置的 `HARNESS_API_KEY`，项目密钥文件不会发往自定义地址。不要在建议、日志或命令中粘贴密钥。本机挂载盘仍显示密钥权限为 777，建议在多人环境中改用外部私密凭据。
 
@@ -246,14 +251,14 @@ R 的规划、恢复、验收和复盘提示统一要求使用英文。任务目
 R 的第一份可执行计划须包含每项带工具名和用途的完整大纲，以及预计总轮数。第二轮可以微调，第三轮起冻结预估。每轮都提醒 R 依据现场调整，原大纲保存在 `reference_outline`。上例中第 1 至 20 轮为 `normal`，第 21 至 30 轮为 `strict`。原有默认前台预算为 3 轮，均为 `strict`。E 同时按剩余模型额度的 80%、50%、30%、10% 分档提醒，给出当前有效证据、未确认目标和最近阻塞。详见[五档进度提醒](docs/autonomy.md#五档进度提醒)。
 
 - [验收](docs/autonomy.md#e-如何判断成功)保留原目标与首份完成条件。E 先核验已知规则，缺少合适验收器时由 R 逐项给出观测引用和理由，再由 E 复查来源。两端高度差只作为测量。
-- [主动试探](docs/autonomy.md#两次定位后如何推进)支持按 `target_id` 关联点云和深度定位。两次估计后优先选择合格试探并根据实测调整。
+- [Active probing](docs/autonomy.md#when-e-stops-measuring-and-acts) uses `target_id` to track progress. E can skip optional reads once the current action has sufficient evidence or select an authorized adjustment after two observations without progress.
 - [放置与角度对齐](docs/manipulation.md)支持 `placement_pose` 计算抓取偏移下的 TCP 目标，`align_objects` 可按可见特征闭环修正偏航或三维姿态。
 
 可另外设置 `--max-rounds` 限制主规划轮数。视觉、几何和通用工具默认针对每个独立故障最多修复 5 次，本地尝试与 R 修订共享次数。修复不扣主轮次，实际模型和工具调用照常计量。详见[变量更新、恢复与离线验证](docs/variable_recovery.md)。
 
 各项上限均可设为零。模型总上限包括规划、逐项验收、诊断及自动在线复盘，显式设置后关闭隐式传输重试。工具计数包括嵌套调用，停止请求例外。人工按新问题计数，用尽时保留原问题，等待 `/extend`。默认值、计数与续跑规则见[预算与日志](docs/recovery.md#预算与日志)。内存条任务无需预填尺寸，见[含工具的大纲和验收边界](docs/autonomy.md#内存条任务的大纲示例)。
 
-任务成功或明确取消后自动触发 C。`auto` 和 `model` 在模型额度允许时将脱敏摘要交给 R 复盘。`local` 只做本地复盘。`critic JOB` 用于查看记录，`--model` 在缺少已保存的模型结果时可能额外调用模型。候选和验证状态见 `automatic.candidates`。`publish_tool(definition=...)` 写入候选事件。按名称发布纯计算工具时需提供测试用例，通过后进入版本库。
+Success and cancellation trigger local Critic review. Use `--experience recommend` to allow a compact hint on an existing planning request. The default is `shadow`. For optional online terminal review, reserve one request with `--max-review-requests 1`. The manual `critic JOB --model` command shares the same reservation. See [Critic controls](docs/critic-experience.md).
 
 ```bash
 ./run.sh release examples/euclidean_distance.json

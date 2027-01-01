@@ -194,6 +194,12 @@ def check_quality(measurement, min_pixels=None, min_valid_fraction=None, max_spr
             raise ValueError(f"Invalid quality threshold {label}")
     gaps = list(measurement.get("gaps", []))
     median = measurement.get("median_m")
+    # A fit or stereo intersection measures a 3D centre, not a sample median.
+    # Check its optical Z without inventing depth statistics or pixel coverage.
+    metric_point = (median is None and measurement.get("source") in ("triangulation", "sensor_depth")
+                    and measurement.get("point_camera_m") is not None)
+    if metric_point:
+        median = measurement["point_camera_m"][2]
     valid = median is not None and np.isfinite(median) and median > 0
     if not valid and not gaps:
         gaps.append("missing_depth")
@@ -207,6 +213,8 @@ def check_quality(measurement, min_pixels=None, min_valid_fraction=None, max_spr
                                      or not 0 <= spread <= max_spread_m):
         gaps.append("max_spread_m")
     result = {"gaps": gaps}
+    if metric_point:
+        result["depth_metric"] = "point_camera_z"
     if max_error_m is not None:
         if reference_m is None or not np.isfinite(reference_m) or reference_m <= 0:
             gaps.append("missing_reference_m")

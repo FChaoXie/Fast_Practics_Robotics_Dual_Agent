@@ -9,12 +9,12 @@ from uuid import uuid4
 import numpy as np
 
 from harness.planner.exploration import ESTIMATES
-from harness.operator.directives import conflict
+from harness.operator.directives import active_policy, camera_conflict, conflict
 from harness.validation.verification import SkillResult, gaps_of
 from harness.skills.compat_tools import image_upload_allowed, record_artifacts, validate_frame_sources
 from harness.runtime.observations import frame_metadata
 from harness.planner.progress import calculation_key, charge, limits
-from harness.runtime.journal import ActionInterrupted, INTERRUPTED_STATES, MotionLocked, Unresolved
+from harness.runtime.journal import ActionInterrupted, INTERRUPTED_STATES, MotionLocked, Unresolved, compact
 from harness.registry.tool_contracts import NON_REPEATABLE
 from harness.motion.action_feedback import MotionCheckGap, needs_dispatch_guard, needs_inter_arm, prepare, record_dispatch, refresh
 
@@ -55,6 +55,18 @@ def _remember_keyframe(ctx, frame):
         frames.pop(next(iter(frames)))
 
 
+def _record_inputs(origin, args):
+    """Carry the leaf view and identity through a wrapper, never its raw image arrays."""
+    frame = args.get("frame")
+    for field in ("arm", "camera"):
+        value = args.get(field) or (frame.get(field) if isinstance(frame, dict) else None)
+        if isinstance(value, str):
+            origin[field] = value
+    for field in ("target", "selector"):
+        if isinstance(args.get(field), (str, dict)):
+            origin[field] = compact(args[field])
+
+
 class NotDispatched(Exception):
     pass
 
@@ -70,6 +82,9 @@ class Invocation:
         self.estimates = estimates
         self.search_scope = search_scope
         self.child = 0
+        self.call_id = self.root_call_id = uuid4().hex
+        self.parent_call_id = None
+        self.region_context = None
         self.dispatch = {}
 
     def event(self, kind, **fields):
@@ -80,9 +95,12 @@ class Invocation:
         replay_only = getattr(self.session, "observation_only", False)
         if replay_only and not self.session.log.has_receipt(self.job["id"], self.path):
             raise NotDispatched(f"observation_only: no completed receipt for {name} at {self.path}")
+        chain = getattr(self.session, "_dispatch_epoch", None)
+        expected = (chain[1] if chain and chain[0] == self.job["id"]
+                    else self.session.log.latest_action(self.cell.id)) if name != "stop_motion" else None
         if name != "stop_motion":
             # A registered context handler can submit a primitive directly.
-            issue = conflict(self.session.catalog, self.job, name, args=args,
+            issue = conflict(self.session.catalog, self.job, name, args=dict(args, arm=device),
                              target_id=(self.search_scope or {}).get("target_id"), path=self.path)
             if issue:
                 raise NotDispatched(issue)
@@ -158,11 +176,30 @@ class Invocation:
             if name != "stop_motion":
                 if self.job.get("execution_profile") != self.cell.execution_profile():
                     return dict(state="NOT_SENT", error="execution_profile_changed")
-                if self.session.log.motion_lock(self.cell.id) or self.session.log.load(self.job["id"])["signal"]:
+                latest = self.session.log.load(self.job["id"])
+                if self.session.log.motion_lock(self.cell.id) or latest["signal"]:
                     return dict(state="NOT_SENT", error="operator control")
+                if any(latest.get(k) != self.job.get(k) for k in ("run_epoch", "checkpoint_version")):
+                    return dict(state="NOT_SENT", error="stale_checkpoint: executor changed before dispatch")
+                if latest.get("human_advice") != self.job.get("human_advice"):
+                    if issue := conflict(self.session.catalog, latest, name, args=dict(args, arm=device),
+                                         target_id=(self.search_scope or {}).get("target_id"), path=self.path):
+                        return dict(state="NOT_SENT", error=issue, dispatch_rejected=True)
             return self.cell.backend.call(device, name, **args)
 
-        receipt = self.session.log.submit(self.cell.id, self.job["id"], self.path, intent, send)
+        from harness.runtime.plan_guard import dispatch_inputs
+        if name != "stop_motion":
+            inputs = dispatch_inputs(self.session, self.job)
+            if inputs:
+                intent["input_versions"] = inputs
+        receipt = self.session.log.submit(self.cell.id, self.job["id"], self.path, intent, send,
+                                          checkpoint=self.job if name != "stop_motion" else None,
+                                          expected_action=expected)
+        # A completed child legitimately changes its own skill's scene. A replay
+        # of an older child must not roll that scene back or absorb a peer's write.
+        if (chain and chain[0] == self.job["id"] and receipt.state != "NOT_SENT"
+                and self.session.log.latest_action(self.cell.id) == receipt.action_id):
+            self.session._dispatch_epoch = (self.job["id"], receipt.action_id)
         record_dispatch(self.job, receipt, device, name)
         self.dispatch.update(action_id=receipt.action_id, dispatch_state=receipt.state)
         if receipt.state == "NOT_SENT" and (receipt.details.get("dispatch_rejected") or receipt.details.get("inter_arm_rejected")):
@@ -203,6 +240,7 @@ class Invocation:
         collect = self.estimates is not None and name in ESTIMATES
         child = Invocation(self.session, self.job, f"{self.path}.{self.child}",
                            estimates=None if collect else self.estimates, search_scope=self.search_scope)
+        child.root_call_id, child.parent_call_id = self.root_call_id, self.call_id
         result = child.invoke(name, args)
         if collect:
             self.estimates.append((name, args, result, ", ".join(gaps_of(result))))
@@ -219,7 +257,13 @@ class Invocation:
         catalog = self.session.catalog
         spec = catalog.specs[name]
         target_id = (self.search_scope or {}).get("target_id")
-        fields = dict(name=name, version=spec.version, path=self.path, args=args,
+        fields = dict(name=name, version=spec.version, path=self.path, args=args, charged=False,
+                      call_id=self.call_id, parent_call_id=self.parent_call_id, root_call_id=self.root_call_id,
+                      operation_id=self.path.split(".")[0], run_epoch=self.job.get("run_epoch"),
+                      phase=self.job.get("phase"),
+                      criteria_version=(self.job.get("phase_contract") or {}).get(
+                          "criteria_version", self.job.get("criteria_version")),
+                      feature=(self.search_scope or {}).get("feature"),
                       canonical=spec.canonical or name, effect=spec.effect, stage=spec.recovery_stage,
                       writes=spec.writes, observation=spec.observation, side_effects=spec.side_effects,
                       output_contract=spec.output, target_id=target_id)
@@ -229,6 +273,19 @@ class Invocation:
             issue = conflict(catalog, self.job, name, args=args, target_id=target_id, path=self.path)
             if issue:
                 raise ValueError(issue)
+            if fields["canonical"] in ("capture", "capture_keyframe", "capture_multi"):
+                policy = active_policy(catalog, self.job)
+                if "allowed_cameras" in policy or "disabled_cameras" in policy:
+                    inv = self.cell.inventory
+                    if fields["canonical"] == "capture_multi":
+                        cameras = args.get("cameras")
+                        if cameras is None:
+                            cameras = inv.candidates("camera")
+                    else:
+                        cameras = [args.get("camera")]
+                    actual = [inv.choose("camera", key) for key in cameras]
+                    if issue := camera_conflict(policy, dict(cameras=actual)):
+                        raise ValueError(issue)
             if getattr(self.session, "observation_only", False):
                 # Check each actual child, including dynamically registered skills.
                 # A guarded contact controller is opened before its nested moves.
@@ -252,10 +309,11 @@ class Invocation:
                     budget["calls"] = max(128, budget["calls"])
             if self.path != "direct" and name != "stop_motion":
                 charge(self.job, "calls")
+                fields["charged"] = True
                 if self.job["task"].get("budget", {}).get("calls") is not None:
                     # Reserve the slot before entering a handler, including
                     # children of a skill interrupted before the next checkpoint.
-                    self.session.log.save(self.job)
+                    self.session.log.save(getattr(self.job, "task_checkpoint", self.job))
             validate_frame_sources(self.session, name, args)
             key = calculation_key(catalog, name, args) if self.path != "direct" else None
             cache = self.job.setdefault("failed_computations", {})
@@ -269,8 +327,30 @@ class Invocation:
             if reading:
                 epoch = self.session.log.latest_action(self.cell.id)
                 pending = self.session.log.outstanding(self.cell.id)
+            canonical = spec.canonical or name
+            if canonical in ("segment", "locate", "measure_region"):
+                from harness.resilience.search_recovery import prepare_regions
+                prepare_regions(self, args.get("frame"))
             try:
                 output = catalog.handlers[name](self, **args)
+            except (RuntimeError, OSError) as exc:
+                # A provider outage can raise before the normal search result exists.
+                # Keep the already computed proposals and the *same* exposure for R.
+                if (canonical == "segment" and self.region_context is not None
+                        and not isinstance(exc, (MotionLocked, ActionInterrupted, Unresolved))):
+                    from harness.skills.compat_tools import stage_search_failure
+                    frame = args.get("frame")
+                    if isinstance(frame, dict) and frame.get("frame_id"):
+                        stage_search_failure(self, frame, args.get("target"), ["segment_unavailable"])
+                        self.job["search_recovery"] = dict(
+                            tool=canonical, target_id=target_id, target=args.get("target"),
+                            frame_id=frame["frame_id"], camera=frame.get("camera"),
+                            reason="segment_unavailable", error=f"{type(exc).__name__}: {exc}"[:240],
+                            instruction="Use a permitted method independent of segment on the current exposure. "
+                                        "Region proposals alone do not identify the target.",
+                            **compact(self.region_context))
+                        self.event("search_recovery", path=self.path, **self.job["search_recovery"])
+                raise
             except (TypeError, ValueError, KeyError, IndexError, ArithmeticError) as exc:
                 if key:
                     if len(cache) >= 128:
@@ -288,22 +368,31 @@ class Invocation:
             if name == "measure_region":
                 from harness.resilience.search_recovery import recover_region
                 recover_region(self, args.get("frame"), {k: v for k, v in args.items() if k != "frame"}, output)
+            if (canonical in ("segment", "locate", "measure_region") and self.region_context
+                    and "regions" in self.region_context and isinstance(output, dict)):
+                output = dict(output, region_proposals=self.region_context["regions"])
             record_artifacts(self.session, name, args, output)
+            if canonical == "discover_regions" and args.get("roi_xyxy") is None:
+                from harness.resilience.search_recovery import remember_regions
+                remember_regions(self, args.get("frame"), output)
             fields["output"] = output
             gaps = tuple(gaps_of(output))
             previous = self.job.get("failure_origin", {})
             if gaps and not (previous.get("path", "").startswith(self.path + ".") and
                              any(gap in previous.get("gaps", ()) for gap in gaps)):
                 origin = dict(tool=name, path=self.path, gaps=gaps, **self.dispatch)
-                for field in ("arm", "camera"):
-                    if isinstance(args.get(field), str):
-                        origin[field] = args[field]
+                _record_inputs(origin, args)
+                if target_id:
+                    origin["target_id"] = target_id
                 self.job["failure_origin"] = fields["origin"] = origin
             if spec.kind == "skill":
                 measured = output.get("measurement", output) if isinstance(output, dict) else {}
                 measured = measured if isinstance(measured, dict) else {}
                 evidence = tuple(filter(None, [measured.get("frame_id"), measured.get("action_id")]))
                 status = "NEED_EVIDENCE" if gaps else ("PARTIAL" if "state" in measured else "VERIFIED")
+                if (not gaps and isinstance(output, dict) and output.get("physical_proof") is False
+                        and output.get("holding_source") in ("operator", "model")):
+                    status = "DECISION"
                 fields["skill"] = SkillResult(self.job["id"], self.path, name, spec.version,
                                               status, gaps, evidence)
             if not gaps and getattr(self.session, "observation_only", False):
@@ -318,12 +407,16 @@ class Invocation:
             # Preserve the leaf and its actual dispatch boundary through nested skills.
             # An unrelated exception raised later by a wrapper starts a new trace.
             origin = getattr(exc, "_fpma_origin", None) or getattr(exc.__cause__, "_fpma_origin", None)
+            if origin and not origin.get("path", "").startswith(self.path + "."):
+                # Some drivers reuse an exception object. Only a descendant can
+                # supply a leaf origin for this invocation, never an earlier read.
+                origin = None
             if not origin:
                 origin = dict(tool=name, path=self.path, exception=type(exc).__name__,
                               detail=str(exc)[:320], **self.dispatch)
-                for field in ("arm", "camera"):
-                    if isinstance(args.get(field), str):
-                        origin[field] = args[field]
+                _record_inputs(origin, args)
+                if target_id:
+                    origin["target_id"] = target_id
                 if isinstance(exc, (TypeError, ValueError, KeyError, IndexError, ArithmeticError)):
                     origin["deterministic"] = True
                 if key:

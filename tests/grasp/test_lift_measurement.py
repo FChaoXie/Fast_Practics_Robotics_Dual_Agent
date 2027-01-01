@@ -195,7 +195,7 @@ class LiftMeasurementTests(TestCase):
     def test_read_only_review_keeps_descriptors_local(self):
         self.bench.dx = [7]
         self.trial()
-        model = Mock(return_value=dict(advice="Inspect the part.", retry_observation=False))
+        model = Mock(return_value=dict(probes=[], advice="Inspect the part.", retry_observation=False))
         self.reply("recheck only", ModelPlanner(model))
         model.assert_called_once()
         history = model.call_args.args[1]["history"]

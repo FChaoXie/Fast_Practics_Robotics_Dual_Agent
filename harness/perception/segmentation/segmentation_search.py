@@ -5,6 +5,7 @@ from harness.planner.advice import is_memory_module, record_search, search_hint,
 from harness.perception.segmentation.segmentation_candidates import evaluate_candidates, search_roi
 from harness.perception.segmentation.segmentation_review import record_segmentation
 from harness.perception.vision import mask_stats
+from harness.perception.models.sam3_prompt import PromptTooLong, short_prompt
 
 
 def _focus_roi(candidate, roi):
@@ -30,7 +31,14 @@ def segment_once(ctx, frame, target, prompt, threshold, predict, *, roi=None, re
         x1, y1, x2, y2 = roi
         # Only the crop goes to the RGB predictor. Do not attach full-frame depth or K.
         view = {"rgb": np.ascontiguousarray(frame["rgb"][y1:y2, x1:x2])}
-    (raw, scores, method, enhanced), cached = predict(view, prompt, threshold, roi)
+    try:
+        prompt, budget = short_prompt(prompt, boxed=box is not None)
+        (raw, scores, method, enhanced), cached = predict(view, prompt, threshold, roi)
+    except PromptTooLong as exc:
+        if ctx is not None:
+            ctx.event("sam3_prompt", path=ctx.path, status="prompt_too_long", limit=exc.limit,
+                      original_tokens=exc.length, attempts=exc.attempts, frame_id=frame.get("frame_id"))
+        raise
     masks = []
     for small in raw:
         if roi is None:
@@ -57,6 +65,10 @@ def segment_once(ctx, frame, target, prompt, threshold, predict, *, roi=None, re
                   prompt=prompt, purpose=purpose, roi_xyxy=roi, box_xyxy=box, direction=direction, advice_id=advice_id,
                   masks=masks, scores=scores, objects=objects, selection=selection,
                   segment_method=method, gaps=gaps)
+    if budget:
+        result["prompt_budget"] = budget
+        if ctx is not None:
+            ctx.event("sam3_prompt", path=ctx.path, status="shortened", frame_id=frame.get("frame_id"), **budget)
     if ctx is not None:
         record_segmentation(ctx, frame, result, threshold, enhanced, cached)
     return result
@@ -77,7 +89,7 @@ def search(ctx, frame, target, threshold, predict, *, box_xyxy=None):
 
     def run(label, prompt, *, cutoff=threshold, **options):
         result = segment_once(ctx, frame, label, prompt, cutoff, predict, advice_id=advice_id, **options)
-        attempts.append(dict(prompt=prompt, purpose=result["purpose"], threshold=cutoff,
+        attempts.append(dict(prompt=result["prompt"], purpose=result["purpose"], threshold=cutoff,
                              roi_xyxy=result["roi_xyxy"], instances=len(result["masks"]),
                              selected_index=result["selection"]["selected_index"], reason=result["selection"]["reason"]))
         return result

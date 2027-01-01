@@ -57,24 +57,24 @@ class Autonomy(unittest.TestCase):
                 with self.assertRaises(LookupError):
                     session.call_tool("run_recipe", task="../configs/piper")
 
-    def test_generate_when_missing_then_verify_locally_and_review_once(self):
-        plan = Mock(return_value=dict(outline=["Use measure to read and check the depth"], estimated_rounds=1,
+    def test_generate_when_missing_then_verify_and_review_locally(self):
+        plan = Mock(return_value=dict(probes=[], outline=["Use measure to read and check the depth"], estimated_rounds=1,
                                       steps=[{"tool":"measure"}], verification={"id":"measured"}))
         self.session.planner = ModelPlanner(plan)
-        review = Mock(return_value={"advice": "test"})
+        review = Mock(return_value={"probes": [], "advice": "test"})
         self.session.review_model = review
         result = self.session.run("inspect part", wait=False)
         self.assertEqual(result.status, "SUCCEEDED", result.reason)
         self.assertTrue(plan.call_args.args[1]["history"]["verification_required"])
         self.assertEqual(self.db.load(result.job_id)["requests"], 1)
-        self.assertEqual(get_review(self.db,result.job_id)["state"],"DONE")
+        self.assertEqual(get_review(self.db,result.job_id)["state"],"LOCAL")
         self.session.resume(result.job_id)
-        review.assert_called_once()
+        review.assert_not_called()
         self.assertIn("resources",plan.call_args.args[1]["catalog"][0])
 
     def test_missing_verification_from_advisor_without_reissue(self):
         advisor = Mock(spec=["plan"])
-        advisor.plan.return_value = dict(verification={"id":"equals", "value":"$feedback.width_m", "target":.023})
+        advisor.plan.return_value = dict(probes=[], verification={"id":"equals", "value":"$feedback.width_m", "target":.023})
         steps = [dict(tool="set_gripper_width", args=dict(width_m=.023)),
                  {"tool":"get_gripper_feedback", "as":"feedback"}]
         r = self.session.run(dict(goal="open", steps=steps), advisor=advisor, wait=False)
@@ -83,7 +83,7 @@ class Autonomy(unittest.TestCase):
         self.assertEqual(len(r.actions),1)
 
     def test_model_cannot_replace_supplied_verdict(self):
-        plan = Mock(return_value=dict(outline=["Use measure to read and check the depth"], estimated_rounds=1,
+        plan = Mock(return_value=dict(probes=[], outline=["Use measure to read and check the depth"], estimated_rounds=1,
                                       steps=[{"tool":"measure"}], verification={"id":"measured"}))
         self.session.planner = ModelPlanner(plan)
         r = self.session.run(dict(goal="grasp",verification=dict(id="grasp")),wait=False)
@@ -99,7 +99,12 @@ class Autonomy(unittest.TestCase):
              dict(id="present", value="$set_gripper_width")),
         ]:
             with self.subTest(step=step):
-                plan = Mock(return_value=dict(outline=[f"Use {step['tool']} to record evidence for verification"],
+                step["step_id"] = "trial"
+                candidate = (dict(step_ref="trial") if step["tool"] != "remember" else
+                             dict(tool="probe_view", target_id="part", feature="center",
+                                  expected_gain="New projection", verify="Measure part center",
+                                  args=dict(camera="left_wrist", T_base_camera=np.eye(4).tolist())))
+                plan = Mock(return_value=dict(probes=[candidate], outline=[f"Use {step['tool']} to record evidence for verification"],
                                               estimated_rounds=1, steps=[step], verification=rule))
                 self.session.planner = ModelPlanner(plan)
                 r = self.session.run("grasp", advisor=None, wait=False)
@@ -111,10 +116,10 @@ class Autonomy(unittest.TestCase):
         for field in ("as", "step_id"):
             with self.subTest(field=field):
                 plan = Mock(side_effect=[
-                    dict(outline=["Cycle the gripper with set_gripper_width and verify the opening with get_gripper_feedback"],
-                         estimated_rounds=2, steps=[{**close, field:"first"}, dict(tool="set_gripper_width",
+                    dict(probes=[dict(step_ref="first")], outline=["Cycle the gripper with set_gripper_width and verify the opening with get_gripper_feedback"],
+                         estimated_rounds=2, steps=[{**close, "step_id":"first", field:"first"}, dict(tool="set_gripper_width",
                           args=dict(arm="left", width_m=.06)), dict(tool="replan")]),
-                    dict(steps=[{**close,field:"second"}, dict(tool="get_gripper_feedback", args=dict(arm="left"))])])
+                    dict(probes=[dict(step_ref="second")], steps=[{**close, "step_id":"second",field:"second"}, dict(tool="get_gripper_feedback", args=dict(arm="left"))])])
                 self.session.planner = ModelPlanner(plan)
                 r = self.session.run(dict(goal="close again", verification=dict(id="equals",
                                      value="$get_gripper_feedback.width_m", target=.01)), wait=False)
@@ -175,10 +180,10 @@ class Autonomy(unittest.TestCase):
         self.cell.config["packages"] = {"offline": True}
         package = "idna==" + wheels[0].name.split("-")[1]
         plan=Mock(side_effect=[
-            {"outline":["Use package_call to decode the domain name and check the output"], "estimated_rounds":2,
+            {"probes": [], "outline":["Use package_call to decode the domain name and check the output"], "estimated_rounds":2,
              "steps":[{"tool":"package_call","as":"out","args":dict(packages=[package],
                       entrypoint="idna:decode", args=["xn--bcher-kva.de"])}]},
-            {"steps":[], "verification":dict(id="equals",value="$out.result",target="bücher.de")}])
+            {"probes": [], "steps":[], "verification":dict(id="equals",value="$out.result",target="bücher.de")}])
         self.session.planner=ModelPlanner(plan)
         r=self.session.run("decode", wait=False)
         self.assertEqual(r.status,"SUCCEEDED",r.reason)
@@ -343,7 +348,7 @@ class Autonomy(unittest.TestCase):
         from harness.resilience.supervision import Supervisor
         from harness.runtime.journal import ActionReceipt
         job = self.session._create({"goal": "diagnose"})
-        model = Mock(return_value={"advice": "inspect feedback", "state":"COMPLETED",
+        model = Mock(return_value={"probes": [], "advice": "inspect feedback", "state":"COMPLETED",
                                    "steps":[{"tool":"move_j"}]})
         supervisor = Supervisor(self.session, advisor=ModelPlanner(model))
         def unresolved():
@@ -362,7 +367,7 @@ class Autonomy(unittest.TestCase):
             info = reasoning({"requests": 13-n, "task":{"budget":{"requests":12}}})
             self.assertEqual(info["remaining_including_current"], n)
             self.assertEqual(info["severity"], level)
-            self.assertIn(str(n),info["round_instruction"])
+            self.assertIn(f"At most {n-1} further main rounds", info["round_instruction"])
         step = dict(tool="preview_motion", args=dict(start=np.eye(4).tolist(),end=np.eye(4).tolist(),samples=2))
         probe = dict(tool="probe_view", args=dict(camera="left_wrist", T_base_camera=np.eye(4).tolist()))
         self.cell.backend.camera_mount = lambda camera: np.eye(4)

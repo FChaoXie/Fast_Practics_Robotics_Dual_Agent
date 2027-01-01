@@ -1,9 +1,11 @@
 """Paired offline evaluation. Only the outer runner can supply independent labels."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from math import isfinite
 from random import Random
 from statistics import fmean, median
+
+from ..accounting import WAITING, request_events
 
 
 def _quantile(values, p):
@@ -100,7 +102,8 @@ def _summary(rows):
     for field in ("capped_s", "autonomous_s", "wait_s", "waits", "model_s", "vision_s",
                   "tools_s", "recovery_s", "critic_s", "async_review_s", "actions", "rework",
                   "model_requests", "input_tokens", "output_tokens", "total_tokens", "critic_tokens",
-                  "critic_token_upper_bound", "opportunities", "recommended", "adopted"):
+                  "critic_token_upper_bound", "experience_bytes", "delivered", "delivery_unknown",
+                  "executed", "verified_gains", "opportunities", "recommended", "adopted"):
         summary["mean_" + field] = _mean(rows, field)
     for metric, num, den in (("coverage", "recommended", "opportunities"),
                              ("adoption", "adopted", "recommended"),
@@ -195,7 +198,11 @@ def evaluate(groups, *, deadline_s=None, bootstrap=1000, seed=0, training_source
     """
     if type(bootstrap) is not int or bootstrap < 0:
         raise ValueError("bootstrap must be a nonnegative integer")
-    groups = {name: [_trial(row, deadline_s) for row in trials] for name, trials in groups.items()}
+    groups = {name: list(trials) for name, trials in groups.items()}
+    unfinished = {name: dict(Counter(row["status"] for row in trials if row.get("status") in WAITING))
+                  for name, trials in groups.items()}
+    groups = {name: [_trial(row, deadline_s) for row in trials if row.get("status") not in WAITING]
+              for name, trials in groups.items()}
     rows = [row for group in groups.values() for row in group]
     training = set(training_sources)
     if training and any(not r.get("source") or r["source"] in training for r in rows):
@@ -223,7 +230,7 @@ def evaluate(groups, *, deadline_s=None, bootstrap=1000, seed=0, training_source
             report["family_macro"][g] = {k: _mean(families, k)
                                           for k in ("independent_success_rate", "mean_capped_s")}
         reports.append(report)
-    return dict(cohorts=reports, bootstrap=bootstrap, bootstrap_seed=seed)
+    return dict(cohorts=reports, unfinished=unfinished, bootstrap=bootstrap, bootstrap_seed=seed)
 
 
 def trial_from_trace(events):
@@ -238,14 +245,29 @@ def trial_from_trace(events):
         trial.setdefault("query_ms", [e["elapsed_ms"] for e in lookups if "elapsed_ms" in e])
         trial.setdefault("critic_token_upper_bound", sum(e.get("tokens", 0) for e in lookups))
         trial.setdefault("opportunities", len(lookups))
-        sent = [e["request"] for e in lookups if e.get("tokens") and (e.get("advice") or {}).get("tool")]
+        from harness.analysis.experience.evidence import project, prepare
+        from harness.analysis.experience.summary import _recommendations
+        rows = [project(e, e.get("seq", i + 1)) for i, e in enumerate(events)]
+        prepare(rows)
+        ledger = _recommendations(rows)
+        trial.setdefault("experience_bytes", sum(r["reserved_bytes"] for r in ledger))
+        trial.setdefault("delivered", sum(r["delivery"] == "received" for r in ledger))
+        trial.setdefault("delivery_unknown", sum(r["delivery"] == "unknown" for r in ledger))
+        trial.setdefault("executed", sum(bool(r["executed_seq"]) for r in ledger))
+        trial.setdefault("verified_gains", sum(r["verified_gain"] is True for r in ledger))
+        sent = [r["request"] for r in ledger if r["tokens"] and r["tool"] and r["delivery"] in (None, "received")]
         trial.setdefault("recommended", len(sent))
         adopted = [e["adopted"] for e in answers if e.get("request") in sent and type(e.get("adopted")) is bool]
         if len(adopted) == len(sent):
             trial.setdefault("adopted", sum(adopted))
     # Only combine provider counts when every logical request has a usage receipt.
-    requests = sum(e["kind"] == "reasoning_request" for e in events)
-    if requests and len(answers) == requests:
+    requests = request_events(events)
+    if requests:
+        trial.setdefault("model_requests", len(requests))
+    if requests and all(r.get("request_id") for r in requests):
+        results = {e["request_id"]: e for e in events if e["kind"] == "reasoning_result" and e.get("request_id")}
+        answers = [results[r["request_id"]] for r in requests if r["request_id"] in results]
+    if requests and len(answers) == len(requests):
         for key, alternative in (("input_tokens", "prompt_tokens"), ("output_tokens", "completion_tokens")):
             usage = [e.get("usage") or {} for e in answers]
             counts = [row.get(key, row.get(alternative)) for row in usage]

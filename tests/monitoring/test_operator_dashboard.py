@@ -39,7 +39,8 @@ class OperatorDashboardTests(TestCase):
                         "confirm holding", "confirm settings", "confirm execute once",
                         "discard changes", "执行一次", "确认修改", "确认执行一次"):
             with self.subTest(command=command):
-                self.log.save(self.job)
+                current = self.log.load("task")
+                self.log.save(dict(self.job, checkpoint_version=current["checkpoint_version"]))
                 reply = dict(action="advise", text=command, job="task", version=4, question="q4")
                 with self.assertRaises(ValueError):
                     self.ui.control(dict(reply, question="old"))

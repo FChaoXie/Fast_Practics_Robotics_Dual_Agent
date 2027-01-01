@@ -5,6 +5,7 @@ from unittest import TestCase
 from examples.pick_place_offline import RED
 from harness.operator.operator_checks import offer
 from harness.operator.operator_commands import parse_command
+from harness.runtime.journal import StaleCheckpoint
 from tests.operator_controls import test_operator_commands as fixtures
 
 
@@ -52,8 +53,12 @@ class OperatorChecks(TestCase):
         self.assertIn("pending step is verify_grasp", result.reason)
         self.assertEqual(len(self.bench.writes), 1)
         original["steps"][2]["args"]["lift_m"] = .010
-        self.log.save(original)
-        result = self.reply(state, "confirm skip verify_grasp")
+        with self.assertRaises(StaleCheckpoint):
+            self.log.save(original)
+        current = self.log.load(result.job_id)
+        current["steps"][2]["args"]["lift_m"] = .010
+        self.log.save(current)
+        result = self.reply(result, "confirm skip verify_grasp")
         self.assertIn("confirm skip verify_grasp", result.reason)
         self.assertEqual(len(self.bench.writes), 1)
         self.advisor.plan.assert_not_called()

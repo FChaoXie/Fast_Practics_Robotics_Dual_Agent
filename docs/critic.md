@@ -6,12 +6,11 @@
 
 执行器把 `SUCCEEDED` 或 `CANCELLED`、最终事件和复盘请求放进同一个 SQLite 事务，使用任务 ID 和结束版本去重。一次人工等待、暂停、恢复、动作对账或 `call` 工具调用均不会触发终态复盘。重新打开同一已结束任务不会重发复盘请求。
 
-本地 C 从本次任务的事件中找出首次偏差、相关工具版本、重复失败、人工介入和验收结果。在线模式下，C 将脱敏后的摘要、事件序号、目标、验收条件和工具版本送给 R，要求解释原因、给出证据、复用建议、收益、风险、回退建议和候选测试。长轨迹保留首尾片段、首次偏差以及中间的故障、底层工具、回执、恢复决策和已匹配的人工建议，并注明省略条数。不会附上原始图像。R 的响应只进入复盘和离线验证，不会提交新动作。
+C produces a local report even when all execution requests have been spent. New jobs default to zero online review requests. For an optional online review, use `--max-review-requests 1` with a model-enabled planner. With `--max-model-requests 100`, execution gets 99 requests and the review gets at most one. A task with no explicit overall ceiling keeps the normal execution allowance. Changing a total through operator controls includes any existing reservation.
 
-- `--planner local` 只做本地复盘。离线结果为 `LOCAL`，不会在下次联机时自动上传。
-- 命令行的 `--planner auto`（默认）与 `--planner model` 都配置在线复盘，在额度允许时，前台只执行本地步骤也可能触发在线复盘。常规 `JsonModel` 和文件数据库使用独立进程，调用端可直接返回。Python 可通过 `ToolSession(..., review_model=callable)` 注入独立模型。内存台账和注入的普通函数在结果提交后同步处理。
-- 执行阶段的 `reasoning_requests` 单独统计实际规划请求，`planning_rounds` 包含本地规划。复盘耗时、向 R 请求次数及服务返回的令牌用量保存在 `automatic.accounting`。默认复盘独立计量，前台的一次逻辑请求可能包含传输层重试。
-- 指定 `run --max-model-requests N` 或设置 `budget.include_review=true` 时，自动复盘只能使用前台剩余额度。每次领取在线复盘任务占用一个名额，包括可能已经发送过的中断请求。显式命令行上限关闭传输层隐式重试。无额度时保留本地复盘，状态为 `LOCAL`，原因为 `model_budget_exhausted`。另行手动执行 `critic JOB --model` 属于单独请求，不受本次运行额度限制。
+C uses the reservation only for unresolved problems with repeated failures, significant recovery work or conflicting evidence. The online input contains bounded statistics and evidence references, with up to 4,096 bytes of context and a 768-token completion limit on the built-in client. The local report retains the full evidence. A model response is an unverified hypothesis and cannot register a skill, update an acceptance label or trigger actions.
+
+Legacy jobs with an existing shared review allowance can spend only the remaining total. Reattachment does not enlarge that total. `--planner local` remains offline.
 
 ## 查看结果和恢复后台工作
 
@@ -20,9 +19,7 @@
 ./run.sh critic JOB_ID
 ```
 
-普通 `critic` 命令只查看结果，任务结束时不需要手动调用。`automatic` 中的 `local` 是规则报告，`model` 是 R 的答复，`candidates` 是待评审的候选。状态 `PENDING`、`RUNNING`、`RETRY`、`DONE` 分别表示排队、处理中、稍后重试和在线复盘完成。旧任务或未结束的任务没有终态复盘记录。
-
-Automatic review defaults to one online attempt. Set `run --max-review-requests 0` for local analysis only. A positive value above one permits additional attempts subject to the global cap. A lost response or an expired ten-minute lease still spends its attempt. Explicitly permitted retries use exponential backoff. The worker disables implicit transport retries.
+The plain command reads the report. `critic JOB_ID --model` reuses the saved response or attempts the same due, authorized queue entry. It cannot open a new review slot. Inspect `automatic.accounting` for the reserved request, outcome, elapsed time and reported usage. A worker records its claim before delivery. A timeout or uncertain delivery preserves the local report and prevents a second paid attempt.
 
 通常无需干预。如需单独处理积压的队列，在同一模型配置下执行以下命令。省略 `--online` 时只处理到期的离线任务。
 
@@ -32,7 +29,7 @@ Automatic review defaults to one online attempt. Set `run --max-review-requests 
 
 ## 候选验证与版本
 
-C 和 R 的候选进入台账的 `review_candidates`，内容相同且验证记录相同的候选共享 ID。候选和发布目录分开管理。控制器和正在运行的会话不会自动加载新版本。
+Local rule-based candidates retain their validation records in `review_candidates`. Online hypotheses are excluded. Activation still requires a separate explicit command.
 
 | 状态 | 含义 |
 | --- | --- |

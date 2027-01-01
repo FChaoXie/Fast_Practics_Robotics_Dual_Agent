@@ -23,6 +23,17 @@ CHECK = {"tool": "check_quality", "args": {"measurement": "$measure",
          "criteria": {"reference_m": .4, "max_error_m": .001}}}
 
 
+def action_plan(*steps, **fields):
+    """Reference each modeled physical step once, retaining its original position."""
+    rows, probes = [], []
+    for step in steps:
+        if step["tool"] in {"move_j", "probe_view", "set_gripper_width", "pick_object"}:
+            step = dict(step, step_id=f"action_{len(rows)}")
+            probes.append(dict(step_ref=step["step_id"]))
+        rows.append(step)
+    return dict(steps=rows, probes=probes, **fields)
+
+
 class Contracts(unittest.TestCase):
     def setUp(self):
         self.db = Journal(":memory:")
@@ -35,7 +46,7 @@ class Contracts(unittest.TestCase):
         c = self.s.catalog
         self.assertEqual(len(CATEGORIES), 11)
         self.assertEqual(set(c.specs), set(CATEGORY))
-        self.assertEqual(len(c.specs), 118)
+        self.assertEqual(len(c.specs), 120)
         for category, label in CATEGORIES.items():
             group = self.s.search(category=category)
             self.assertTrue(group)
@@ -94,8 +105,10 @@ class Contracts(unittest.TestCase):
                 for move in (False, True):
                     with self.subTest(goal=goal, ref=ref, move=move):
                         checks = [dict(criterion=i, satisfied=True, evidence=[ref], reason="matches") for i in range(4)]
-                        model = Mock(side_effect=[dict(steps=([MOVE] if move else []) + [step]),
-                                                 dict(assessment=dict(success=True, checks=checks))])
+                        plan = action_plan(MOVE, step) if move else dict(steps=[step], probes=[],
+                            blocker=dict(reason="No verified receptacle pose", missing=["socket B pose"]))
+                        model = Mock(side_effect=[plan,
+                                                 dict(probes=[], assessment=dict(success=True, checks=checks))])
                         s = ToolSession(self.cell, journal=self.db, planner=ModelPlanner(model, require_plan=False))
                         result = s.run_task(dict(goal=goal))
                         self.assertEqual(result.status, "REVIEW", result.reason)
@@ -190,7 +203,7 @@ class Contracts(unittest.TestCase):
                     verification=dict(id="region_quality_v1", value="$measure", criteria=CHECK["args"]["criteria"]),
                     budget=dict(local_retries=0, replans=1))
         def repair(*steps):
-            advisor = ModelPlanner(Mock(return_value=dict(steps=list(steps))), require_plan=False)
+            advisor = ModelPlanner(Mock(return_value=action_plan(*steps)), require_plan=False)
             return self.s.run(task, advisor=advisor, wait=False)
         with patch.object(self.cell.backend, "call", side_effect=inaccurate):
             blocked = repair(WRITE, CHECK)
@@ -219,7 +232,9 @@ class Contracts(unittest.TestCase):
     def test_paid_cap_shown_separately_from_main_progress(self):
         info = reasoning(dict(task=dict(budget=dict(requests=50)), main_rounds=30, requests=47,
                               request_counts={"main": 30, "repair": 17}))
-        self.assertEqual(info["remaining_including_current"], 21)
+        self.assertEqual(info["remaining_including_current"], 4)
+        self.assertIsNone(info["rounds_limit"])
+        self.assertEqual(info["severity"], "strict")
         self.assertEqual(info["requests_remaining"], 3)
         self.assertEqual(info["effective_main_remaining"], 3)
         self.assertEqual(info["request_pressure"], "strict")
@@ -231,7 +246,7 @@ class Contracts(unittest.TestCase):
         self.assertNotEqual(r.status, "SUCCEEDED")
 
     def test_unrelated_motion_cannot_prove_a_gripper_command(self):
-        plan = dict(steps=[MOVE, READ], verification=dict(id="equals", value="$jaw.width_m", target=.04))
+        plan = action_plan(MOVE, READ, verification=dict(id="equals", value="$jaw.width_m", target=.04))
         s = ToolSession(self.cell, journal=self.db, planner=ModelPlanner(Mock(return_value=plan), require_plan=False))
         result = s.run_task(dict(goal="Open the gripper"))
         self.assertEqual(result.status, "REVIEW", result.reason)
@@ -243,8 +258,8 @@ class Contracts(unittest.TestCase):
         task = example_task()
         args = task["steps"][0]["args"]
         args.pop("destination")
-        plan = dict(steps=[{"tool": "pick_object", "as": "carry", "args": args}], verification={"id": "grasp"})
-        verdict = dict(assessment=dict(success=True, checks=[
+        plan = action_plan({"tool": "pick_object", "as": "carry", "args": args}, verification={"id": "grasp"})
+        verdict = dict(probes=[], assessment=dict(success=True, checks=[
             dict(criterion=0, satisfied=True, evidence=["$carry.held"], reason="Still held")]))
         s = ToolSession(self.cell, journal=self.db, planner=ModelPlanner(Mock(side_effect=[plan, verdict]), require_plan=False))
         r = s.run_task(dict(goal="Place the red object at its destination", budget=task["budget"]))
@@ -255,7 +270,7 @@ class Contracts(unittest.TestCase):
         for step, ref in [({"tool": "measure", "args": {"selector": {
                             "lower": [0, 0, 0], "upper": [255, 255, 255]}}}, "$measure"),
                           ({"tool": "run_recipe", "args": {"task": "preview"}}, "$run_recipe.result.T_camera_candidate")]:
-            model = Mock(side_effect=[dict(steps=[MOVE, step]), dict(assessment=dict(success=True, checks=[
+            model = Mock(side_effect=[action_plan(MOVE, step), dict(probes=[], assessment=dict(success=True, checks=[
                 dict(criterion=i, satisfied=True, evidence=[ref], reason="matches") for i in range(4)]))])
             s = ToolSession(self.cell, journal=self.db, planner=ModelPlanner(model, require_plan=False))
             r = s.run_task(dict(goal="Install the selected part"))
@@ -264,13 +279,13 @@ class Contracts(unittest.TestCase):
             self.assertTrue(self.db.load(r.job_id)["observation_sources"][step["tool"]]["supplemental"])
 
     def test_evidence_from_attached_post_action_image_can_support_assembly_review(self):
-        plan = dict(steps=[MOVE, {"tool": "capture", "as": "f"},
-                           {"tool": "inspect_image", "args": {"image": "$f"}, "as": "photo"}])
+        plan = action_plan(MOVE, {"tool": "capture", "as": "f"},
+                           {"tool": "inspect_image", "args": {"image": "$f"}, "as": "photo"})
         def review(prompt, context):
             criteria = context["history"]["completion"]["criteria"]
             self.assertEqual(len(criteria), 4)
             self.assertIn("photo", context["history"]["completion"]["evidence"])
-            return dict(assessment=dict(success=True, checks=[
+            return dict(probes=[], assessment=dict(success=True, checks=[
                 dict(criterion=i, satisfied=True, evidence=["$photo"], reason="Visible in supplied synthetic image")
                 for i in range(len(criteria))]))
         model = Mock(side_effect=lambda *args: plan if "Do not issue steps" not in args[0] else review(*args))
@@ -279,9 +294,9 @@ class Contracts(unittest.TestCase):
         self.assertEqual(r.status, "SUCCEEDED", r.reason)
 
     def test_image_queue_flag_is_not_a_visual_outcome(self):
-        plan = dict(steps=[MOVE, {"tool": "capture", "as": "f"},
-                           {"tool": "inspect_image", "args": {"image": "$f"}, "as": "photo"}])
-        model = Mock(side_effect=[plan, dict(assessment=dict(success=True, checks=[
+        plan = action_plan(MOVE, {"tool": "capture", "as": "f"},
+                           {"tool": "inspect_image", "args": {"image": "$f"}, "as": "photo"})
+        model = Mock(side_effect=[plan, dict(probes=[], assessment=dict(success=True, checks=[
             dict(criterion=i, satisfied=True, evidence=["$photo.upload_status"], reason="queued") for i in range(4)]))])
         s = ToolSession(self.cell, journal=self.db, planner=ModelPlanner(model, require_plan=False))
         r = s.run_task(dict(goal="安装开关", constraints={"allow_image_upload": True}))
@@ -300,10 +315,10 @@ class Contracts(unittest.TestCase):
         if not (ROOT / ".vendor/wheels/urllib3-2.5.0-py3-none-any.whl").is_file():
             self.skipTest("optional offline urllib3 wheel")
         self.cell.config["packages"] = {"offline": True}
-        plan = dict(steps=[{"tool": "package_call", "as": "out", "args": dict(
+        plan = dict(probes=[], steps=[{"tool": "package_call", "as": "out", "args": dict(
             packages=["urllib3==2.5.0"], entrypoint="urllib3.util:parse_url",
             args=["https://example.invalid/offline"])}])
-        check = dict(steps=[], verification=dict(id="equals", value="$out.result.4", target="/offline"))
+        check = dict(probes=[], steps=[], verification=dict(id="equals", value="$out.result.4", target="/offline"))
         model = Mock(side_effect=[plan, check])
         s = ToolSession(self.cell, journal=self.db, planner=ModelPlanner(model, require_plan=False))
         r = s.run_task(dict(goal="Decode the path"))

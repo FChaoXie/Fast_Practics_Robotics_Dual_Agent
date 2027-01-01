@@ -8,6 +8,7 @@ Run from the repository root with the project Python environment.
 
 ```bash
 ./run.sh python -m tools.offline_experiment
+./run.sh python -m tools.offline_experiment --cold-start
 ./run.sh python -m tools.offline_experiment --raw > /tmp/fpma-trials.json
 ./run.sh python -m tools.offline_experiment --input /tmp/fpma-trials.json
 ```
@@ -16,10 +17,14 @@ The runner freezes results from a separate set of generated images before testin
 
 - A receives the original local retry policy.
 - B also receives a short warning based on the training failures.
-- C receives the filtered recommendation in up to 240 tokens at startup or 160 at resume, using a conservative UTF-8 byte ceiling.
+- C receives one filtered recommendation or warning of at most 96 UTF-8 bytes.
 - D preserves C's visible decisions and adds aggregate evidence for this offline experiment only.
 
-### One measured warm run
+### Single-source comparison
+
+The `--cold-start` fixture freezes one synthetic pick-and-place job with two independently checked read methods on a cluttered image. Test seeds are held out. The deterministic policy sees whether clutter is present and which methods are available. A and B omit the method suggestion. C and D use the same singleton selection, and only D includes detailed evidence. The evaluation separates 16 starts and two resumes. Inspect the false-pass count before interpreting any reduction in retries. This fixture does not establish a production benefit.
+
+### Earlier warm run under the previous budgets
 
 Each group had 32 held-out scenes and two seeds per scene. The time columns include Python initialization of the individual synthetic scene, ranking, image processing, policy actions and independent checks. The capped cost assigns the full second to each unsuccessful trial. All 47 successful trials were common to the four groups.
 

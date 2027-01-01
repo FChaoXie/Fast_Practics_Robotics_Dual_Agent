@@ -71,3 +71,9 @@ htmlcov/
 *.ggml
 *.ckpt.*
 /api_key*.txt
+
+# Keep Python model adapters in source control, never the local model assets.
+!harness/perception/models/
+harness/perception/models/*
+!harness/perception/models/*.py
+/apikey*.txt

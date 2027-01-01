@@ -44,7 +44,7 @@ def capture(camera="left_wrist", target="RAM stick", advice=None, output=ROOT/"o
                 print("The hint did not match this camera and target. Searching the full image.", flush=True)
         result = Invocation(session, job, "direct").invoke("segment", dict(frame=frame, target=target))
         report = compact({k: v for k, v in result.items() if k != "masks"})
-        regions = result.get("search_recovery", {}).get("regions", {}).get("candidates", [])
+        regions = result.get("region_proposals", {}).get("candidates", [])
         if regions and result["gaps"]:
             # Preview one proposal locally. Do not turn a box-conditioned mask
             # into evidence of identity or replace the initial failed search.

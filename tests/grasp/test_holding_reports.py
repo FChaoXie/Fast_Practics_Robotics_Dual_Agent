@@ -85,7 +85,9 @@ class HoldingReportTests(TestCase):
         self.assertNotIn("lift", job["grasp_baselines"]["left"])
         # A previous successful lift stays in the history if a later check
         # failed. The report must not recreate a currently valid proof.
-        self.assertEqual(job["facts"].get("probe_lift"), self.original["facts"].get("probe_lift"))
+        self.assertNotIn("probe_lift", job["facts"])
+        archived = job.get("historical_facts", {}).get("probe_lift", {})
+        self.assertEqual(archived.get("value"), self.original["facts"].get("probe_lift"))
         self.assertFalse(any(row.get("held") and row.get("arm") == "left"
                              for row in job["evidence"].values()))
         self.assertEqual(job["human"], self.original["human"])
@@ -106,7 +108,7 @@ class HoldingReportTests(TestCase):
     def test_observation_plan_must_not_authorize_motion_or_repeated_contact_checks(self):
         self.pending()
         self.reply("已确认抓取")
-        model = Mock(return_value=dict(steps=[POSE, dict(tool="get_gripper_feedback", args=dict(arm="left")),
+        model = Mock(return_value=dict(probes=[], steps=[POSE, dict(tool="get_gripper_feedback", args=dict(arm="left")),
                                                RELEASE]))
         saved = self.reply("confirm holding", ModelPlanner(model))
         self.assert_report(saved, "operator", ["geometry"])
@@ -249,7 +251,7 @@ class HoldingReportTests(TestCase):
     @staticmethod
     def review(prompt, payload):
         frame = payload["history"]["failure"]["observation"]["frame_id"]
-        return dict(visual_grasp="held", frame_id=frame, retry_observation=True,
+        return dict(probes=[], visual_grasp="held", frame_id=frame, retry_observation=True,
                     observation_steps=[POSE, RELEASE])
 
     def test_positive_image_review_skips_the_extra_e_retry(self):
@@ -270,7 +272,7 @@ class HoldingReportTests(TestCase):
 
     def test_no_image_or_unmatched_frame_cannot_supply_a_visual_report(self):
         for allowed, response in ((False, self.review),
-                                  (True, lambda *_: dict(visual_grasp="held", frame_id="unseen")),
+                                  (True, lambda *_: dict(probes=[], visual_grasp="held", frame_id="unseen")),
                                   (True, lambda *_: dict(held=True))):
             with self.subTest(upload=allowed, response=response):
                 self.bench = self.cell.backend = ThinSample()
@@ -279,12 +281,24 @@ class HoldingReportTests(TestCase):
                 self.assertNotIn("holding_report", job)
                 self.assertNotIn("lift", job["grasp_baselines"]["left"])
 
-    def test_nested_report_and_contact_review_never_replay_the_parent(self):
+    def test_nested_confirmation_continues_only_the_remaining_placement(self):
         self.pending(nested=True)
         self.reply("confirm holding")
-        job = self.reply("confirm holding")
-        self.assert_report(job, "operator", [])
-        self.assertEqual(self.bench.reads, self.reads)
+        self.assertTrue(self.log.advise(self.job_id, self.result.version, self.result.question_id, "confirm holding"))
+        result = self.session().follow(self.job_id, advisor=None, wait=False)
+        self.assertEqual(result.status, "SUCCEEDED", result.reason)
+        self.assertEqual(list(result.actions[:len(self.actions)]), list(self.actions))
+        self.assertEqual([op for op, _ in self.bench.writes[len(self.writes):]],
+                         ["move_l", "move_l", "set_gripper_width", "move_l"])
+        self.assertEqual(sum(".lift." in row["path"] for row in result.actions), 1)
+        self.assertEqual(sum(".close." in row["path"] for row in result.actions), 1)
+        decisions = [e for e in self.log.events(self.job_id) if e["kind"] == "holding_decision_reused"]
+        self.assertEqual(len(decisions), 1)
+        self.assertFalse(decisions[0]["physical_proof"])
+        self.assertNotIn("left", self.log.load(self.job_id)["holding_decisions"])
+
+    def test_nested_contact_review_never_replays_the_parent(self):
+        self.pending(nested=True)
         proposal = self.reply("width_tol_m=0.9mm")
         self.assertEqual(proposal["operator_update"]["decision"], "confirm", self.result.reason)
         reviewed = self.reply("confirm execute once")
@@ -334,7 +348,7 @@ class HoldingReportTests(TestCase):
         def read_extra(ctx):
             return ctx.call("get_gripper_feedback", arm="left")
 
-        model = Mock(return_value=dict(steps=[dict(tool="read_extra")]))
+        model = Mock(return_value=dict(probes=[], steps=[dict(tool="read_extra")]))
         with patch.object(self, "session", return_value=session):
             saved = self.reply("confirm holding", ModelPlanner(model))
         self.assert_report(saved, "operator", [])

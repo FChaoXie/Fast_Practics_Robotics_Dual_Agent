@@ -9,9 +9,10 @@ import numpy as np
 
 from harness.analysis.evaluation import evaluate
 from harness.analysis.recommendation import project, select
+from harness.analysis.recommendation.projection import fit, method
+from harness.analysis.recommendation.ranking import singleton
 from harness.registry.catalog import Catalog
 from harness.runtime.cell import Inventory
-from harness.runtime.journal import encode
 
 _FAMILIES = ("localization", "pick_place", "assembly", "inspection")
 _CASES = ("clean", "clutter", "occluded", "recapture", "missing_sensor",
@@ -85,21 +86,30 @@ def _freeze(catalog):
     return rows
 
 
-def _advice(group, history, available, resume):
+def _advice(group, history, available, *, clutter):
     if group == "A":
         return {}, 0
-    # Only one normalized error is possible in this fixture.
+    options = dict(allowed=available, stage=_STAGE, effect=_EFFECT)
+    cold = len({r["job_id"] for r in history}) == 1
+    if cold:
+        # A paired synthetic fixture has two labelled read-only choices in one job.
+        # Clutter is visible in the current frame without consulting ground truth.
+        if not clutter:
+            return {}, 0
+        choice = singleton(history, **options, error=None, has_box=False)
+        if group == "B" or not choice:
+            if any(r["canonical"] == "blob_center" and r["missing"] for r in history):
+                return fit(dict(n=1, risk="Blob center missed in clutter."), 96)
+            return {}, 0
+        tool, mode, n = choice
+        compact, cost = method(tool, mode, "center", n, "passed", 96)
+        if group == "D":
+            return fit(dict(compact, statistics=[{k: r[k] for k in ("canonical", "outcome", "elapsed_ms")}
+                                                  for r in history]), 4096)
+        return compact, cost
     risk = "target_not_found" if sum(r["missing"] for r in history) >= 2 else None
-    ranked = [] if group == "B" else select(history, allowed=available, stage=_STAGE, effect=_EFFECT)
-    compact, cost = project(ranked, stage=_STAGE, limit=160 if resume else 240, risk=risk)
-    if group == "D" and compact.get("tool"):
-        # Keep even the fallback and warning identical to C when its budget is tight.
-        shown = 2 if "alternative" in compact else 1
-        detail, _ = project(ranked[:shown], stage=_STAGE, limit=4096, risk=risk, detail=True)
-        cost -= len(encode(compact).encode())
-        compact["statistics"] = detail["statistics"]
-        cost += len(encode(compact).encode())
-    return compact, cost
+    ranked = [] if group == "B" else select(history, **options)
+    return project(ranked, stage=_STAGE, limit=4096 if group == "D" else 96, risk=risk, detail=group == "D")
 
 
 def _simulate(family, point, truth, resume):
@@ -131,7 +141,7 @@ def _run(catalog, group, history, family, case, seed):
     matches = catalog.effect_providers(inventory, effect=_EFFECT)["matches"]
     available = {(s["canonical"], s["version"]): s["name"] for s in matches}
     query_start = perf_counter() - start
-    advice, cost = _advice(group, history, available, resume)
+    advice, cost = _advice(group, history, available, clutter=bool((frame == 2).any()))
     query_end = perf_counter() - start
 
     # The same deterministic policy sees only its allowed context in every arm.
@@ -173,14 +183,19 @@ def _run(catalog, group, history, family, case, seed):
                 choices=1, first_passes=int(len(calls) == 1 and label), switches=int(switched),
                 recovered=int(switched and label), rework=len(calls)-1, actions=len(actions),
                 model_requests=0, input_tokens=0, output_tokens=0, critic_tokens=0,
-                critic_token_upper_bound=cost, methods=calls, simulated_actions=actions, target=target)
+                experience_bytes=cost, critic_token_upper_bound=cost, methods=calls, simulated_actions=actions, target=target)
 
 
-def pilot():
+def pilot(*, cold_start=False):
     catalog = _catalog()
     frozen = _freeze(catalog)
+    if cold_start:
+        # Freeze one earlier job from one family. No test seed contributes to the index.
+        family = "pick_place"
+        frozen = {family: [dict(r, job_id=r["scene"]) for r in frozen[family]
+                           if r["scene"] == f"training/{family}/{_CASES.index('clutter')}"]}
     groups = {g: [] for g in "ABCD"}
-    for family_index, family in enumerate(_FAMILIES):
+    for family_index, family in enumerate(frozen):
         cases = _CASES + ("resume",) if family == "pick_place" else _CASES
         for index, case in enumerate(cases):
             for seed in (101 + 30 * family_index + 2 * index, 102 + 30 * family_index + 2 * index):
@@ -194,11 +209,12 @@ def pilot():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, help="External paired JSON trials instead of the synthetic pilot")
+    parser.add_argument("--cold-start", action="store_true", help="Freeze a single synthetic training job")
     parser.add_argument("--raw", action="store_true", help="Print input trial records instead of the report")
     parser.add_argument("--bootstrap", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
-    data = json.loads(args.input.read_text(encoding="utf-8")) if args.input else pilot()
+    data = json.loads(args.input.read_text(encoding="utf-8")) if args.input else pilot(cold_start=args.cold_start)
     if args.raw:
         print(json.dumps(data, allow_nan=False))
         return

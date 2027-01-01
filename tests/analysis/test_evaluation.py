@@ -13,6 +13,22 @@ def paired(a, c, **kw):
 
 
 class EvaluationTests(unittest.TestCase):
+    def test_single_source_cold_start_keeps_same_trials_and_short_context(self):
+        from tools.offline_experiment import pilot
+
+        frozen = pilot(cold_start=True)
+        self.assertEqual(len(frozen["training_sources"]), 1)
+        self.assertEqual(len(evaluate(**frozen, bootstrap=10)["cohorts"]), 2)
+        groups = frozen["groups"]
+        self.assertTrue(any(r["recommended"] for r in groups["C"]))
+        for a, b, c, d in zip(*(groups[k] for k in "ABCD")):
+            self.assertEqual(len({(r["scene"], r["seed"]) for r in (a, b, c, d)}), 1)
+            self.assertEqual(a["experience_bytes"], 0)
+            self.assertEqual(b["recommended"], 0)
+            self.assertEqual(c["methods"], d["methods"])
+            self.assertLessEqual(c["experience_bytes"], 96)
+            self.assertLessEqual(c["experience_bytes"], d["experience_bytes"])
+
     def test_pilot_policy_branches_without_training_leakage_or_redoing_the_grasp(self):
         from tools.offline_experiment import pilot
 

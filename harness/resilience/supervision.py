@@ -9,17 +9,14 @@ import time
 
 from harness.grasp import holding_reports
 from harness.operator import operator_checks
-from harness.resilience import recovery_review
-from harness.planner.planning import JsonModel, LocalPlanner, ModelPlanner, english_prompt
+from harness.resilience import decisions, recovery, recovery_review
+from harness.planner.planning import JsonModel, LocalPlanner, ModelPlanner, english_prompt, readonly_reply
 from harness.motion.action_feedback import wait_for_controller
 from harness.grasp.grasp_recovery import has_lift_receipt
-from harness.resilience.recovery import has_dispatch, holding_review_arm, path_of, repair_state, reserve_revision
-from harness.planner.progress import BudgetSpent, charge_request, extend, limits, reasoning, stage_of
-from harness.validation.verification import gaps_of
-
-
-_CHANGE_VIEW = {"reference_not_found", "reference_ambiguous", "reference_conflict",
-                "direction_conflict", "ambiguous_instance"}
+from harness.resilience.recovery import has_dispatch, path_of, repair_state, reserve_revision
+from harness.planner.progress import BudgetSpent, budget_blockers, exhausted_limits, is_budget_question, limits, stage_of
+from harness.planner import request_log
+from harness.runtime.journal import StaleCheckpoint
 
 
 class _OperatorPlan:
@@ -54,47 +51,8 @@ class Supervisor:
                        repairs=job.get("repairs", {}))
 
     def _retryable(self, job):
-        if holding_review_arm(job):
-            return True
-        if (job.get("planning") or not job["steps"] or job.get("failure", {}).get("assessment_attempted") or
-                job.get("failure", {}).get("deterministic") or
-                job.get("failure", {}).get("recovery_stage") == "planning"):
-            return False
-        position = job["position"]
-        if position == len(job["steps"]) and not job["task"].get("verification"):
-            return False
-        step = job["steps"][min(position, len(job["steps"])-1)]
-        name = job.get("tool_aliases", {}).get(step["tool"], step["tool"])
-        if name not in self.session.catalog.specs:
-            return False
-        # Repeating a conflicting identification needs a different observation
-        # strategy. Leave transient capture/depth failures on the local retry path.
-        observation = job.get("failure", {}).get("observation")
-        gaps = gaps_of(observation)
-        if (job.get("search_recovery") or any(gap in _CHANGE_VIEW for gap in gaps)
-                or self.advisor is not None and job.get("failure", {}).get("tool_request")):
-            return False
-        attempts = observation.get("attempts") if isinstance(observation, dict) else None
-        if "target_not_found" in gaps and isinstance(attempts, list) and any(
-                isinstance(attempt, dict) and attempt.get("purpose") == "proposal" for attempt in attempts):
-            # The advised region, synonyms and a possible tighter crop have
-            # already been searched. Let the planner change the observation.
-            return False
-        if position == len(job["steps"]) and self._mode(job):
-            return self.session.resolve(name)["retry_safe"]
-        # A partially executed skill can re-enter the same receipt path to refresh
-        # the observation following its write. A new command isn't a fresh reading.
-        if job.get("reason", "").startswith(("QualityGap:", "MotionCheckGap:")):
-            return True
-        resolved = self.session.resolve(name)
-        if not resolved["writes"] and not resolved["retry_safe"]:
-            return False
-        if resolved["writes"]:
-            # Any skill can have a fresh sensor prerequisite, including one
-            # installed by a job. A raw write is never itself a sensor retry.
-            return (has_dispatch(job, self.log.actions(job["id"]))
-                    or self.session.catalog.specs[name].kind == "skill")
-        return True
+        return recovery.retryable(self.session, job, advisor=self.advisor is not None,
+                                  operator_mode=self._mode(job))
 
     @staticmethod
     def _mode(job):
@@ -107,6 +65,7 @@ class Supervisor:
     def _review_only(self, job):
         # Operator steps and dispatched actions cannot be replaced by R's plan.
         return bool(self._mode(job) or job.get("plan_source") == "operator"
+                    or job.get("failure", {}).get("origin", {}).get("source") == "operator"
                     or job.get("failure", {}).get("category") == "controller_not_reached"
                     or has_dispatch(job, self.log.actions(job["id"])))
 
@@ -218,17 +177,19 @@ class Supervisor:
         if not isinstance(self.advisor, ModelPlanner):
             return dict(mode="error", message="Use explicit field=value and units to propose this setting.")
         try:
-            charge_request(job, "repair")
-            self.session._checkpoint(job)
-            result = self.advisor.model(english_prompt(
-                "Translate the user's proposed settings for the pending tool to JSON {values:{field:value}}. "
-                "Use explicit quantities and units only. No steps, execution, approval, scope or inference. "
-                "If underspecified, conditional or negated, return an empty object."),
-                dict(instruction=request["text"], tool=tool, current=job["steps"][job["position"]:][:1]))
+            context = dict(instruction=request["text"], tool=tool, current=job["steps"][job["position"]:][:1])
+            with request_log.attempt(self.session, job, "repair", context, purpose="interpret", model=self.advisor.model):
+                result = readonly_reply(self.advisor.model, english_prompt(
+                    "Translate the user's proposed settings for the pending tool to JSON {values:{field:value}}. "
+                    "Use explicit quantities and units only. No steps, execution, approval, scope or inference. "
+                    "If underspecified, conditional or negated, return empty values."), context)
             if not isinstance(result, dict) or set(result) != {"values"} or not result["values"]:
                 raise ValueError("No unambiguous parameter proposal.")
             values = _arguments(json.dumps(result["values"], allow_nan=False))
             return dict(mode="edit", values=values, interpreted=True)
+        except BudgetSpent:
+            job["pending_operator_request"] = deepcopy(request)
+            raise
         except Exception as exc:
             return dict(mode="error", message=f"Specify field=value and units. {str(exc)[:160]}")
 
@@ -254,6 +215,8 @@ class Supervisor:
         scope = request.get("scope", "auto")
         selected = request.get("tool", tool)
         previous = job.get("operator_update", {})
+        if mode == "revoke_holding":
+            return holding_reports.revoke(self, original, request)
         if mode == "report_holding" or (mode == "confirm" and previous.get("decision") == "holding_conflict"):
             return holding_reports.operator_report(self, original, request)
         if mode == "explain":
@@ -438,37 +401,81 @@ class Supervisor:
             # Reattach to a budgeted question. Re-running the failed step on
             # reconnect could issue another request before the operator answers.
             return session._result(job)
-        if job.get("human_budget_blocked"):
+        if resumed and not self.log.outstanding(job["cell"], job["id"]):
+            from harness.runtime.fact_store import begin_run
+            begin_run(session, job)
+        if resumed and not advice and job["status"] == "RECOVERING":
+            # A crash may separate the durable handoff from arbitration. The old
+            # cursor is still intact and cannot stand in for a recovery decision.
+            return self._recover(job, session._result(job))
+        if advice.startswith("/extend"):
+            continuation = job.pop("pending_extension", None)
+            if not continuation:
+                # Old checkpoints can contain uncommitted commands. Never treat
+                # unvalidated suffixes as suggestions or issue a stale action.
+                job.pop("advice", None)
+                job.update(status="WAITING_INPUT", budget_notice="No extension receipt. Specify the limits again.")
+                session._checkpoint(job)
+                return session._result(job)
+            job.pop("budget_notice", None)
+            job.pop("human_budget_blocked", None)
+            job.pop("budget_wait", None)
+            original = job.pop("deferred_question", None)
+            if continuation == "restore":
+                job.pop("exhausted", None)
+                return session._finish(job, "WAITING_INPUT", original)
+            job.pop("clarification", None)
+            job.pop("question_from", None)
+            job["reason"] = "Budget updated. Resume the pending work within the existing operator scope."
+        elif job.get("human_budget_blocked"):
             if job.get("operator_request"):
                 response = self._operator(job, job.pop("operator_request"))
                 if job["operator_update"]["decision"] != "edit" or limits(job)["human"] <= job.get("human", 0):
                     return response
                 job.pop("human_budget_blocked")
                 return session._finish(job, "WAITING_INPUT", job.pop("deferred_question"))
+            if job["status"] != "WAITING_INPUT":
+                job.update(status="WAITING_INPUT", reason="human budget exhausted. Use /extend to increase it.")
+                session._checkpoint(job)
+            return session._result(job)
+        if job.get("final_acceptance") and advice:
+            from harness.validation import acceptance
+            result = acceptance.reply(session, job, self.advisor)
+            if result is not None:
+                return self._recover(job, result)
+        reply_to = job.pop("question", None)
+        if advice:
+            job.pop("clarification_context", None)
             if advice != "/extend":
-                if job["status"] != "WAITING_INPUT":
-                    job.update(status="WAITING_INPUT", reason="human budget exhausted. Use /extend to increase it.")
-                    session._checkpoint(job)
-                return session._result(job)
-            extend(job, key="human")
-            self.log.event(job["id"], "extend", limits=job["limits"])
-            job.pop("human_budget_blocked")
-            return session._finish(job, "WAITING_INPUT", job.pop("deferred_question"))
-        job.pop("question", None)
+                recovery.clear_request(job)
         operator = None
         if advice and not advice.startswith("/extend") and not job.get("operator_request"):
             # A specific intervention may reopen this incident, not every stage
             # or unrelated deterministic computation in the job.
             failure = job.get("failure", {})
             job.pop("pending_revision", None)
-            if failure:
-                used, _ = repair_state(job, session.catalog)
-                used.update(local=0, model=0)
-                incident = job["recovery_incidents"].get(failure.get("incident_id"), {})
-                incident.pop("rejected_inputs", None)
+            if failure and advice == "/retry":
+                # A direct retry authorizes one new computation, not a fresh set of automatic retries.
+                failure.pop("provider_unavailable", None)
                 key = failure.get("origin", {}).get("calculation_key")
                 job.get("failed_computations", {}).pop(key, None)
+            if failure and advice != "/retry":
+                used, _ = repair_state(job, session.catalog)
+                # Repeating an answer cannot replenish this incident indefinitely.
+                fingerprint = " ".join(advice.casefold().split())
+                incident = job["recovery_incidents"].get(failure.get("incident_id"), {})
+                seen = incident.setdefault("interventions", [])
+                if fingerprint not in seen:
+                    seen.append(fingerprint)
+                    used.update(local=0, model=0)
+                    failure.pop("provider_unavailable", None)
+                    incident.pop("rejected_inputs", None)
+                    key = failure.get("origin", {}).get("calculation_key")
+                    job.get("failed_computations", {}).pop(key, None)
         request = job.pop("operator_request", None)
+        if advice == "/extend" and job.get("pending_operator_request"):
+            request = job.pop("pending_operator_request")
+            advice = job["advice"] = request["text"]
         if request or (advice and not advice.startswith("/extend")):
             job.pop("operator_scope", None)
         if not request and advice and job.get("operator_update", {}).get("decision") == "confirm":
@@ -485,6 +492,8 @@ class Supervisor:
             if job["position"] < len(job["steps"]) and job["steps"][job["position"]]["tool"] != "replan":
                 job["operator_scope"] = dict(mode=request["mode"], path=path_of(job), version=job["version"],
                                              question=request["question"])
+                if request.get("review_lift") and request["mode"] == "execute":
+                    job["operator_scope"]["continue_after_review"] = True
                 named = job.get("operator_update", {}).get("named_tool")
                 if named and request["mode"] == "once":
                     job["operator_scope"]["named_tool"] = named
@@ -511,16 +520,29 @@ class Supervisor:
             job.pop("advice", None)
         elif advice == "/retry":
             job.pop("advice", None)
-        elif advice == "/extend" or advice.startswith("/extend "):
-            extend(job)
-            self.log.event(job["id"], "extend", limits=job["limits"])
-            extra = job.pop("advice").partition(" ")[2].strip()
+        elif advice == "/extend":
+            job.pop("advice", None)
             pending = job.pop("pending_advice", "")
-            if pending or extra:
-                job["advice"] = " ".join(filter(None, (pending, extra)))
+            if pending:
+                job["advice"] = pending
         job.pop("skip_offer", None)
-        # Human advice after a model question is routed directly back to R.
-        # An offline operator can always repair the scene and request /retry.
+        pending = holding_reports.pending_report(session, job)
+        if pending and not request and advice and not advice.startswith("/extend"):
+            # Advice can steer a stationary observation plan, but must not
+            # replace the failed cursor and its completed action receipts.
+            pending["observation_request"] = reply_to
+            if advice != "/retry":
+                pending.get("observation_recovery", {}).pop("used", None)
+            return self._recover_report(job, pending, steps=operator.steps if operator else None)
+        # E applies the accepted constraints before consulting R. Do not allow
+        # a reply or a budget change to replace an unresolved action.
+        if reply_to and advice and not advice.startswith("/"):
+            from harness.operator.directives import active_policy
+            from harness.planner.advice import reconcile_advice
+            reconcile_advice(job, self.log.actions(job["id"]), session=session)
+            self.log.event(job["id"], "operator_applied", question=reply_to,
+                           policy=active_policy(session.catalog, job), cursor=path_of(job))
+            session._checkpoint(job)
         revision = (operator or self.advisor) if job.get("advice") else None
         pending_review = job.get("pending_revision") and advice.startswith("/extend") and self._review_only(job)
         if job.get("pending_revision") and advice.startswith("/extend") and not pending_review:
@@ -540,22 +562,163 @@ class Supervisor:
         else:
             result = session._drive(job, resumed=resumed, supervisor=self, revision=revision,
                                     operator_mode=self._mode(job))
+        return self._recover(job, result)
+
+    def _observation_stop(self, job, reason=None):
+        """Control signals and action reconciliation preempt observation and replanning."""
+        session = self.session
+        signal = self.log.load(job["id"])["signal"]
+        if signal:
+            return session._finish(job, "CANCELLED" if signal == "cancel" else "PAUSED", signal)
+        if self.log.motion_lock(job["cell"]):
+            return session._finish(job, "SAFETY_HOLD", "Observation interrupted by a motion lock.")
+        if self.log.outstanding(job["cell"]):
+            return session._finish(job, "RECONCILE", "Observation interrupted by an unresolved action.")
+        if reason:
+            return session._finish(job, "WAITING_INPUT", reason)
+
+    def _siblings(self, job):
+        from harness.resilience.independent import collect_siblings
+        interrupted = collect_siblings(self, job)
+        return self._observation_stop(job, interrupted)
+
+    def _recover_report(self, job, decision, *, steps=None, operator_reply=False, only_report=False):
+        """Finish an evidence-only detour after E and R, without asking for the same decision again."""
+        session = self.session
+        question = job.get("operator_scope", {}).get("question")
+        if question and question != decision.get("observation_request"):
+            decision["observation_request"] = question
+            decision.get("observation_recovery", {}).pop("used", None)
+        message = holding_reports.recover(self, job, decision, steps=steps, only_report=only_report)
+        if stopped := self._observation_stop(job):
+            return stopped
+        state = decision.get("observation_recovery", {})
+        if state.get("status") == "budget":
+            message = state["blocker"]
+            self.log.event(job["id"], "budget_exhausted", key=job["exhausted"], reason=message)
+        elif state.get("status") == "interrupted" or not holding_reports.active_report(session, job):
+            message = "The physical state changed during observation. Check the current workcell state."
+        elif job.get("operator_update", {}).get("decision") == "reported_held":
+            job["operator_update"]["message"] = message
+        # A requested report is the answer to a command. Exhausting a subsequent
+        # execution attempt is a new request for assistance, once per incident.
+        response = (operator_reply or only_report or decision["source"] == "model"
+                    or job.get("operator_update", {}).get("decision") == "reported_held" and bool(self._mode(job)))
+        return self._wait_input(job, message, step_completed=response or state.get("status") == "budget",
+                                operator_reply=operator_reply or bool(self._mode(job)))
+
+    def _wait_input(self, job, reason, **options):
+        """Only a newly committed question belongs in the human recovery ledger."""
+        before = job.get("human", 0)
+        result = self.session._finish(job, "WAITING_INPUT", reason, **options)
+        if job.get("human", 0) > before:
+            self._note(job, "human")
+        return result
+
+    def _clarification(self, job):
+        """Arbitrate before converting a suggestion into an operator question."""
+        from harness.validation.completion import requires_action
+        session = self.session
+        question = job["clarification"]
+        context = job.pop("clarification_context", {})
+        blocker = context.get("blocker") or {}
+        source = job.get("question_from", "model")
+        answer = job.get("answered_question") or {}
+        answered = source == "model" and decisions.answered(job, question, self.log.latest_action(job["cell"]))
+        failure = job.get("failure") or {}
+        quota = budget_blockers(job) if is_budget_question(job, question) else ()
+        if not quota and blocker.get("kind") == "budget" and blocker.get("scope") != "future":
+            # R can name a resource, but the journal must independently confirm it.
+            quota = tuple(k for k in exhausted_limits(job) if k in blocker.get("missing", ()))
+        job.pop("question_from", None)
+        snapshot = dict(source=source, answered=answered, revised=answer.get("revised"), quota=quota,
+                        restricted=bool(self._review_only(job) or getattr(session, "observation_only", False)
+                                        or holding_reports.pending_report(session, job)),
+                        blocker=blocker, unchanged=context.get("unchanged") and requires_action(job),
+                        pending_images=bool(session.pending_images.get(job["id"])),
+                        stale=failure.get("root_category", failure.get("category")) in
+                              ("stale_reference", "missing_dependency"),
+                        viewpoint=bool(job.get("viewpoint_request")),
+                        stalled=failure.get("stalled_observation") or failure.get("view_recoverable"),
+                        path_failure=bool(failure.get("path_failure")))
+        verdict = decisions.adjudicate(snapshot)
+        self.log.event(job["id"], "clarification_checked", source=source, answered=answered,
+                       incident_id=failure.get("incident_id"), **verdict)
+        recovery.defer(session, job, [blocker, *context.get("deferred", ())])
+        if verdict["action"] == "ask":
+            return
+        if verdict["action"] == "suppress":
+            self.log.event(job["id"], "clarification_suppressed", original=answer["id"])
+            return self._wait_input(job, "The reply is recorded. R supplied no new executable step. "
+                                    "The current operation remains pending.", step_completed=True, notify=False)
+        if verdict["action"] == "budget":
+            job["exhausted"] = quota[0]
+            if failure and source == "model":
+                job["pending_revision"] = True
+            return self._wait_input(job, question)
+
+        # A clarification does not invalidate an earlier receipt or a failed
+        # quality condition. Reserve the same incident for the targeted repair.
+        if not failure:
+            from harness.planner.exploration import digest
+            key = digest(["clarification", job.get("phase"), self.log.latest_action(job["cell"]),
+                          job["position"], verdict["reason"]])
+            failure = job["failure"] = dict(incident_id=key, owner=["clarification", key],
+                                             recovery_stage="planning", category="clarification",
+                                             error="Unresolved planning decision", origin=dict(source=source))
+        if answered:
+            answer["revised"] = True
+        job["recovery_request"] = decisions.correction(verdict["reason"], blocker, failure)
+        job["repair_question"] = job.pop("clarification")
+        job["reason"] = job["recovery_request"]["instruction"]
+        self.log.event(job["id"], "directed_repair", request=job["recovery_request"],
+                       incident_id=failure["incident_id"])
+        return False
+
+    def _recover(self, job, result):
+        """Drive the same bounded recovery policy for blocking and nonblocking callers."""
+        session = self.session
+        capped = False
         while result.status == "RECOVERING":
-            signal = self.log.load(job["id"])["signal"]
-            if signal:
-                return session._finish(job, "CANCELLED" if signal == "cancel" else "PAUSED", signal)
-            if job.get("planning") in ("model", "operator"):
-                break
-            if any(code in result.reason for code in ("holding_preserved:", "holding_already_confirmed:")):
-                # A fresh attempt at the same action cannot resolve a preserved grasp.
+            if stopped := self._observation_stop(job):
+                return stopped
+            job.pop("planning", None)
+            if job.get("clarification"):
+                decision = self._clarification(job)
+                if decision is None:
+                    break
+                if decision:
+                    return decision
+            preserved = any(code in result.reason for code in ("holding_preserved:", "holding_already_confirmed:"))
+            if preserved and not (holding_reports.pending_report(session, job)
+                                  or holding_reports.accepted_report(session, job)):
+                self.log.event(job["id"], "recovery_blocked", reason="holding_decision_unavailable")
                 break
             used, caps = repair_state(job, session.catalog)
             if sum(used.values()) >= caps["total"]:
+                capped = True
+                self.log.event(job["id"], "recovery_blocked", reason="incident_budget", used=used, limits=caps)
                 break
             failure = job.get("failure", {})
-            review_only = self._review_only(job)
+            if failure.get("request_failed"):
+                if not used["local"] and recovery.can_repair(used, caps, "local") and caps["total"] > 1:
+                    self._diagnose(job, used)
+                if (failure.get("diagnostic", {}).get("category") == "transient"
+                        and not failure.get("provider_unavailable") and not used["model"]):
+                    # Retries remain visible in the normal request ledger. Never apply
+                    # a network backoff to deterministic validation or safety failures.
+                    time.sleep(.25)
+                    if signal := self.log.load(job["id"])["signal"]:
+                        return session._finish(job, "CANCELLED" if signal == "cancel" else "PAUSED", signal)
+                if failure.get("provider_unavailable"):
+                    self.log.event(job["id"], "recovery_blocked", reason=failure["provider_unavailable"],
+                                   stage="model", diagnostic=failure.get("diagnostic", {}))
+                    break
+            pending = holding_reports.pending_report(session, job)
+            review_only = bool(pending) or self._review_only(job)
             controller = failure.get("category") == "controller_not_reached"
-            retryable = not controller and self._retryable(job)
+            retryable = not (controller or preserved or failure.get("request_failed")
+                             or job.get("recovery_request")) and self._retryable(job)
             if controller:
                 ready = self._controller_ready(job, used, caps)
                 signal = self.log.load(job["id"])["signal"]
@@ -568,39 +731,61 @@ class Supervisor:
                 if ready:
                     result = self._retry(job)
                     continue
-            elif used["local"] < caps["local"] and retryable:
+            elif (recovery.can_repair(used, caps, "local") and retryable
+                  and not recovery.reserve_for_model(job, used, caps, self.advisor is not None)):
                 used["local"] += 1
                 self._note(job, "local_refresh")
                 result = self._retry(job, observe=review_only and not self._mode(job))
                 continue
-            if review_only and not used["local"] and caps["local"]:
-                self._diagnose(job, used)
             try:
+                alternate = (recovery.view_request(session, job) or {}).get("automatic")
+                if ((not failure.get("request_failed") or failure.get("contract_error"))
+                        and (not review_only or alternate)
+                        and (stopped := self._siblings(job))):
+                    return stopped
+                if ((review_only or preserved) and not used["local"]
+                        and recovery.can_repair(used, caps, "local")):
+                    self._diagnose(job, used)
+                if not used["local"] and not failure.get("local_diagnosis"):
+                    self.log.event(job["id"], "local_diagnosis", reason=failure.get("strategy_hint", result.reason),
+                                   stage=failure.get("recovery_stage"), incident_id=failure.get("incident_id"))
                 if self.advisor is None or not reserve_revision(job, session.catalog, review_only=review_only):
+                    capped = self.advisor is not None and not recovery.can_repair(used, caps, "model")
+                    block = ("advisor_unavailable" if self.advisor is None else
+                             "incident_budget" if capped else "no_new_attempt")
+                    self.log.event(job["id"], "recovery_blocked", stage="model", reason=block,
+                                   used=used, limits=caps)
                     break
             except BudgetSpent as exc:
                 job["exhausted"] = exc.key
                 self.log.event(job["id"], "budget_exhausted", key=exc.key, reason=str(exc))
-                return session._finish(job, "WAITING_INPUT", str(exc), operator_reply=bool(self._mode(job)))
+                return session._finish(job, "WAITING_INPUT", str(exc), operator_reply=bool(self._mode(job)),
+                                       step_completed=bool(pending))
             self._note(job, "model_revision")
             self.repairing = True
             if review_only:
                 path = path_of(job)
-                report = recovery_review.review(session, self.advisor, job, retryable)
-                if report.get("visual_grasp") == "held":
+                # A transient sensor outage produced no usable observation.
+                # R may authorize one fresh sample, never a repeated computation
+                # or a write. This also applies after restoring a quota pause.
+                fresh_read = (failure.get("read_key") and not failure.get("deterministic")
+                              and failure.get("category") in ("OSError", "TimeoutError", "ConnectionError"))
+                report = recovery_review.review(session, self.advisor, job, retryable or bool(fresh_read))
+                if not pending and report.get("visual_grasp") == "held":
                     bound = holding_reports.trial(session, job)
                     state = job.get("grasp_baselines", {}).get(bound["arm"], {}) if bound else {}
                     if (bound and not state.get("invalid_gaps") and not state.get("lift")
                             and bound["action_id"] == report.get("action_id")):
                         steps = report.pop("observation_steps", [])
-                        message = holding_reports.accept(self, job, bound, "model",
-                            steps=steps, frame_id=report["frame_id"], only_report=self._mode(job) == "once")
-                        report.update(retry_observation=False, advice=message)
-                        if job["holding_report"]["physical_proof"]:
+                        decision = holding_reports.accept(self, job, bound, "model", frame_id=report["frame_id"])
+                        report.update(retry_observation=False)
+                        if holding_reports.accepted_report(session, job):
+                            report["advice"] = decision["message"]
                             result = self._retry(job, observe=True)
                             continue
-                        return session._finish(job, "WAITING_INPUT", message,
-                                               step_completed=True, operator_reply=bool(self._mode(job)))
+                        return self._recover_report(job, decision, steps=steps, only_report=self._mode(job) == "once")
+                if pending and self._mode(job) != "once" and report.get("observation_steps"):
+                    return self._recover_report(job, pending, steps=report["observation_steps"])
                 if not report["retry_observation"]:
                     break
                 result = self._retry(job, observe=True)
@@ -608,17 +793,38 @@ class Supervisor:
                     job["failure"]["review"] = report
                     break
                 continue
-            result = session._drive(job, resumed=True, supervisor=self, revision=self.advisor)
+            if failure.get("request_failed") and failure.get("origin", {}).get("review_only"):
+                # Re-enter the read-only final review, never a motion-capable replanning call.
+                result = session._drive(job, supervisor=self)
+            else:
+                result = session._drive(job, resumed=True, supervisor=self, revision=self.advisor)
         if result.status != "RECOVERING":
             return result
-        maximum = limits(job)["human"]
-        if maximum is None or job.get("human", 0) < maximum:
-            self._note(job, "human")
+        pending = holding_reports.pending_report(session, job)
+        if pending and self._mode(job) != "once":
+            return self._recover_report(job, pending)
         reason = result.reason
+        if job.get("repair_question"):
+            job["clarification"] = job.pop("repair_question")
+            reason = job["clarification"]
         cause = job.get("failure", {}).get("error")
         if cause and not reason.startswith(cause):
             reason = f"{cause}. {reason}"
         failure = job.get("failure", {})
+        if capped:
+            stage = failure.get("recovery_stage") or stage_of(job, session.catalog)
+            reason += (f" Recovery stopped at the {stage} retry ceiling "
+                       f"(total {sum(used.values())}/{caps['total']}, "
+                       f"local {used['local']}/{caps['local']}, model {used['model']}/{caps['model']}).")
+        attempted = failure.get("attempted_reads", [])
+        if attempted:
+            reads = ", ".join(dict.fromkeys(
+                row["tool"] + ("@" + row["camera"] if isinstance(row.get("camera"), str) else "")
+                for row in attempted))
+            target = failure.get("step", {}).get("target_id")
+            reason += f" Tried {reads}." + (f" Unresolved target: {target}." if target else "")
+            if holding_reports.accepted_report(session, job):
+                reason += " The holding decision stands. Preserve the gripper and completed actions."
         if failure.get("category") == "controller_not_reached":
             arm = failure["origin"].get("device", "affected")
             reason += (f" Check {arm} controller readiness and any outstanding motion at the workcell. "
@@ -632,7 +838,7 @@ class Supervisor:
             reason += f" R review. {report['advice']}"
         if not job["task"].get("verification"):
             reason += " Use /verify with a JSON object to add acceptance criteria."
-        return session._finish(job, "WAITING_INPUT", reason, operator_reply=bool(self._mode(job)))
+        return self._wait_input(job, reason, operator_reply=bool(self._mode(job)))
 
     def _input(self):
         if self.console:
@@ -658,23 +864,27 @@ class Supervisor:
         if receipt.action_id in seen:
             return job.get("feedback_advice", "")
         try:
-            charge_request(job, "diagnosis")
-            seen.append(receipt.action_id)
-            self.session._checkpoint(job)
-            progress = reasoning(job)
-            self.log.event(job["id"], "reasoning_request", **progress)
-            result = self.advisor.model(
-                english_prompt("Diagnose the pending action only. Return a JSON object with field advice "
-                               "describing what to check at the workcell. Do not declare the target reached, "
-                               "resend a command, clear errors or issue actions."),
-                dict(progress=progress, goal=job["task"]["goal"], action_id=receipt.action_id,
-                     reference_outline=job.get("reference_outline", []),
-                     feedback=receipt.details["feedback"]))
+            from harness.planner.advice import active_advice, operator_instruction
+            context = dict(goal=job["task"]["goal"], action_id=receipt.action_id,
+                           operator_instruction=operator_instruction(job), human_advice=active_advice(job),
+                           reference_outline=job.get("reference_outline", []), feedback=receipt.details["feedback"])
+            with request_log.attempt(self.session, job, "diagnosis", context, model=self.advisor.model):
+                seen.append(receipt.action_id)
+                self.session._checkpoint(job)
+                result = readonly_reply(self.advisor.model,
+                    english_prompt("Diagnose the pending action only. Return a JSON object with field advice "
+                                   "describing what to check at the workcell. Do not declare the target reached, "
+                                   "resend a command, clear errors or issue actions."), context)
             text = str(result["advice"])
             self.log.event(job["id"], "feedback_advice", action_id=receipt.action_id, advice=text)
             job["feedback_advice"] = text
             self.session._checkpoint(job)
             return text
+        except BudgetSpent as exc:
+            # The outstanding receipt still owns the cursor. Do not turn a
+            # diagnosis limit into permission to leave reconciliation.
+            self.log.event(job["id"], "budget_exhausted", key=exc.key, reason=str(exc), purpose="diagnosis")
+            return str(exc)
         except Exception as exc:
             self.log.event(job["id"], "feedback_advice_error", error=str(exc))
             return ""
@@ -698,9 +908,9 @@ class Supervisor:
                 print(f"R suggests checking the following. {advice}", file=sys.stderr, flush=True)
             prompt = ("Verify the receipt, then use unlock-motion in another terminal to release the software lock" if hold else
                       "Enter /retry for fresh feedback or run reconcile in another terminal" if reconcile else
-                      f"Enter /extend or use another terminal to run advise {job_id} {result.version} "
+                      f"Enter /extend human=2 or use another terminal to run advise {job_id} {result.version} "
                       f"{result.question_id} /extend" if blocked else
-                      f"Enter guidance, execute once, /retry, /steps, /extend or /verify, or use another terminal to run advise {job_id} "
+                      f"Enter guidance, execute once, /retry, /steps, /extend 20, /extend calls=100 requests=20 or /verify, or use another terminal to run advise {job_id} "
                       f"{result.version} {result.question_id} 'your guidance'")
             print(f"[{result.status}] {job_id} {result.reason}\n{prompt}. You can also use /pause or /cancel.",
                   file=sys.stderr, flush=True)
@@ -723,26 +933,46 @@ class Supervisor:
                 if row and row["state"] == "IN_FLIGHT":
                     return current
             elif line and not reconcile and not hold:
-                self.log.advise(job_id, result.version, result.question_id, line)
+                matched = self.log.advise(job_id, result.version, result.question_id, line)
+                if line.strip().startswith("/extend") and self.console:
+                    detail = self.log.load(job_id).get("budget_notice") if matched else None
+                    print(detail or "Extension declined. Check the question, limits and positive increments.",
+                          file=sys.stderr, flush=True)
 
     def start(self, job, resumed=False):
         try:
             while True:
                 try:
                     result = self._cycle(job, resumed)
+                except StaleCheckpoint:
+                    raise
+                except BudgetSpent as exc:
+                    job["exhausted"] = exc.key
+                    self.log.event(job["id"], "budget_exhausted", key=exc.key, reason=str(exc))
+                    result = self.session._finish(job, "WAITING_INPUT", str(exc))
                 except Exception as exc:
-                    # A failed plug-in should leave an actionable checkpoint, even if
-                    # the recovery strategy itself couldn't complete.
-                    job = self.log.load(job["id"])
-                    job.pop("advice", None)
-                    result = self.session._finish(job, "WAITING_INPUT", f"{type(exc).__name__}: {exc}")
+                    # Recover at most once from a failed recovery handler itself.
+                    # Never replace a dispatched action or discard accepted instructions.
+                    stopped = self._observation_stop(job)
+                    if stopped:
+                        result = stopped
+                    else:
+                        pending = self.session._exception(job, exc, self)
+                        try:
+                            result = self._recover(job, pending)
+                        except StaleCheckpoint:
+                            raise
+                        except Exception as nested:
+                            self.log.event(job["id"], "recovery_blocked", reason=type(nested).__name__)
+                            result = self._observation_stop(job) or self.session._finish(
+                                job, "WAITING_INPUT", f"Recovery unavailable: {type(nested).__name__}. {pending.reason}")
                 if not self.wait or result.status not in ("WAITING_INPUT", "RECONCILE", "SAFETY_HOLD"):
                     return result
                 job = self._wait_for_reply(result)
                 if job["signal"]:
                     status = "CANCELLED" if job["signal"] == "cancel" else "PAUSED"
                     return self.session._finish(job, status, job["signal"])
-                job.pop("question", None)
+                # The next cycle consumes the matching reply and its question together.
                 resumed = True
         except KeyboardInterrupt:
             self.log.signal(job["id"], "pause")

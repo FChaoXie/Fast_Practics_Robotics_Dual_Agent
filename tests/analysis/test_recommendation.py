@@ -125,9 +125,9 @@ class RequestTests(TestCase):
         self.history["remaining"] = [dict(tool="move_l"), dict(tool="measure")]
         self.specs = [s for s in self.specs if s["name"] == "measure"]
         record = self.attach("independent")
-        self.assertEqual(record["advice"].get("tool"), "measure", record)
-        self.assertLessEqual(record["tokens"], 96)
-        self.assertNotIn("risk", record["advice"])
+        self.assertEqual(record["advice"], {})
+        self.assertEqual(record["reserved_bytes"], 0)
+        self.assertNotIn("task_experience", self.history)
 
     def test_restricted_retrieval_cannot_import_parent_inputs_or_grant_execution(self):
         self.job["facts"]["camera"] = "fixed"
@@ -176,7 +176,7 @@ class RequestTests(TestCase):
         self.assertNotIn("experience_tokens", self.job)
 
     def test_real_planner_receives_a_single_bounded_suggestion_and_records_choice(self):
-        model = Mock(return_value=dict(outline=["Use measure to determine part depth."], estimated_rounds=1,
+        model = Mock(return_value=dict(probes=[], outline=["Use measure to determine part depth."], estimated_rounds=1,
                                        steps=[dict(tool="measure")], verification=dict(id="measured")))
         self.s._plan(self.job, planner=ModelPlanner(model))
         model.assert_called_once()
@@ -193,7 +193,7 @@ class RequestTests(TestCase):
         spec = s.resolve("segment")
         frame = dict(camera="fixed", frame_id="f1", calibration_version=s.cell.revision, last_action_id="")
         j.update(facts={"img": frame}, fact_versions={"img": 1},
-                 fact_nodes={"img": dict(version=1, deps={}, calibration=s.cell.revision, status="valid",
+                 fact_nodes={"img": dict(version=1, run_epoch=j.get("run_epoch"), deps={}, calibration=s.cell.revision, status="valid",
                                          frames=["f1"], epoch=self.log.latest_action(j["cell"]))})
         s._fact_cache[j["id"]] = {"img": (1, dict(frame, rgb=np.zeros((10, 10, 3))))}
         s._latest_exposures["fixed"] = "f1"

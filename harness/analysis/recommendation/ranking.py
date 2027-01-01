@@ -48,7 +48,8 @@ def select(rows, *, allowed, stage, effect, has_box=False, error=None):
     for r in sorted(rows, key=lambda row: row["seq"]):
         tool = allowed.get((r["canonical"], r["version"]))
         if (not tool or r["stage"] != stage or r["effect"] != effect
-                or r.get("nested") or r.get("mixed") or r.get("has_box") is not has_box
+                or r.get("nested") or r.get("mixed") or r.get("criteria_changed")
+                or r.get("writes") or r.get("has_box") is not has_box
                 or r["role"] != ("recovery" if error else "first")
                 or r.get("error") != error or r["variant"] not in MODES
                 or r["variant"] == "box_xyxy" and not has_box):
@@ -77,3 +78,27 @@ def select(rows, *, allowed, stage, effect, has_box=False, error=None):
     if len(ranked) > 1 and key(ranked[0]) == key(ranked[1]):
         return []
     return ranked[:2]
+
+
+def singleton(rows, allowed, *, stage, effect, error, has_box):
+    """Separate cold-start evidence from the Wilson ranking. No tie breaking by event order."""
+    methods = defaultdict(list)
+    for row in rows:
+        name = allowed.get((row["canonical"], row["version"]))
+        if (not name or row["stage"] != stage or row["effect"] != effect
+                or row.get("nested") or row.get("mixed") or row.get("criteria_changed")
+                or row["role"] != ("recovery" if error else "first")
+                or row.get("error") != error or row.get("has_box") is not has_box):
+            continue
+        methods[name, row["variant"]].append(row)
+    candidates = []
+    for (name, mode), group in methods.items():
+        known = {r["job_id"] for r in group if r["outcome"] != "unknown"}
+        if len(known) >= MIN_JOBS:
+            # A formal tie must not fall through to an arbitrary singleton.
+            return
+        if (known and all(r["outcome"] != "failed" and not r.get("reworked")
+                          and not r.get("interventions") and not r.get("retries") for r in group)):
+            candidates.append((name, mode, len(known)))
+    if len(candidates) == 1:
+        return candidates[0]

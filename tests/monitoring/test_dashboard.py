@@ -98,7 +98,8 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(task["actions"][0]["state"], "IN_FLIGHT")
         self.assertEqual(task["severity"], "strict")
         self.assertEqual(task["budgets"]["requests"], {"used": 21, "limit": 30})
-        self.assertEqual(task["reminder"], "Next step")
+        self.assertIn("9 model requests remain", task["reminder"])
+        self.assertIn("Finish promptly", task["reminder"])
         self.assertEqual(self.request("/api/state?job=other")[0], 404)
         state = json.loads(self.request("/api/state?job=older")[2])
         self.assertEqual(state["task"]["id"], "older")
@@ -122,7 +123,7 @@ class DashboardTests(unittest.TestCase):
         question = ("请核对以下位置。\n\n" + "".join(
             f"  第{i}项，请确认目标和参照物之间的位置关系。\n" for i in range(80)
         ) + "\n最后，请选择左侧或右侧的目标？")
-        self.db.save(dict(self.job, status="WAITING_INPUT", question="q2", reason=question,
+        self.db.save(dict(self.db.load("active"), status="WAITING_INPUT", question="q2", reason=question,
                           failure={"error": question, "api_key": "private"}, facts={"raw": "private"}))
         self.db.event("active", "plan", reason=question, steps=["private"])
         code, _, raw = self.request("/api/state")
@@ -136,18 +137,18 @@ class DashboardTests(unittest.TestCase):
         self.assertTrue(all("reason" not in item for item in state["jobs"]))
         self.assertNotIn(b"private", raw)
 
-        self.db.save(dict(self.job, status="FAILED", reason=question))
+        self.db.save(dict(self.db.load("active"), status="FAILED", reason=question))
         self.assertEqual(json.loads(self.request("/api/state")[2])["task"]["reason"], question[:500])
 
     def test_waiting_reason_still_filters_inline_images_and_nested_payloads(self):
         image = "data:image/png;base64,private"
         for reason in (image, "问题说明\n" * 150 + image):
             with self.subTest(embedded=reason != image):
-                self.db.save(dict(self.job, status="WAITING_INPUT", question="q2", reason=reason))
+                self.db.save(dict(self.db.load("active"), status="WAITING_INPUT", question="q2", reason=reason))
                 raw = self.request("/api/state")[2]
                 self.assertNotIn(b"private", raw)
                 self.assertEqual(json.loads(raw)["task"]["reason"], "…")
-        self.db.save(dict(self.job, status="WAITING_INPUT", question="q2",
+        self.db.save(dict(self.db.load("active"), status="WAITING_INPUT", question="q2",
                           reason={"message": "长" * 600, "headers": {"token": "private"}, "image": image}))
         self.assertEqual(self.ui.snapshot()["task"]["reason"], {"message": "长" * 500})
 
@@ -162,18 +163,61 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(self.db.load("active")["signal"], "")
 
     def test_advise_requires_current_question_and_rejects_arbitrary_steps(self):
-        self.db.save(dict(self.job, status="WAITING_INPUT", question="q2"))
+        self.db.save(dict(self.db.load("active"), status="WAITING_INPUT", question="q2"))
         self.assertEqual(self.submit("advise", text="Collect another observation", question="q1"), 409)
         self.assertEqual(self.submit("advise", text="/steps []", question="q2"), 409)
         self.assertEqual(self.submit("advise", text="Collect another observation", question="q2"), 200)
         self.assertEqual(self.submit("advise", text="/retry", question="q2"), 409)
         self.assertEqual(self.db.load("active")["advice"], "Collect another observation")
 
+    def test_legacy_quota_question_uses_live_budget_no_duplicate_or_suffix_history(self):
+        text = "The planning request budget is exhausted (80/80). Can you extend the request budget?"
+        self.db.save(dict(self.db.load("active"), status="WAITING_INPUT", version=2, question="q", reason=text, clarification=text,
+                          requests=80, limits=dict(requests=80, human=40, calls=1500), calls=1232, human=25,
+                          main_rounds=40, expected_rounds=26, planning="model"))
+        task = self.ui.snapshot()["task"]
+        self.assertIsNone(task["rounds_limit"])
+        self.assertIn("0 further main rounds", task["reminder"])
+        self.assertNotIn("41 rounds", task["reminder"])
+        self.assertEqual((task["severity"], task["effective_main_remaining"]), ("strict", 0))
+        self.assertEqual(task["budget_blockers"], ("requests",))
+        for bad in ("/extend -1", "/extend requests=2 requests=3", "/extend calls=2 human=0",
+                    "/extend 10 and move", "/extend calls=2 captures=1", "/extend NaN"):
+            self.assertEqual(self.submit("advise", text=bad, question="q"), 409)
+            self.assertEqual(self.db.load("active")["limits"]["calls"], 1500)
+        self.assertEqual(self.submit("advise", text="/extend 20", question="wrong"), 409)
+        for _ in range(2):
+            self.assertEqual(self.submit("advise", text="/extend 20", question="q"), 200)
+        current = self.db.load("active")
+        self.assertEqual(current["limits"]["requests"], 100)
+        self.assertEqual(current["initial_budget"]["requests"], 30)
+        self.assertEqual(current.get("human_advice", []), [])
+        self.assertEqual(current["pending_extension"], "resume")
+        self.assertEqual(current["human"], 25)
+        self.assertEqual(len([e for e in self.db.events("active") if e["kind"] == "extend"]), 1)
+        current = self.ui.snapshot()["task"]
+        self.assertIn("20 model requests remain", current["reminder"])
+        self.assertEqual(current["severity"], "strict")  # over the original estimate
+        self.assertEqual(current["budget_blockers"], ())
+        self.backend.monitor_rgb.assert_not_called()
+
+    def test_extension_cannot_answer_a_different_human_question(self):
+        self.db.save(dict(self.db.load("active"), status="WAITING_INPUT", question="q", clarification="Which part?",
+                          reason="Which part?", requests=30))
+        self.assertEqual(self.submit("advise", text="/extend requests=1", question="q"), 200)
+        current = self.db.load("active")
+        self.assertEqual(current["limits"]["requests"], 31)
+        self.assertEqual(current["question"], "q")
+        self.assertEqual(current["clarification"], "Which part?")
+        self.assertNotIn("advice", current)
+        self.assertNotIn("pending_extension", current)
+        self.assertEqual(self.submit("advise", text="the first part", question="q"), 200)
+
     def test_pause_resume_cancel_only_signal_bound_session(self):
         self.assertEqual(self.submit("pause"), 200)
         self.assertEqual(self.db.load("active")["signal"], "pause")
         self.assertEqual(self.submit("resume"), 409)
-        self.db.save(dict(self.job, status="PAUSED"))
+        self.db.save(dict(self.db.load("active"), status="PAUSED"))
         self.ui.paused.set()
         self.assertEqual(self.submit("resume"), 200)
         self.assertTrue(self.ui.wake.is_set())
@@ -185,7 +229,7 @@ class DashboardTests(unittest.TestCase):
 
     def test_outstanding_action_disallows_resume(self):
         self.assertEqual(self.submit("pause"), 200)
-        self.db.save(dict(self.job, status="PAUSED"))
+        self.db.save(dict(self.db.load("active"), status="PAUSED"))
         self.ui.paused.set()
         self.db.submit(self.cell.id, "older", "0", dict(operation="move_j"),
                        lambda: {"state": "IN_FLIGHT"})

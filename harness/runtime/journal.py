@@ -11,6 +11,8 @@ from uuid import uuid4
 import numpy as np
 
 from harness.planner.advice import remember_advice
+from harness.planner.progress import (budget_blockers, budget_prompt, exhausted_limits,
+                                      extend, limits, parse_extension)
 from harness.runtime.cell import ROOT
 from harness.operator.operator_commands import parse_command
 
@@ -78,8 +80,13 @@ class MotionLocked(Exception):
     """A cell-wide software hold. Only an explicit operator action can release it."""
 
 
+class StaleCheckpoint(RuntimeError):
+    """Another executor or operator has committed a newer job document."""
+
+
 INTERRUPTED_STATES = ("ABORTED", "PARTIAL")
 RECONCILIATION_OUTCOMES = ("COMPLETED", "NOT_SENT", *INTERRUPTED_STATES)
+_UNBOUND = object()
 
 
 class ActionInterrupted(RuntimeError):
@@ -154,13 +161,41 @@ class Journal:
         return results
 
     def create(self, job):
+        job.update(run_epoch=1, checkpoint_version=0)
         with self.db:
             self.db.execute("INSERT INTO jobs(id,cell,document) VALUES(?,?,?)",
                             (job["id"], job["cell"], encode(job)))
 
-    def save(self, job):
+    def assert_current(self, job):
+        """Check ownership without touching receipts or an independent control signal."""
+        job = getattr(job, "task_checkpoint", job)
+        row = self.db.execute(
+            "SELECT coalesce(json_extract(document,'$.run_epoch'),0),"
+            "coalesce(json_extract(document,'$.checkpoint_version'),0) FROM jobs WHERE id=?",
+            (job["id"],)).fetchone()
+        if row is None or tuple(row) != (job.get("run_epoch", 0), job.get("checkpoint_version", 0)):
+            raise StaleCheckpoint(f"stale_checkpoint: reload job {job['id']} before continuing")
+
+    def save(self, job, *, advance_run=False):
+        """Compare and swap the entire checkpoint. Legacy documents start at (0, 0)."""
+        job = getattr(job, "task_checkpoint", job)
+        epoch = job.get("run_epoch", 0)
+        version = job.get("checkpoint_version", 0)
+        stamp = dict(run_epoch=epoch + int(advance_run), checkpoint_version=version + 1)
         with self.db:
-            self.db.execute("UPDATE jobs SET document=? WHERE id=?", (encode(job), job["id"]))
+            changed = self.db.execute(
+                "UPDATE jobs SET document=? WHERE id=? AND "
+                "coalesce(json_extract(document,'$.run_epoch'),0)=? AND "
+                "coalesce(json_extract(document,'$.checkpoint_version'),0)=?",
+                (encode({**job, **stamp}), job["id"], epoch, version))
+            if changed.rowcount != 1:
+                raise StaleCheckpoint(f"stale_checkpoint: reload job {job['id']} before continuing")
+        job.update(stamp)
+
+    def _operator_save(self, job):
+        """Called only under BEGIN IMMEDIATE with a freshly loaded document."""
+        job["checkpoint_version"] = job.get("checkpoint_version", 0) + 1
+        self.db.execute("UPDATE jobs SET document=? WHERE id=?", (encode(job), job["id"]))
 
     def load(self, job_id):
         row = self.db.execute("SELECT document,signal FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -182,7 +217,7 @@ class Journal:
         if (job["status"] not in ("PAUSED", "WAITING_INPUT") or not job.get("question")
                 or job["signal"] != ("pause" if paused else "")):
             raise ValueError("Reattachment requires a waiting or paused question with no conflicting signal.")
-        if job.get("advice") or job.get("pending_advice"):
+        if job.get("advice") or (job.get("pending_advice") and not job.get("budget_wait")):
             raise ValueError("The job already has pending advice.")
         if self.outstanding(cell) or self.motion_lock(cell):
             raise ValueError("The workcell is locked or has an unresolved action.")
@@ -191,7 +226,7 @@ class Journal:
             # result paired with this question, never an older operator prompt.
             rows = self.db.execute(
                 "SELECT event FROM events WHERE job=? AND json_extract(event,'$.kind') "
-                "IN ('human_request','budget_exhausted','result') "
+                "IN ('human_request','operator_response','budget_exhausted','result') "
                 "AND coalesce(json_extract(event,'$.status'),'')!='PAUSED' ORDER BY seq DESC LIMIT 2",
                 (job_id,))
             events = [json.loads(row[0]) for row in rows]
@@ -200,10 +235,10 @@ class Journal:
             result, request = events
             if job.get("human_budget_blocked"):
                 matched = ((request["kind"] == "budget_exhausted" and request.get("key") == "human")
-                           or (request["kind"] == "human_request" and request.get("question") == job["question"]
+                           or (request["kind"] in ("human_request", "operator_response") and request.get("question") == job["question"]
                                and job.get("operator_update", {}).get("reply_to") == job["question"]))
             else:
-                matched = request["kind"] == "human_request" and request.get("question") == job["question"]
+                matched = request["kind"] in ("human_request", "operator_response") and request.get("question") == job["question"]
             if not matched:
                 raise ValueError("Cannot verify the original paused question.")
             job.update(status="WAITING_INPUT", signal="", reason=result.get("reason"))
@@ -211,40 +246,142 @@ class Journal:
             raise ValueError("The original question is missing.")
         return job
 
-    def reattach(self, job_id, cell, profile):
+    def reattach(self, job_id, cell, profile, *, allow_seated_release=None):
         # Serialize with advise, control signals, motion locks and action reservations.
         # Never erase a concurrent reply or cancellation with a subsequent signal reset.
         with self.db as db:
             db.execute("BEGIN IMMEDIATE")
             job = self.waiting_question(job_id, cell, profile)
-            db.execute("UPDATE jobs SET document=?,signal='' WHERE id=? AND signal='pause'",
-                       (encode(job), job_id))
+            previous = self.load(job_id)
+            if allow_seated_release is not None:
+                self._record_release_choice(job, allow_seated_release)
+            if previous != job:
+                self._operator_save(job)
+                db.execute("UPDATE jobs SET signal='' WHERE id=?", (job_id,))
         return job
+
+    def _record_release_choice(self, job, arm):
+        """An explicit resume option is scoped to this closure. It never answers the pending question."""
+        from harness.operator.gripper_scope import SEATED
+        from harness.planner.advice import clause_state
+        from harness.planner.instruction_budget import hydrate
+        base = job.get("grasp_baselines", {}).get(arm, {})
+        close = base.get("action_id")
+        last = next((a for a in reversed(self.actions(job["id"])) if a["state"] == "COMPLETED"
+                     and a["intent"].get("operation") == "set_gripper_width"
+                     and a["intent"].get("device") == arm), None)
+        if not close or not last or last["id"] != close:
+            raise ValueError("The selected arm needs a current, receipted grasp.")
+        identity = f"seated-{job['question']}-{close}"
+        if any(row.get("id") == identity for row in job.get("human_advice", ())):
+            return
+        # Migrate old budget boundaries before the new policy is projected.
+        hydrate(self, job)
+        choice = dict(id=identity, version=job["version"], text=SEATED, status="active",
+                      gripper_binding=dict(arm=arm, close_id=close))
+        job.setdefault("human_advice", []).append(choice)
+        clause_state(job, choice)
+        event = dict(kind="operator_release_choice", time=time.time(), arm=arm, close_id=close,
+                     version=job["version"], question=job["question"], text=SEATED)
+        self.db.execute("INSERT INTO events(job,event) VALUES(?,?)", (job["id"], encode(event)))
+
+    def _extend_budget(self, job, version, question, increments):
+        """Commit validated increments and their receipt within advise's write transaction."""
+        if (not question or job.get("question") != question or job["version"] != version
+                or job.get("status") != "WAITING_INPUT" or job.get("signal")):
+            return False
+        # Bind the normalized command to the versioned prompt. A retried POST
+        # or CLI reply cannot satisfy the next question or charge twice.
+        command_id = encode([job["id"], version, question,
+                             sorted(increments.items()) if isinstance(increments, dict) else increments])
+        if command_id in job.get("budget_commands", []):
+            return True
+        if job.get("advice"):
+            return False
+        blockers = budget_blockers(job)
+        previous = dict(limits(job))
+        try:
+            changes = extend(job, increments=increments)
+        except ValueError:
+            return False
+        notice = ", ".join(f"{key} {previous[key]} -> {job['limits'][key]}" for key in changes)
+        remaining = [k for k in blockers if k not in changes or k in exhausted_limits(job)]
+        cleared = bool(blockers) and not remaining
+        if remaining:
+            job["budget_waiting_for"] = dict(question=question, keys=remaining)
+        else:
+            job.pop("budget_waiting_for", None)
+        update = job.get("operator_update", {})
+        if update.get("reply_to") == question and update.get("decision") in (
+                "confirm", "holding_conflict", "edit", "discard", "not_applied"):
+            cleared = False
+        if changes:
+            job.setdefault("budget_commands", []).append(command_id)
+        if cleared:
+            # Only the already authorized continuation may proceed. A deferred
+            # human decision must be shown first, even if other limits changed.
+            restore = job.get("human_budget_blocked") and blockers == ("human",)
+            job["pending_extension"] = "restore" if restore else "resume"
+            job["advice"] = "/extend"
+        job["budget_notice"] = (notice or "Limits unchanged") + ". " + budget_prompt(job)
+        self._operator_save(job)
+        record = dict(kind="extend" if changes else "budget_status", time=time.time(),
+                      command_id=command_id, version=version, question=question, changes=changes,
+                      previous=previous, limits=job["limits"], continuation=job.get("pending_extension"))
+        self.db.execute("INSERT INTO events(job,event) VALUES(?,?)", (job["id"], encode(record)))
+        return True
 
     def advise(self, job_id, version, question, text):
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             job = self.load(job_id)
+            if text.strip().startswith("/extend"):
+                try:
+                    increments = parse_extension(text)
+                except ValueError:
+                    return False
+                return increments is not None and self._extend_budget(job, version, question, increments)
             command = parse_command(text)
             quota = (command or {}).get("values", {})
             quota_reply = (command or {}).get("mode") in ("save", "confirm", "explain", "discard") and (
                 set(job.get("operator_update", {}).get("requested", {})) == {"max_human_requests"})
             matched = (bool(text.strip()) and not job.get("advice")
-                       and (not job.get("human_budget_blocked") or text == "/extend" or quota_reply
+                       and (not job.get("human_budget_blocked") or quota_reply
+                            or (command or {}).get("mode") == "revoke_holding"
                             or (command is not None and command["mode"] == "edit" and set(quota) == {"max_human_requests"}))
                        and job.get("question") == question and job["version"] == version
                        and job.get("status") == "WAITING_INPUT")
             record = dict(kind="advice", time=time.time(), version=version,
                           question=question, matched=matched, text=text)
             if matched:
+                # The same version can contain several questions and actions. Snapshot
+                # the issue boundary in this transaction, before applying the answer.
+                record["issued"] = dict(
+                    version=version, epoch=self.latest_action(job["cell"]),
+                    fact_versions=dict(job.get("fact_versions", {})), calls=job.get("calls", 0),
+                    frames=sorted({frame for source in job.get("observation_sources", {}).values()
+                                   for frame in source.get("frames", ()) if isinstance(frame, str)}),
+                    limits=limits(dict(job, limits=dict(job.get("limits", {})))),
+                    action_count=self.db.execute("SELECT count(*) FROM actions WHERE job=?", (job_id,)).fetchone()[0],
+                    grasps={arm: base["action_id"] for arm, base in job.get("grasp_baselines", {}).items()
+                            if base.get("action_id")})
                 job["advice"] = text
+                job.pop("budget_notice", None)
+                job.pop("budget_waiting_for", None)
+                job.get("operator_update", {}).pop("completed_instruction", None)
+                clarification = job.get("clarification")
+                if clarification and not job.get("human_budget_blocked"):
+                    job.pop("clarification", None)
+                    if command is None and not text.strip().startswith("/"):
+                        job["answered_question"] = dict(id=question, question=clarification, answer=text,
+                                                         epoch=record["issued"]["epoch"])
                 if command is None:
                     remember_advice(job, record)
                 else:
                     # One-shot commands must never become reusable instructions to R.
                     job["operator_request"] = dict(command, question=question, version=version)
                     record["command"] = command["mode"]
-                self.db.execute("UPDATE jobs SET document=? WHERE id=?", (encode(job), job_id))
+                self._operator_save(job)
             self.db.execute("INSERT INTO events(job,event) VALUES(?,?)", (job_id, encode(record)))
         return matched
 
@@ -316,7 +453,8 @@ class Journal:
             self.db.execute("INSERT INTO events(job,event) VALUES(?,?)", (lock["job"], encode(record)))
         return record
 
-    def submit(self, cell, job, path, intent, send, *, replay_only=False):
+    def submit(self, cell, job, path, intent, send, *, replay_only=False, checkpoint=None,
+               expected_action=_UNBOUND):
         """Replay-only callers may read a matching completed receipt, never reserve a write."""
         # The reservation is committed before crossing the device boundary. A process
         # exit at that boundary leaves a PENDING action with an unknown outcome.
@@ -336,8 +474,9 @@ class Journal:
                     raise ValueError("The device, operation or calibration changed for this action path. You cannot reuse its receipt.")
                 # A plan revision may deliberately retain the same step. Only
                 # that revision number is bookkeeping, not a command parameter.
-                previous.pop("version", None)
-                current = action_values({k: v for k, v in intent.items() if k != "version"})
+                for key in ("version", "input_versions"):
+                    previous.pop(key, None)
+                current = action_values({k: v for k, v in intent.items() if k not in ("version", "input_versions")})
                 if (replay_only or not stopping) and not same_action_value(previous, current):
                     raise ValueError("The target or parameters changed. You cannot reuse the old receipt. Plan a new action step.")
                 if replay_only and prior["state"] != "COMPLETED":
@@ -359,6 +498,19 @@ class Journal:
                 pending = self.outstanding(cell)
                 if pending:
                     raise Unresolved(self._receipt(pending))
+                if expected_action is not _UNBOUND and self.latest_action(cell) != expected_action:
+                    raise ValueError("stale_action_input: workcell changed during motion preparation")
+                if checkpoint is not None:
+                    if checkpoint["id"] != job or checkpoint["cell"] != cell:
+                        raise StaleCheckpoint("stale_checkpoint: action belongs to another task")
+                    self.assert_current(checkpoint)
+                    if intent.get("input_versions"):
+                        from harness.runtime.observations import current
+                        saved = self.load(job)
+                        for key, version in intent["input_versions"].items():
+                            if any(state.get("fact_versions", {}).get(key) != version or not current(state, key)
+                                   for state in (checkpoint, saved)):
+                                raise ValueError(f"stale_action_input: {key}")
             if prior:  # an explicitly unsent attempt remains available for audit
                 self.db.execute("UPDATE actions SET path=path||':'||id WHERE id=?", (prior["id"],))
             self.db.execute("INSERT INTO actions VALUES(?,?,?,?,?,?,?,?)",

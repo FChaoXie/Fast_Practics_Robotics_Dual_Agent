@@ -1,4 +1,5 @@
 """Regression scenarios use only simulation, SQLite and injected planning responses."""
+from tests.replies import human_choice
 import unittest
 from unittest.mock import Mock, patch
 
@@ -9,7 +10,7 @@ from harness.planner.planning import ModelPlanner
 from harness.perception.vision import check_quality, mask_stats, depth_stats
 
 RED = {"lower": [150, 0, 0], "upper": [255, 100, 100]}
-MOVE = {"tool": "set_gripper_width", "args": {"arm": "left", "width_m": .02}}
+MOVE = {"tool": "set_gripper_width", "step_id": "set_width", "args": {"arm": "left", "width_m": .02}}
 READ = {"tool": "get_gripper_feedback", "args": {"arm": "left"}}
 WIDTH = {"id": "equals", "value": "$get_gripper_feedback.width_m", "target": .02}
 
@@ -61,7 +62,7 @@ class Managed(unittest.TestCase):
 
     def test_failed_explicit_quality_check_cannot_be_removed_by_replanning(self):
         advisor = Mock(spec=["plan"])
-        advisor.plan.return_value = {"steps": [MOVE, READ]}
+        advisor.plan.return_value = {"probes": [{"step_ref": "set_width"}], "steps": [MOVE, READ]}
         t = {"goal":"Assess quality","verification":WIDTH, "steps":[
             {"tool":"measure","args":{"camera":"fixed","selector":RED}},
             {"tool":"check_quality","args":{"measurement":"$measure","min_pixels":5000}}, MOVE, READ]}
@@ -78,7 +79,7 @@ class Managed(unittest.TestCase):
                  "criteria":{"min_valid_fraction":1., "reference_m":.41,"max_error_m":.001}}},
              "steps":[{"tool":"grip","args":{"width":.02}}, READ]}
         advisor = Mock(spec=["plan"])
-        advisor.plan.return_value = {"steps": [MOVE, READ]}
+        advisor.plan.return_value = {"probes": [{"step_ref": "set_width"}], "steps": [MOVE, READ]}
         state = self.session.run(t, advisor=advisor, wait=False)
         self.assertEqual(state.status,"WAITING_INPUT")
         self.assertIn("max_error_m",state.reason)
@@ -90,8 +91,8 @@ class Managed(unittest.TestCase):
         self.assertEqual(len(self.backend.writes),1)
 
     def test_request_limit_preserves_human_advice_and_estimates(self):
-        model = Mock(side_effect=[{"question":"Which camera?","estimated_rounds":3},
-                                  {"steps":[{"tool":"measure","args":{"camera":"fixed"}}],
+        model = Mock(side_effect=[human_choice("Which camera?", estimated_rounds=3),
+                                  {"probes": [], "steps":[{"tool":"measure","args":{"camera":"fixed"}}],
                                    "outline":["Check depth from the fixed camera with measure"], "estimated_rounds":2}])
         planner = ModelPlanner(model)
         self.session.planner = planner
@@ -156,7 +157,7 @@ class Managed(unittest.TestCase):
     def test_real_workcell_can_withhold_image_from_model(self):
         self.cell.config["platform"]="piper"  # Synthetic backend remains installed.
         self.cell.config["allow_image_upload"] = False
-        model = Mock(return_value={"steps":[{"tool":"measure"}]})
+        model = Mock(return_value={"probes": [], "steps":[{"tool":"measure"}]})
         task = {"goal":"Inspect","steps":[{"tool":"capture"},{"tool":"inspect_image",
                 "args":{"image":"$capture"}},{"tool":"replan"}],"verification":{"id":"measured"}}
         outcome=self.session.run(task, advisor=ModelPlanner(model),wait=False)

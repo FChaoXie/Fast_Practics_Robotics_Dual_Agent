@@ -120,7 +120,7 @@ class VisualGraspDecisions(TestCase):
     def test_reported_grasp_continues_exact_step_or_nested_skill_without_repetition(self):
         def review(prompt, payload):
             frame = payload["history"]["failure"]["observation"]["frame_id"]
-            return dict(visual_grasp="held", frame_id=frame, retry_observation=True)
+            return dict(probes=[], visual_grasp="held", frame_id=frame, retry_observation=True)
 
         self.cell.config["feedback_monitor"]["lift_observation_frames"] = 2
         for nested in (False, True):
@@ -193,7 +193,7 @@ class VisualGraspDecisions(TestCase):
         first = self.session().run_task(task)
         def review(prompt, payload):
             frame = payload["history"]["failure"]["observation"]["frame_id"]
-            return dict(visual_grasp="held", frame_id=frame, retry_observation=True)
+            return dict(probes=[], visual_grasp="held", frame_id=frame, retry_observation=True)
         model = Mock(side_effect=review)
         self.assertTrue(self.log.advise(first.job_id, first.version, first.question_id, "execute once"))
         result = self.session().follow(first.job_id, wait=False, advisor=ModelPlanner(model))

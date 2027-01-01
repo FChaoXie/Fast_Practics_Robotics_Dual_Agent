@@ -51,7 +51,7 @@ class OperatorTransactions(TestCase):
         from unittest.mock import Mock
         from harness.planner.planning import ModelPlanner
         first = self.waiting()
-        model = Mock(return_value={"values": {"tolerance_m": "7mm"}})
+        model = Mock(return_value={"probes": [], "values": {"tolerance_m": "7mm"}})
         self.assertTrue(self.log.advise(first.job_id, first.version, first.question_id,
                                         "把之前抓取的定位误差放宽到 7 毫米即可"))
         result = self.session().follow(first.job_id, advisor=ModelPlanner(model), wait=False)

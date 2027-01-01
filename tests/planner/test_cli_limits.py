@@ -21,7 +21,7 @@ class CliLimits(unittest.TestCase):
         self.task.write_text(json.dumps(dict(goal="measure", steps=[dict(tool="measure")],
             verification={"id": "measured"}, budget={"requests": 7, "calls": 20, "captures": 3})))
         self.prefix = ["--database", str(self.path), "--library", root.name]
-        self.plan = {"outline": ["Use measure to get target depth and check for measurement gaps."],
+        self.plan = {"probes": [], "outline": ["Use measure to get target depth and check for measurement gaps."],
                      "steps": [{"tool": "measure"}], "estimated_rounds": 1,
                      "verification": {"id": "measured"}}
 
@@ -63,7 +63,7 @@ class CliLimits(unittest.TestCase):
                 self.assertEqual(get_review(db, result.job_id)["reason"], "model_budget_exhausted")
 
     def test_cap_covers_repair_and_automatic_review_no_bad_dispatch(self):
-        bad = dict(steps=[dict(tool="set_gripper_width", args={"width_m": .01})])
+        bad = dict(probes=[dict(step_ref="close")], steps=[dict(step_id="close", tool="set_gripper_width", args={"width_m": .01})])
         with patch("harness.cli.JsonModel") as factory:
             model = factory.return_value
             model.side_effect = [bad, {**self.plan, "estimated_rounds": 2}]
@@ -77,20 +77,20 @@ class CliLimits(unittest.TestCase):
             self.assertIn("outline", history["failure"]["error"])
             self.assertEqual(self.load(result)["expected_rounds"], 2)
 
-    def test_review_retry_cannot_exceed_remaining_quota(self):
+    def test_review_reservation_is_inside_the_global_ceiling(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parser().parse_args(["run", "--goal", "measure", "--max-review-requests", "2"])
         with patch("harness.cli.JsonModel") as factory:
             model = factory.return_value
-            model.side_effect = [self.plan, TimeoutError, TimeoutError]
-            result = self.cli("run", "--goal", "measure", "--max-model-requests", "3", "--max-review-requests", "4", "--once")
+            model.return_value = self.plan
+            result = self.cli("run", "--goal", "measure", "--max-model-requests", "3",
+                              "--max-review-requests", "1", "--once")
             self.assertEqual(result.status, "SUCCEEDED", result.reason)
             with closing(Journal(self.path)) as db:
-                self.assertEqual(get_review(db, result.job_id)["state"], "RETRY")
-                self.assertTrue(process(db, result.job_id, model, force=True))
+                self.assertEqual(db.load(result.job_id)["limits"]["requests"], 2)
                 self.assertFalse(process(db, result.job_id, model, force=True))
-                review = get_review(db, result.job_id)
-                self.assertEqual(review["state"], "LOCAL")
-                self.assertEqual(sum(a["requests"] for a in review["accounting"]), 2)
-                self.assertEqual(model.call_count, 3)
+                self.assertEqual(get_review(db, result.job_id)["critic_requests"], 0)
+                model.assert_called_once()
 
     def test_resume_auto_goal_after_zero_request_limit(self):
         with patch("harness.cli.JsonModel") as factory:
@@ -106,13 +106,13 @@ class CliLimits(unittest.TestCase):
             self.assertEqual(result.status, "SUCCEEDED", result.reason)
             model.assert_called_once()
             job = self.load(result)
-            self.assertEqual((job["human"], job["requests"], job["limits"]["requests"]), (1, 1, 1))
+            self.assertEqual((job.get("human", 0), job["requests"], job["limits"]["requests"]), (0, 1, 1))
 
     def test_wait_for_reply_reuses_original_prompt_across_pause_without_retry(self):
         waiting = self.cli("run", "--task", str(self.task), "--planner", "local",
                            "--max-tool-calls", "0", "--once")
         original = self.load(waiting)
-        self.assertEqual((waiting.status, original["human"]), ("WAITING_INPUT", 1))
+        self.assertEqual((waiting.status, original.get("human", 0)), ("WAITING_INPUT", 0))
         attach = ("resume", waiting.job_id, "--wait-for-reply")
         with patch.object(ToolSession, "_drive") as drive, patch("harness.action_feedback.refresh_pending") as poll:
             with patch("harness.supervision.Supervisor._input", return_value="/pause"), redirect_stderr(io.StringIO()):
@@ -121,7 +121,9 @@ class CliLimits(unittest.TestCase):
             self.assertEqual(self.load(paused)["signal"], "pause")
             again = self.cli(*attach, "--once")
             self.assertEqual(again, waiting)
-            self.assertEqual(self.load(again), original)
+            attached = self.load(again)
+            self.assertGreater(attached["checkpoint_version"], original["checkpoint_version"])
+            self.assertEqual(attached, dict(original, checkpoint_version=attached["checkpoint_version"]))
             drive.assert_not_called()
             poll.assert_not_called()
         self.assertTrue(self.cli("advise", waiting.job_id, str(waiting.version),
@@ -148,12 +150,12 @@ class CliLimits(unittest.TestCase):
             rejected()
             db.signal(waiting.job_id, "pause")
             for question in (None, "mismatched"):
-                db.save(dict(original, status="PAUSED", question=question))
+                db.save(dict(original, checkpoint_version=db.load(waiting.job_id)["checkpoint_version"], status="PAUSED", question=question))
                 rejected()
             db.signal(waiting.job_id, "")
-            db.save(dict(original, pending_advice="earlier reply"))
+            db.save(dict(original, checkpoint_version=db.load(waiting.job_id)["checkpoint_version"], pending_advice="earlier reply", budget_wait=False))
             rejected()
-            db.save(original)
+            db.save(dict(original, checkpoint_version=db.load(waiting.job_id)["checkpoint_version"]))
             stop = db.submit(cell.id, "other", "stop", dict(operation="stop_motion"),
                              lambda: dict(state="COMPLETED"))
             rejected()
@@ -177,28 +179,100 @@ class CliLimits(unittest.TestCase):
             self.assertEqual(self.load(waiting)["advice"], "/retry")
             drive.assert_not_called()
 
-    def test_human_hold_survives_resume_no_hidden_nested_calls(self):
+    def test_one_atomic_extension_for_tool_and_human_quota(self):
         state = self.cli("run", "--task", str(self.task), "--planner", "local", "--once",
                          "--max-tool-calls", "1", "--max-human-requests", "0")
-        self.assertEqual(state.status, "WAITING_INPUT")
         job = self.load(state)
-        self.assertTrue(job["human_budget_blocked"])
+        self.assertEqual(state.status, "WAITING_INPUT")
+        self.assertTrue(job["budget_wait"])
         self.assertEqual((job["calls"], job["exhausted"]), (1, "calls"))
         self.assertEqual(job.get("human", 0), 0)
         again = self.cli("resume", state.job_id, "--once")
         self.assertEqual(again.question_id, state.question_id)
-        def reply(prompt, text):
-            return self.cli("advise", prompt.job_id, str(prompt.version), prompt.question_id, text)["matched"]
-        self.assertFalse(reply(state, "/retry"))
-        self.assertTrue(reply(state, "/extend"))
-        original = self.cli("resume", state.job_id, "--once")
-        self.assertEqual(original.reason, job["deferred_question"])
-        self.assertNotEqual(original.question_id, state.question_id)
-        self.assertEqual(self.load(original)["calls"], 1)
-        self.assertTrue(reply(original, "/extend"))
+        def reply(*text):
+            return self.cli("advise", state.job_id, str(state.version), state.question_id, *text)["matched"]
+        self.assertTrue(reply("/extend"))
+        status = self.load(state)
+        self.assertIn("Limits unchanged", status["budget_notice"])
+        self.assertEqual(status["limits"], job["limits"])
+        self.assertEqual(status["question"], state.question_id)
+        self.assertTrue(reply("/extend", "calls=20", "human=2"))
+        self.assertTrue(reply("/extend human=2 calls=20"))
+        approved = self.load(state)
+        self.assertEqual((approved["limits"]["calls"], approved["limits"]["human"]), (21, 2))
+        self.assertEqual(approved.get("human_advice", []), [])
         done = self.cli("resume", state.job_id, "--once")
         self.assertEqual(done.status, "SUCCEEDED", done.reason)
-        self.assertEqual(self.load(done)["human"], 1)
+        self.assertEqual(self.load(done).get("human", 0), 0)
+        with closing(Journal(self.path)) as db:
+            events = db.events(state.job_id)
+            self.assertEqual(sum(e["kind"] == "extend" for e in events), 1)
+            self.assertFalse(any(e["kind"] == "human_request" for e in events))
+
+    def test_partial_round_extension_cannot_dispatch_over_the_paid_ceiling(self):
+        with patch("harness.cli.JsonModel") as factory:
+            model = factory.return_value
+            model.return_value = self.plan
+            state = self.cli("run", "--goal", "measure", "--max-rounds", "0",
+                             "--max-model-requests", "0", "--max-human-requests", "0", "--once")
+            self.assertEqual(state.status, "WAITING_INPUT")
+            self.assertIn("rounds", state.reason)
+            self.assertIn("requests", state.reason)
+            def reply(*text):
+                return self.cli("advise", state.job_id, str(state.version), state.question_id, *text)["matched"]
+            self.assertTrue(reply("/extend", "rounds=1"))
+            again = self.cli("resume", state.job_id, "--once")
+            self.assertEqual((again.status, again.question_id), ("WAITING_INPUT", state.question_id))
+            held = self.load(again)
+            self.assertEqual(held["limits"]["rounds"], 1)
+            self.assertEqual(held["limits"]["requests"], 0)
+            self.assertEqual(held.get("human", 0), 0)
+            self.assertNotIn("advice", held)
+            model.assert_not_called()
+            self.assertTrue(reply("/extend", "1"))
+            done = self.cli("resume", state.job_id, "--once")
+            self.assertEqual(done.status, "SUCCEEDED", done.reason)
+            self.assertEqual(model.call_count, 1)
+            ctx = model.call_args.args[1]
+            self.assertEqual(ctx["task"]["budget"]["requests"], 1)
+            self.assertEqual(ctx["history"]["budget"]["rounds"], {"used": 1, "limit": 1})
+            self.assertEqual(ctx["history"]["progress"]["effective_main_remaining"], 0)
+
+    def test_direct_resume_keeps_unanswered_budget_questions_with_or_without_a_marker(self):
+        with closing(Journal(":memory:")) as db, Workcell(*read_cell("sim")) as cell:
+            session = ToolSession(cell, journal=db)
+            waiting = session.run_task(dict(goal="Measure", budget=dict(calls=0), steps=[dict(tool="measure")]))
+            self.assertEqual(waiting.status, "WAITING_INPUT")
+            job = db.load(waiting.job_id)
+            self.assertTrue(job["budget_wait"])
+            with patch.object(ToolSession, "_drive") as drive:
+                self.assertEqual(session.resume(waiting.job_id), waiting)
+                job.pop("budget_wait")
+                job.pop("exhausted")
+                db.save(job)
+                self.assertEqual(session.resume(waiting.job_id), waiting)
+                self.assertEqual(session.follow(waiting.job_id, advisor=None, wait=False), waiting)
+                self.assertEqual(job, db.load(waiting.job_id))
+                drive.assert_not_called()
+
+    def test_extension_preserves_an_unanswered_question_with_a_stale_tool_marker(self):
+        with closing(Journal(":memory:")) as db, Workcell(*read_cell("sim")) as cell:
+            session = ToolSession(cell, journal=db)
+            job = session._create(dict(goal="select", budget=dict(requests=0, human=0, calls=0)))
+            job.update(status="WAITING_INPUT", exhausted="calls", question="original-q",
+                       human_budget_blocked=True, deferred_question="Which part?",
+                       clarification="Which part?", reason="Human quota exhausted.")
+            db.save(job)
+            self.assertTrue(db.advise(job["id"], job["version"], job["question"], "/extend calls=10"))
+            self.assertNotIn("advice", db.load(job["id"]))
+            self.assertTrue(db.advise(job["id"], job["version"], job["question"], "/extend human=1"))
+            with patch.object(ToolSession, "_drive") as drive:
+                waiting = session.follow(job["id"], advisor=None, wait=False)
+                drive.assert_not_called()
+            self.assertEqual(waiting.status, "WAITING_INPUT")
+            self.assertEqual(waiting.reason, "Which part?")
+            self.assertEqual(db.load(job["id"])["human"], 1)
+            self.assertFalse(cell.backend.writes)
 
     def test_human_limit_caps_callbacks_and_recovers_same_question(self):
         with closing(Journal(":memory:")) as db, Workcell(*read_cell("sim")) as cell:

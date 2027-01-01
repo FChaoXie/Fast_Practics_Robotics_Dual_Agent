@@ -11,11 +11,11 @@ R 给出目标、容差、可选动作和所需关键帧。E 在同一任务内�
 | `placement_pose` | 目标框架与物体在 TCP 中的位姿 | 纯计算目标 TCP 位姿和可选的接近位姿 |
 | `probe_alignment` | `target`、`destination`、`tolerance_m`，可选方向特征 | 依据实测偏差做至多一次校正并复测 |
 | `align_objects` | 同上，可指定 `axes` 和 `attempts` | 默认沿基座 xy 校正，支持三维位置、偏航角和完整姿态的闭环校正 |
-| `probe_grasp` | 当前 TCP 处的目标、`tolerance_m` | 试夹。视觉和夹爪反馈一致时得到候选，仍需试提 |
+| `probe_grasp` | Target at the current TCP, `tolerance_m` | Try a grasp and record a candidate. Use a trial lift if needed. Reuse a matching accepted holding decision. |
 | `probe_lift` | 同臂同目标的有效试夹基线、目标、`lift_m` 和容差 | 重新获取夹持证据，再沿基座 +Z 试提，确认工件跟随夹爪上升 |
 | `check_holding` | 同一任务中可沿用刚才的试抓参数 | 仅重测。试提之前只报告候选，试提后结合共移结果复核持物状态 |
 | `pick_object` | 目标、接近高度、试提高度和容差 | 定位、张爪、预抓、重定位纠偏、接近、试夹、试提 |
-| `place_object` | 目标、放置点、接近高度和容差 | 复测夹持、搬运、下降、放开、撤回，确认工件仍在目标区域 |
+| `place_object` | Target, placement point, approach height and tolerance | Transport, lower, release, withdraw and check the placement. With [release_evidence](operator-control.md#one-decision-per-grasp), verify and release in place without moving the arm. |
 | `pick_and_place` | 抓取及放置参数 | 只有试提证据通过才进入放置，输出最近的放置证据和抓取帧标识 |
 
 ## 一次抓放如何配置
@@ -271,9 +271,10 @@ loss of contact disqualifies the trial. A `missing_grasp_baseline` message
 alone cannot recover it. If the operator confirmed a localization setting before that lift,
 the original observation records the effective value.
 
-At a pending completed lift, `recheck and continue` revalidates the grasp and
-continues the task on success. `recheck only` revalidates the grasp and leaves any
-remaining steps pending. If observations still disagree, E reports the
+At a pending completed lift, `recheck and continue` resolves the original trial and
+continues the task on success. `recheck only` leaves later steps pending.
+E reuses a matching accepted decision when permitted. For an unresolved trial
+whose fresh observations still disagree, E reports the
 separate measurements and asks R for a read-only review when available.
 
 #### Reporting a grasp while physical evidence is pending
@@ -285,8 +286,9 @@ R can report `visual_grasp` with the latest image ID actually supplied for revie
 
 Visual tracking takes priority when the jaw opening is ambiguous. A supported
 series can produce a measured holding decision and resume the plan without another
-confirmation, closure or lift. A report without sufficient measurements still
-permits independent destination inspection. See [operator control](operator-control.md)
+confirmation, closure or lift. A scoped decision can also resolve holding while
+preserving `physical_proof=false`. Later operations still require their own
+measurements and checks. See [operator control](operator-control.md)
 for the conditions, scopes and limits.
 
 ### Operator settings for a pending step

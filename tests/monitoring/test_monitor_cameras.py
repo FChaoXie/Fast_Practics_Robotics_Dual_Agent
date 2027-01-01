@@ -58,9 +58,9 @@ class CameraMonitorTests(unittest.TestCase):
         self.arm_factory.assert_not_called()
 
         model = Mock(side_effect=[
-            {"steps": [{"tool": "capture", "args": {"camera": "fixed"}, "as": "task_frame"},
+            {"probes": [], "steps": [{"tool": "capture", "args": {"camera": "fixed"}, "as": "task_frame"},
                        {"tool": "replan"}], "outline": ["Use capture to obtain a fixed camera image"], "estimated_rounds": 2},
-            {"verification": {"id": "measured", "value": "$task_frame"}},
+            {"probes": [], "verification": {"id": "measured", "value": "$task_frame"}},
         ])
         db = Journal(":memory:")
         self.addCleanup(db.close)
@@ -89,10 +89,10 @@ class CameraMonitorTests(unittest.TestCase):
         self.feeds.start()
         self.wait(lambda: all(row["state"] == "live" for row in self.feeds.status()))
         model = Mock(side_effect=[
-            {"steps": [{"tool": "capture", "args": {"camera": "fixed"}, "as": "frame"},
+            {"probes": [], "steps": [{"tool": "capture", "args": {"camera": "fixed"}, "as": "frame"},
                        {"tool": "inspect_image", "args": {"image": "$frame"}, "as": "photo"}],
              "outline": ["Use capture to obtain an image", "Use inspect_image to check the part"], "estimated_rounds": 2},
-            {"assessment": {"success": True, "checks": [
+            {"probes": [], "assessment": {"success": True, "checks": [
                 {"criterion": 0, "satisfied": True, "evidence": ["$photo"], "reason": "The part is visible"}]}},
         ])
         db = Journal(":memory:")

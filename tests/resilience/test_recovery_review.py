@@ -58,7 +58,7 @@ class RecoveryReviewTests(TestCase):
         first = self.session(bench).run_task(task)
         self.assertIn("Co-motion error 4.200 mm, tolerance 3 mm", first.reason)
         self.assertTrue(self.log.advise(first.job_id, first.version, first.question_id, "execute"))
-        model = Mock(return_value=dict(advice="Check the depth reading again.", retry_observation=True,
+        model = Mock(return_value=dict(probes=[], advice="Check the depth reading again.", retry_observation=True,
                                        steps=[dict(tool="move_l")], held=False))
         session = self.session(bench)
         result = session.follow(first.job_id, advisor=ModelPlanner(model), wait=False)
@@ -114,7 +114,7 @@ class RecoveryReviewTests(TestCase):
         session = self.session(bench)
         first = session.run_task(dict(measurement(), budget=dict(requests=0)))
         reviewer = Mock(spec=["plan"])
-        reviewer.plan.return_value = dict(retry_observation=True)
+        reviewer.plan.return_value = dict(probes=[], retry_observation=True)
         self.assertTrue(self.log.advise(first.job_id, first.version, first.question_id, "execute once"))
         limited = session.follow(first.job_id, advisor=reviewer, wait=False)
         self.assertIn("requests budget exhausted", limited.reason)
@@ -136,7 +136,7 @@ class RecoveryReviewTests(TestCase):
         bench.unavailable.clear()
         self.assertTrue(self.log.advise(first.job_id, first.version, first.question_id, "execute once"))
         reviewer = Mock(spec=["plan"])
-        reviewer.plan.return_value = dict(steps=jaw_steps("rear", .03), retry_observation=True)
+        reviewer.plan.return_value = dict(probes=[], steps=jaw_steps("rear", .03), retry_observation=True)
         result = self.session(bench).follow(first.job_id, advisor=reviewer, wait=False)
         self.assertEqual(result.status, "WAITING_INPUT", result.reason)
         self.assertEqual([arm for arm, _, _ in bench.writes], ["left"])

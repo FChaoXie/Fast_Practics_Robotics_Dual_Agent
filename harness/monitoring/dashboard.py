@@ -11,6 +11,7 @@ import sqlite3
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from harness.motion.action_feedback import policy_for
@@ -18,7 +19,8 @@ from harness.runtime.cell import Workcell, read_cell
 from harness.grasp.grasp_recovery import lift_receipt_id, review_limits
 from harness.grasp.holding_reports import pending_path
 from harness.runtime.journal import Journal
-from harness.planner.progress import limits, reasoning
+from harness.planner.progress import (budget_blockers, budget_snapshot, exhausted_limits,
+                                      parse_extension, reasoning)
 from harness.resilience.recovery import path_of
 
 WEB = Path(__file__).resolve().parents[1] / "web"
@@ -105,6 +107,12 @@ def _summary(db, job_id, cell, workcell=None):
         raise KeyError("No such task at this workcell")
     job = json.loads(row[0])
     events, actions = _recent(db, job_id)
+    if workcell and "criterion_status" not in job and job.get("completion_criteria"):
+        # Older archives predate per-criterion evidence. Derive the display from
+        # receipts on the same read transaction. Never dispatch or save this view.
+        from harness.validation import completion
+        log = Journal.read_view(db)
+        completion.progress_context(SimpleNamespace(log=log, cell=workcell), job, log.actions(job_id))
     progress = reasoning(job)
     steps = job.get("steps", [])
     goal = job["task"]["goal"]
@@ -125,7 +133,6 @@ def _summary(db, job_id, cell, workcell=None):
         summary.update(_lift_summary(db, job, workcell))
         if not summary.get("completed_lift"):
             from harness.grasp.grasp_recovery import pending_close
-            from types import SimpleNamespace
             # The dashboard has a read-only connection and no execution backend.
             if workcell and job.get("grasp_baselines"):
                 log = Journal.read_view(db)
@@ -135,15 +142,18 @@ def _summary(db, job_id, cell, workcell=None):
                     report = job.get("holding_report", {})
                     if report.get("action_id") == binding["action_id"]:
                         summary["holding_report"] = _brief(report)
-    last = next((e for e in events if e["kind"] in ("reasoning_request", "reasoning_estimate")), {})
+    summary["criterion_status"] = [_brief(item) for item in job.get("criterion_status", [])]
+    summary["budget_sources"] = job.get("budget_sources", {})
     summary.update(goal=goal, rounds_limit=progress["rounds_limit"], signal=row[1], events=events, actions=actions, advice_pending=bool(job.get("advice")),
                    outline=job.get("outline") or job.get("reference_outline", []),
                    reference=job.get("reference_outline", []),
                    steps=[{"name": s["tool"], "label": s.get("as"), "args": _brief(s.get("args", {}))}
                           for s in steps],
                    criteria=criteria, pending=criteria if pending is None else pending,
-                   budgets={k: {"used": job.get("main_rounds" if k == "rounds" else k, 0), "limit": v} for k, v in limits(job).items()},
-                   severity=progress["severity"], pace=progress["pace"], reminder=last.get("round_instruction", ""),
+                   budgets=budget_snapshot(job), budget_notice=job.get("budget_notice", ""),
+                   exhausted_limits=exhausted_limits(job), budget_blockers=budget_blockers(job),
+                   effective_main_remaining=progress["effective_main_remaining"],
+                   severity=progress["severity"], pace=progress["pace"], reminder=_brief(progress["round_instruction"]),
                    remaining_percent=progress["remaining_percent"])
     return summary
 
@@ -234,6 +244,7 @@ class Dashboard:
         # belong to this process and should follow the usual pause semantics.
         options = dict(options)
         options.pop("wait_for_reply", None)
+        options.pop("allow_seated_release", None)
         # Only a pause from this UI keeps the live process attached. Terminal
         # interrupts and --once retain their ordinary return semantics.
         while (result.status == "PAUSED" and result.reason == "pause" and self.pause_requested
@@ -300,8 +311,9 @@ class Dashboard:
                 if op == "advise" and not signal:
                     text = data.get("text")
                     if (not isinstance(text, str) or not 0 < len(text.strip()) <= 2000
-                            or (text.strip().startswith("/") and text.strip() not in ("/retry", "/extend"))):
-                        raise ValueError("Enter a suggestion, /retry or /extend.")
+                            or (text.strip().startswith("/") and text.strip() != "/retry"
+                                and parse_extension(text) is None)):
+                        raise ValueError("Enter a suggestion, /retry, /extend 20 or /extend requests=20 calls=100.")
                     if not data.get("question") or not log.advise(job_id, job["version"], data["question"], text.strip()):
                         raise ValueError("The question changed, already has a reply, or needs a budget extension.")
                     return

@@ -22,7 +22,7 @@ class ScopedIncidentTests(TestCase):
                      ("object_did_not_follow", "ambiguous_grasp", "missing_grasp_baseline")]
         probe = Mock(side_effect=responses)
         reviewer = Mock(spec=["plan"])
-        reviewer.plan.return_value = dict(advice="Check the recorded measurements.")
+        reviewer.plan.return_value = dict(probes=[], advice="Check the recorded measurements.")
         with patch.dict(self.catalog.handlers, probe_lift=lambda ctx, **kw: probe(ctx, **kw)):
             first = self.session.run_task(dict(goal="Inspect the sample", steps=[step]))
             self.assertEqual(first.status, "WAITING_INPUT")

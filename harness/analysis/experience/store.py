@@ -13,7 +13,9 @@ from .classification import classify
 from .evidence import project
 from .summary import summarize
 
-_VERSION = 1
+_VERSION = 2
+_CASES = "CREATE TABLE cases(job TEXT, effect TEXT, seq INTEGER, body TEXT, PRIMARY KEY(job,seq))"
+_TABLES = {"summaries", "observations", "choices", "faults"}
 _SCHEMA = """
 CREATE TABLE summaries(job TEXT PRIMARY KEY, family TEXT, platform TEXT,
     through INTEGER, metadata TEXT, body TEXT);
@@ -60,8 +62,21 @@ def _open(path, *, journal=None, timeout_ms=100):
         version = db.execute("PRAGMA user_version").fetchone()[0]
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if writable and not tables and not version:
-            db.executescript("BEGIN IMMEDIATE;" + _SCHEMA + f"PRAGMA user_version={_VERSION}; COMMIT;")
-        elif version != _VERSION or tables != {"summaries", "observations", "choices", "faults"}:
+            db.executescript("BEGIN IMMEDIATE;" + _SCHEMA + _CASES + f"; PRAGMA user_version={_VERSION}; COMMIT;")
+        elif writable and version == 1 and tables == _TABLES:
+            # Re-project legacy records from their original events, atomically.
+            # The old projections lack consumer bindings and cannot certify use.
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute(_CASES)
+                db.execute(f"PRAGMA user_version={_VERSION}")
+                for job_id, in db.execute("SELECT job FROM summaries").fetchall():
+                    for table in _TABLES:
+                        db.execute(f"DELETE FROM {table} WHERE job=?", (job_id,))
+                    _update(journal, job_id, db)
+                yield db
+            return
+        elif version != _VERSION or tables != _TABLES | {"cases"}:
             raise ValueError("Incompatible experience database.")
         with db:
             db.execute("BEGIN IMMEDIATE" if writable else "BEGIN")
@@ -114,6 +129,14 @@ def _update(journal, job_id, db):
     db.execute("DELETE FROM choices WHERE job=?", (job_id,))
     db.executemany("INSERT INTO choices VALUES (?,?,?,?)",
                    ((job_id, c["effect"], c["seq"], _encode(c)) for c in choices))
+    db.execute("DELETE FROM cases WHERE job=?", (job_id,))
+    # This table has no coordinates, historical bindings, instance IDs or raw text.
+    cases = [{k: v for k, v in c.items() if k not in ("instance", "target_id", "incident_id")}
+             for c in summary["cases"]]
+    cases.extend(dict(kind="coverage", effect=r["tool"], **{k: v for k, v in r.items() if k != "pose_key"})
+                 for r in summary["motion_previews"] if r["risk"])
+    db.executemany("INSERT INTO cases VALUES (?,?,?,?)",
+                   ((job_id, c["effect"], c["seq"], _encode(c)) for c in cases))
     db.execute("DELETE FROM faults WHERE job=?", (job_id,))
     db.executemany("INSERT INTO faults VALUES (?,?,?,?)",
                    ((job_id, f["error"], f["records"], f["incidents"]) for f in summary["errors"]))
@@ -129,7 +152,7 @@ def sync(journal, job_id, path=None):
 def rebuild(journal, path=None):
     """Replace this journal's complete index in one transaction, retaining it on error."""
     with _open(path or default_path(journal), journal=journal) as db:
-        for table in ("summaries", "observations", "choices", "faults"):
+        for table in _TABLES | {"cases"}:
             db.execute(f"DELETE FROM {table}")
         ids = journal.db.execute("SELECT id FROM jobs ORDER BY id").fetchall()
         return [_update(journal, job_id, db) for job_id, in ids]
@@ -153,6 +176,12 @@ def lookup(path, family, platform, *, exclude_job, effect=None, timeout_ms=100):
             if effect:
                 where += " AND effect=?"
                 params += (effect,)
+            cases = []
+            for job, body in db.execute("SELECT job,cases.body FROM summaries JOIN cases USING(job)"
+                                        + where + " ORDER BY job,seq", params):
+                if time.monotonic() >= deadline:
+                    return empty
+                cases.append(dict(json.loads(body), job_id=job))
             decisions = []
             for job, scene, body in db.execute(query + where + " ORDER BY job,seq", params):
                 if time.monotonic() >= deadline:
@@ -162,7 +191,7 @@ def lookup(path, family, platform, *, exclude_job, effect=None, timeout_ms=100):
                     c["outcome"] = "failed"
                 if not c["mixed"]:
                     decisions.append(dict(c, job_id=job, family=family, platform=platform, scene=scene))
-            return dict(decisions=decisions, errors=errors) if time.monotonic() < deadline else empty
+            return dict(decisions=decisions, errors=errors, cases=cases) if time.monotonic() < deadline else empty
     except (sqlite3.Error, OSError, ValueError, KeyError, TypeError):
         return empty
 
@@ -196,7 +225,8 @@ def _group(db, key, cohort):
 
 def _methods(db, cohort):
     """One vote per job, method and input category. Retain all retries and mixed cases."""
-    fields = ("stage", "effect", "canonical", "version", "variant", "has_box", "nested", "role", "error")
+    fields = ("stage", "effect", "canonical", "version", "variant", "has_box", "nested",
+              "role", "error", "feature", "phase", "criteria", "criteria_version", "criteria_id")
     groups = defaultdict(dict)
     for job in cohort:
         for body, in db.execute("SELECT body FROM choices WHERE job=? ORDER BY seq", (job["job_id"],)):

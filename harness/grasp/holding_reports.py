@@ -7,15 +7,16 @@ from time import monotonic
 from harness.analysis.recommendation import context as suggestions
 from harness.operator.directives import active_policy
 
-from harness.planner.advice import active_advice
+from harness.planner.advice import active_advice, operator_instruction
 from harness.planner.planning_context import current_summary
-from harness.registry.catalog import substitute
+from harness.skills.compat_tools import image_upload_allowed
 from harness.runtime.execution import Invocation, observation_only
 from harness.resilience.failure_context import path_of
 from harness.grasp.grasp_recovery import completed_lift, pending_close
 from harness.runtime.journal import compact
-from harness.planner.planning import ModelPlanner, english_prompt
-from harness.planner.progress import charge_request
+from harness.planner.probe_contract import readonly
+from harness.planner.planning import ModelPlanner, english_prompt, readonly_reply
+from harness.planner.progress import BudgetSpent
 from harness.validation.verification import gaps_of
 
 
@@ -75,10 +76,16 @@ def trial(session, job):
 
 
 def active_report(session, job):
-    """An old report is never about a different closure, object, or physical scene."""
+    """A diagnostic record may outlive its geometry, never its closure."""
     report = job.get("holding_report")
-    if (not report or report.get("epoch") != session.log.latest_action(job["cell"])
-            or report.get("calibration") != session.cell.revision):
+    if not report or report.get("calibration") != session.cell.revision:
+        return None
+    from harness.runtime.physical_state import accepted
+    row = accepted(session, job, report.get("arm"))
+    if row and all(row.get(key) == report.get(key) for key in ("path", "action_id", "target", "close_id", "source")):
+        return report
+    if (report.get("accepted") or report.get("source") in ("operator", "model")
+            or report.get("epoch") != session.log.latest_action(job["cell"])):
         return None
     state = job.get("grasp_baselines", {}).get(report.get("arm"), {})
     stage = job.get("manipulation", {}).get(report.get("path"), {})
@@ -91,6 +98,14 @@ def active_report(session, job):
             or state.get("invalid_gaps") or (state.get("lift") and not report.get("physical_proof"))):
         return None
     return report
+
+
+def accepted_report(session, job):
+    """A current operator/model decision usable by the next operation."""
+    from harness.runtime.physical_state import usable
+    report = active_report(session, job)
+    if report and usable(session, job, report["arm"]):
+        return report
 
 
 def independent(session, job, name, *, resolve_alias=True):
@@ -115,77 +130,71 @@ def observation_tools(session, job):
     return [spec for spec in session.search() if independent(session, job, spec["name"])]
 
 
-def _request_steps(supervisor, job, report):
+def _request_steps(supervisor, job, report, *, recovery=None):
     """Ask for observations only. Never install another plan over the failed operation."""
     session, advisor = supervisor.session, supervisor.advisor
-    if advisor is None:
+    if (advisor is None or session.log.load(job["id"])["signal"] or not active_report(session, job)
+            or session.log.outstanding(job["cell"]) or session.log.motion_lock(job["cell"])):
         return []
     specs = observation_tools(session, job)
     history = dict(holding_report=deepcopy(report), read_only=True, human_advice=active_advice(job),
                    remaining=deepcopy(job["steps"][job["position"]+1:]),
                    roles=session.cell.inventory.resolve_roles())
+    context = dict(recovery or {})
+    images = context.pop("images", [])
+    allowed = image_upload_allowed(job, session.cell)
+    history.update(observation_recovery=context, images=images if allowed else [],
+                   image_upload_allowed=allowed, diagnosis=report.get("diagnosis", {}))
+    history["operator_instruction"] = operator_instruction(job)
     if policy := active_policy(session.catalog, job):
         history["operator_tool_policy"] = policy
     for key in ("parameter_overrides", "holding_decisions", "operator_localization", "operator_update"):
         if job.get(key):
             history[key] = deepcopy(job[key])
     history["current_task_summary"] = current_summary(job)
-    charge_request(job, "repair")
-    session.log.event(job["id"], "reasoning_request", request_kind="repair", purpose="independent")
-    record = suggestions.attach(session, job, history, "independent", specs)
-    session._checkpoint(job)
-    started = monotonic()
-    if isinstance(advisor, ModelPlanner):
-        from harness.planner.planning_context import capability_index
-        plan = advisor.model(english_prompt(
-            "The grasp was reported held. Plan only independent observations of the destination "
-            "and geometry with stationary cameras. Use the latest confirmed destination and human guidance. "
-            "No grasp, contact check, motion, writes or task verdict. "
-            "Return JSON {steps:[{tool,args,as}]}, using only the supplied tools. If none apply return empty steps."),
-            dict(task=deepcopy(job["task"]), history=history, tools=capability_index(specs)))
-    else:
-        plan = advisor.plan(deepcopy(job["task"]), specs, session.cell.inventory, history)
+    from harness.planner import request_log
+    with request_log.attempt(session, job, "repair", history, purpose="independent",
+                             model=getattr(advisor, "model", None)):
+        record = suggestions.attach(session, job, history, "independent", specs)
+        session._checkpoint(job)
+        started = monotonic()
+        if isinstance(advisor, ModelPlanner):
+            from harness.planner.planning_context import capability_index
+            from harness.planner.observation_policy import OBSERVATION_POLICY
+            plan = readonly_reply(advisor.model, english_prompt(
+                OBSERVATION_POLICY + "\n"
+                "Preserve the reported grasp and original action. Diagnose the missing observations and plan "
+                "independent measurements with stationary cameras. Latest human instructions take precedence. "
+                "Use only live $names from observation_recovery.available or this plan. Other records are historical. "
+                "Keep useful results and change failed methods. If the operator wrist has no better view, request "
+                "the observer wrist for localization only, never for grasp review. The operator wrist can also help "
+                "when the observer has no good view. Inspect observation_recovery.view_request and any attached "
+                "alternate view first. Use capture_keyframe with arm set to the operator, then use this exposure's "
+                "T_base_camera for operator-base geometry. Respect human camera constraints. Use "
+                "discover_regions or measure_region on a fresh capture, or segment with box_xyxy from that same "
+                "image. Never reuse a box on another image or treat a proposal as object identity or proof. "
+                "No grasp, lift, contact check, motion, writes, settings, repeated confirmation or task verdict. "
+                "Return JSON {steps:[{tool,args,as}]} using supplied tools only. If none apply return empty steps."),
+                dict(task=request_log.task_view(job), history=history, tools=capability_index(specs)))
+        else:
+            plan = readonly(advisor.plan(request_log.task_view(job), specs, session.cell.inventory, history))
     suggestions.record_choice(session, job, record, plan, advisor, started)
     return plan.get("steps", []) if isinstance(plan, dict) else []
 
 
-def _observe(supervisor, job, report, steps):
-    """Outputs are local to this detour. They cannot overwrite existing motion inputs."""
-    session = supervisor.session
-    local = {}
-    with observation_only(session, independent=True):
-        for index, step in enumerate(steps):
-            if not isinstance(step, dict) or not independent(session, job, step.get("tool")):
-                break
-            if session.log.load(job["id"])["signal"] or not active_report(session, job):
-                break
-            name = job.get("tool_aliases", {}).get(step["tool"], step["tool"])
-            key = step.get("as", step["tool"])
-            if not isinstance(key, str) or key in local:
-                break
-            roles = session.cell.inventory.resolve_roles(step.get("roles"))
-            args = substitute(step.get("args", {}), {**local, "task": job["task"], "roles": roles})
-            reader = Invocation(session, job, f"{report['path']}.independent.{index}",
-                                search_scope={"target_id": step.get("target_id")})
-            output = reader.invoke(name, args)
-            if gaps_of(output):
-                report["observation_gaps"] = list(gaps_of(output))
-                break
-            local[key] = output
-            report["observations"][key] = dict(tool=name, result=compact(output))
-
-
-def accept(supervisor, job, binding, source, *, steps=None, frame_id=None, only_report=False):
+def accept(supervisor, job, binding, source, *, frame_id=None):
+    """Record a decision once. Evidence recovery is independent of who reported it."""
     session = supervisor.session
     from harness.grasp.manipulation import promote_report
-    from harness.runtime.physical_state import remember
+    from harness.runtime.physical_state import remember, decision_message
     old = active_report(session, job)
     if old and old["action_id"] == binding["action_id"] and old.get("source") in ("operator", source):
-        return old.get("message", "Holding already confirmed. Preserve the grasp.")
+        return old
     proof = promote_report(session, job, binding, source)
-    report = dict(binding, source=source, status="reported_held", frame_id=frame_id,
+    report = dict(binding, source=source, status="reported_held", frame_id=frame_id, accepted=True,
                   epoch=session.log.latest_action(job["cell"]), version=job["version"],
                   observations={}, physical_proof=False)
+    report["message"] = decision_message(report, binding["arm"])
     if proof:
         report.update(physical_proof=True, status="held", frame_id=proof.get("frame_id"),
                       observation_id=proof["observation_id"],
@@ -195,32 +204,86 @@ def accept(supervisor, job, binding, source, *, steps=None, frame_id=None, only_
     job["holding_report"] = report
     session.log.event(job["id"], "holding_report", **report)
     session._checkpoint(job)
-    if proof:
-        return report["message"]
-    # A previous failure must stay bound to its original step even if a
-    # dependency reports a gap while inspecting the destination.
+    return report
+
+
+def pending_report(session, job):
+    report = active_report(session, job)
+    if report and not report.get("physical_proof") and not accepted_report(session, job):
+        return report
+
+
+def _local_steps(session, job, report):
+    """Use a queued read prefix, or refresh cameras from an interrupted observation plan."""
+    steps = []
+    for step in job["steps"][job["position"] + 1:]:
+        if not independent(session, job, step.get("tool")):
+            break
+        steps.append(deepcopy(step))
+    if steps:
+        return steps
+    # Legacy checkpoints contain compact metadata. Never reuse an old box,
+    # image, mask index or generated pose on another exposure.
+    cameras = set()
+    for key, item in report.get("observations", {}).items():
+        result = item.get("result")
+        camera = result.get("camera") if isinstance(result, dict) else None
+        if (item.get("tool") == "capture" and isinstance(camera, str) and camera not in cameras
+                and independent(session, job, "capture")):
+            steps.append({"tool": "capture", "args": {"camera": camera}, "as": key})
+            cameras.add(camera)
+    return steps
+
+
+def recover(supervisor, job, report, *, steps=None, only_report=False):
+    """Recover readings without advancing, replacing or overwriting the parent operation."""
+    from harness.resilience.independent import observe
+    session = supervisor.session
     original = job.pop("failure_origin", None)
+    failure = job.get("failure", {})
+    stage = job.get("manipulation", {}).get(report["path"], {})
+    assessment = stage.get("latest_assessment", {})
+    diagnosis = dict(action_id=report["action_id"], error=failure.get("error"),
+                     assessment=assessment.get("assessment"), gaps=assessment.get("gaps", []),
+                     previous_gaps=report.get("observation_gaps", []),
+                     previous_error=report.get("observation_error"),
+                     review=failure.get("review", {}).get("advice"))
+    report["diagnosis"] = diagnosis
+    session.log.event(job["id"], "holding_diagnosis", **diagnosis)
     try:
-        if only_report:
-            steps = []
-        elif not steps:
-            tail = job["steps"][job["position"]+1:]
-            steps = tail if tail and independent(session, job, tail[0].get("tool")) else []
-        if not only_report and not steps and source == "operator":
-            steps = _request_steps(supervisor, job, report)
-        if isinstance(steps, list):
-            _observe(supervisor, job, report, steps)
-    except Exception as exc:
-        report["observation_error"] = f"{type(exc).__name__}: {exc}"[:300]
+        if not only_report and pending_report(session, job):
+            requested = isinstance(steps, list) and bool(steps)
+            observe(supervisor, job, report, steps if requested else _local_steps(session, job, report),
+                    request_steps=_request_steps if supervisor.advisor is not None else None,
+                    require_plan=not requested)
+    except BudgetSpent as exc:
+        job["exhausted"] = exc.key
+        report.update(observation_error=str(exc), observation_recovery=dict(status="budget"))
+        session.log.event(job["id"], "budget_exhausted", key=exc.key, reason=str(exc))
     finally:
         job.pop("failure_origin", None)
         if original is not None:
             job["failure_origin"] = original
-    results = ", ".join(report["observations"]) or "none"
-    message = (f"Accepted {source} holding report for {binding['arm']}. Independent observations: {results}. "
-               "No grasp or lift repeated. Physical holding evidence remains pending.")
-    if report.get("observation_error") or report.get("observation_gaps"):
-        message += " " + str(report.get("observation_error") or report["observation_gaps"])
+    state = report.get("observation_recovery", {})
+    results = ", ".join(state.get("current", ())) or "none"
+    message = (f"Retained {report['source']} holding report for {report['arm']}. "
+               f"Current independent observations: {results}. No grasp or lift repeated. "
+               "Physical holding evidence is still missing.")
+    failed = report.get("observation_error") or ", ".join(report.get("observation_gaps", ()))
+    cause = diagnosis.get("error")
+    for detail in dict.fromkeys([cause, failed]):
+        if detail:
+            message += " " + str(detail)[:200].rstrip(".") + "."
+    missing = [row.get("target_id") or row.get("args", {}).get("target")
+               for row in state.get("pending_targets", {}).values()]
+    labels = list(dict.fromkeys(item for item in missing if isinstance(item, str) and item))
+    if labels:
+        message += " Unresolved targets: " + ", ".join(labels)[:250] + "."
+    if not only_report:
+        message += " Restore the missing measurement or provide a different observation method."
+        if report.get("phase") != "close":
+            message += " Use 'recheck and continue' after the evidence changes."
+        message += " No need to confirm holding again."
     report["message"] = message
     session.log.event(job["id"], "holding_observations", **report)
     return message
@@ -250,23 +313,76 @@ def operator_report(supervisor, job, request):
         update.update(decision="not_applied", message=f"Grasp invalidated by {detail}. No action issued.")
     elif not binding or state.get("lift"):
         update.update(decision="not_applied", message="No matching unresolved lift for this report. No action issued.")
-    elif (previous.get("decision") == "holding_conflict" and previous.get("reply_to") == request["question"]
-          and previous.get("prompt") == prompt):
-        message = accept(supervisor, job, binding, "operator")
-        update.update(decision="reported_held", message=message)
-        if job["holding_report"]["physical_proof"]:
+    elif ((previous.get("decision") == "holding_conflict" and previous.get("reply_to") == request["question"]
+           and previous.get("prompt") == prompt) or
+          (assessment.get("assessment") == "inconclusive" and assessment.get("contact") == "consistent"
+           and previous.get("decision") != "holding_conflict")):
+        report = accept(supervisor, job, binding, "operator")
+        update.update(decision="reported_held", message=report.get("message", "Preserve the reported grasp."))
+        job["operator_update"] = update
+        session.log.event(job["id"], "operator_command", **update)
+        # A completed lift with an inconclusive or conflicting view can be
+        # measured again at its exact receipt path. A closure alone must never
+        # start a new lift. Positive but unpaired samples need another method.
+        refresh = (binding.get("phase") != "close" and binding["path"] == cursor
+                   and failure.get("step", {}).get("tool") == "probe_lift"
+                   and assessment.get("assessment") in ("contradicted", "inconclusive")
+                   and state.get("recheck") == "lift_pending"
+                   and not assessment.get("visual_support")
+                   and not session.log.motion_lock(job["cell"]) and not session.log.outstanding(job["cell"]))
+        if accepted_report(session, job) or refresh:
             request["mode"] = "execute"
-            job["operator_update"] = update
-            session.log.event(job["id"], "operator_command", **update)
             return None
+        return supervisor._recover_report(job, report, operator_reply=True)
     else:
         from harness.resilience.recovery_review import describe_failure
         cause = failure.get("error") or ", ".join(assessment.get("gaps", [])) or "holding unverified"
         cause = describe_failure(cause, failure.get("observation")).rstrip(".")
         message = (f"Operator reports holding on {binding['arm']}. E reports {cause}. "
-                   "Reply 'confirm holding' again to accept it. Matching visual motion permits continuation "
-                   "of the plan. Otherwise only independent observations are allowed. No repeated grasp or lift.")
+                   "Reply 'confirm holding' again to accept it. The decision preserves the recorded measurements "
+                   "and completed actions. No repeated grasp or lift.")
         update.update(decision="holding_conflict", prompt=deepcopy(prompt), message=message)
+    job["operator_update"] = update
+    session.log.event(job["id"], "operator_command", **update)
+    return session._finish(job, "WAITING_INPUT", update["message"], operator_reply=True)
+
+
+def revoke(supervisor, job, request):
+    """Withdraw a scoped decision without turning a correction into a motion command."""
+    from harness.runtime.physical_state import decision
+    from harness.grasp.manipulation import _grasp, _invalidate
+    session = supervisor.session
+    previous = job.get("operator_update", {})
+    pending = previous.get("prompt", {}).get("trial") if previous.get("decision") == "holding_conflict" else None
+    ctx = Invocation(session, job, path_of(job))
+    arms = [arm for arm, state in job.get("grasp_baselines", {}).items()
+            if _grasp(ctx, arm) is state and (decision(job, arm) or state.get("candidate") or state.get("lift"))]
+    if pending:
+        arms = [pending["arm"]]
+    update = dict(mode="revoke_holding", question=request["question"], version=job["version"], path=path_of(job))
+    if len(arms) != 1:
+        update.update(decision="not_applied", message="No unique holding decision to revoke. No action issued.")
+    else:
+        arm = arms[0]
+        state = job.get("grasp_baselines", {}).get(arm)
+        if not state or (pending and state.get("action_id") != pending.get("close_id")):
+            update.update(decision="not_applied", message="The original closure changed. No action issued.")
+        else:
+            _invalidate(ctx, arm, state, ["operator_reported_not_held"])
+            state.setdefault("invalid_gaps", ["operator_reported_not_held"])
+            if job.get("holding_report", {}).get("arm") == arm:
+                job.pop("holding_report")
+            row = decision(job, arm)
+            if row:
+                row.update(accepted=False, status="revoked", physical_proof=False)
+            from harness.runtime.fact_store import FactStore
+            store = FactStore(session, job)
+            for key, value in list(job["facts"].items()):
+                if (isinstance(value, dict) and value.get("arm") == arm and value.get("held") is True
+                        and value.get("target") == state.get("target")):
+                    store.invalidate(key)
+            update.update(decision="revoked", arm=arm, close_id=state["action_id"],
+                          message=f"Operator withdrew holding for {arm}. No action issued. Awaiting instructions.")
     job["operator_update"] = update
     session.log.event(job["id"], "operator_command", **update)
     return session._finish(job, "WAITING_INPUT", update["message"], operator_reply=True)

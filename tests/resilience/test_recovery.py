@@ -195,8 +195,10 @@ class RecoveryTests(unittest.TestCase):
             def plan(self, task, specs, inventory, history):
                 self.history.append(deepcopy(history))
                 arm = "rear" if history["reason"] else "left"
-                return {"outline": [f"adjust {arm}", "measure width"],
-                        "steps": jaw_steps(arm, .016)}
+                steps = jaw_steps(arm, .016)
+                steps[0]["step_id"] = "adjust"
+                return {"outline": [f"adjust {arm}", "measure width"], "steps": steps,
+                        "probes": [{"step_ref": "adjust"}]}
 
         self.bench.unavailable.add("left")
         planner = Planner()
@@ -246,8 +248,8 @@ class RecoveryTests(unittest.TestCase):
         class RepeatingPlanner:
             def plan(self, task, specs, inventory, history):
                 return {"outline": ["grasp", "observe"], "steps": [
-                    {"tool": "grasp_object", "args": {"arm": "left", "width_m": .018}}
-                ]}
+                    {"tool": "grasp_object", "step_id": "grasp", "args": {"arm": "left", "width_m": .018}}
+                ], "probes": [] if "recovery_review" in history else [{"step_ref": "grasp"}]}
 
         planner = RepeatingPlanner()
         task = TaskRequest("Verify the grasp status", verification={"id": "grasp"}, budget={"replans": 3})

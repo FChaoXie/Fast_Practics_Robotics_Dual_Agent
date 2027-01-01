@@ -81,7 +81,15 @@ class ManipulationTests(TestCase):
         self.assertFalse(self.session.pending_images)
         self.assertEqual(self.device.writes[3][1]["contact_effort_nm"], .2)
         self.assertEqual(self.device.writes[4][1]["speed_percent"], 30)
-        self.assertLessEqual(self.db.load(out.job_id)["calls"], 64)
+        job = self.db.load(out.job_id)
+        # Automatic discovery adds one charged local tool per searched exposure.
+        # Keep the original bound for all other operations and the actual task cap.
+        proposals = [e for e in self.db.events(out.job_id) if e["kind"] == "tool"
+                     and e["name"] == "discover_regions"]
+        self.assertTrue(proposals)
+        self.assertEqual(len(proposals), len({e["output"]["frame_id"] for e in proposals}))
+        self.assertLessEqual(job["calls"] - len(proposals), 64)
+        self.assertLessEqual(job["calls"], job["limits"]["calls"])
 
     def test_adaptive_transfer_without_contact_or_width_priors(self):
         for sdk, expected in (([0., .07], .07), (None, .06)):

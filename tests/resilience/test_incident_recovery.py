@@ -16,14 +16,15 @@ class RecoveryAccounting(unittest.TestCase):
                                               "--max-model-requests", "6"]))
         job = {"task": task}
         charge_request(job, "main")
-        estimate(job, {"estimated_rounds": 10})
+        estimate(job, {"probes": [], "estimated_rounds": 10})
         for purpose in ("repair", "repair", "diagnosis", "review"):
             charge_request(job, purpose)
             info = reasoning(job)
             self.assertEqual((info["round"], info["remaining_including_current"], info["severity"]),
-                             (1, 14, "normal"))
+                             (1, 6 - job["requests"], "strict"))
+            self.assertEqual(info["rounds_limit"], 14)
         charge_request(job, "main")
-        estimate(job, {"estimated_rounds": 12})
+        estimate(job, {"probes": [], "estimated_rounds": 12})
         self.assertEqual(job["expected_rounds"], 12)
         with self.assertRaises(BudgetSpent) as exc:
             charge_request(job, "repair")
@@ -36,7 +37,8 @@ class RecoveryAccounting(unittest.TestCase):
             charge_request(job, "main")
         for _ in range(15):
             charge_request(job, "repair")
-        self.assertEqual(reasoning(job)["rounds_limit"], 3)
+        self.assertIsNone(reasoning(job)["rounds_limit"])
+        self.assertEqual(reasoning(job)["effective_main_remaining"], 0)
         self.assertEqual((job["requests"], job["main_rounds"]), (18, 3))
         for purpose in ("repair", "main"):
             with self.assertRaises(BudgetSpent):
@@ -145,7 +147,7 @@ class IncidentTests(unittest.TestCase):
     def test_model_repeating_invalid_input_gets_no_second_identical_repair(self):
         compute = Mock(side_effect=ValueError("invalid argument"))
         self.catalog.register("reject")(compute)
-        plan = dict(steps=[dict(tool="reject", args={"input": 1})])
+        plan = dict(probes=[], steps=[dict(tool="reject", args={"input": 1})])
         advisor = Mock(spec=["plan"])
         advisor.plan.return_value = plan
         result = self.session.run(dict(goal="Check", **plan), advisor=advisor, wait=False)
@@ -157,7 +159,7 @@ class IncidentTests(unittest.TestCase):
         compute = Mock(side_effect=ValueError("bad shape"))
         self.catalog.register("bad_shape")(compute)
         advisor = Mock(spec=["plan"])
-        advisor.plan.return_value = dict(steps=[{"tool": "get_joints"}])
+        advisor.plan.return_value = dict(probes=[], steps=[{"tool": "get_joints"}])
         result = self.session.run({"goal": "Inspect", "steps": [{"tool": "bad_shape"}],
                                    "verification": {"id": "present", "value": "$get_joints.q_rad"}},
                                   advisor=advisor, wait=False)
@@ -174,7 +176,7 @@ class IncidentTests(unittest.TestCase):
         def attempt(i):
             return {"tool": "inspect_part", "target_id": "part", "args": {"angle": i}}
         advisor = Mock(spec=["plan"])
-        advisor.plan.side_effect = [dict(steps=[attempt(i)]) for i in range(1, 6)]
+        advisor.plan.side_effect = [dict(probes=[], steps=[attempt(i)]) for i in range(1, 6)]
         task = dict(goal="Measure", steps=[attempt(0)], budget={"local_retries": 0})
         result = self.session.run(task, advisor=advisor, wait=False)
         self.assertEqual(result.status, "WAITING_INPUT")
@@ -191,7 +193,7 @@ class IncidentTests(unittest.TestCase):
                     budget={"requests": 0, "local_retries": 0},
                     verification={"id": "present", "value": "$get_joints.q_rad"})
         advisor = Mock(spec=["plan"])
-        advisor.plan.return_value = dict(steps=[dict(tool="get_joints")])
+        advisor.plan.return_value = dict(probes=[], steps=[dict(tool="get_joints")])
         blocked = self.session.run(task, advisor=advisor, wait=False)
         job = self.log.load(blocked.job_id)
         self.assertEqual(job["exhausted"], "requests")

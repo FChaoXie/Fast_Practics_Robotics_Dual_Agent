@@ -107,7 +107,10 @@
             <p class="small" id="appliedSettings"></p><p class="small" id="recentSettings"></p>
           </details>
           <p class="small">Prefix a setting with <code>scope=step</code>, once, stage, grasp, task or workcell.
-            Enter <code>explain conflict</code> to review a proposal. Budget edits use <code>scope=task</code>.</p>
+            Enter <code>explain conflict</code> to review a proposal. Absolute budget edits use <code>scope=task</code>.</p>
+          <p class="small" id="budgetNotice"></p>
+          <p class="small">Add to a single blocking limit with <code>/extend 20</code>,
+            or set increments together with <code>/extend requests=20 calls=100 human=2</code>.</p>
           <textarea id="advice" maxlength="2000" rows="2" aria-label="Operator input" aria-describedby="commandHint" placeholder="Enter an instruction or observation"></textarea>
           <div class="row"><button type="button" id="retry">Retry</button><button type="button" id="extend">Extend budget</button>
           <span class="spacer"></span><button id="sendReply" class="btn primary">Send reply</button></div>

@@ -13,7 +13,7 @@ from harness.analysis import critic
 from harness.runtime.cell import ROOT, Inventory, Workcell, read_cell, read_json
 from harness.runtime.journal import Journal, RECONCILIATION_OUTCOMES, compact
 from harness.managed_vision import ManagedVision
-from harness.planner.planning import JsonModel, ModelPlanner, model_review
+from harness.planner.planning import JsonModel, ModelPlanner
 from harness.runtime.session import ToolSession
 from harness.registry.tool_contracts import CATEGORIES
 from harness.registry.tools import build_catalog
@@ -77,8 +77,8 @@ def parser():
             group.add_argument("--task", help="Task name or JSON path")
             group.add_argument("--goal", help="Natural-language goal. In auto mode the model plans the task")
             sp.add_argument("--task-family", help="Stable family label for local Critic comparisons")
-            sp.add_argument("--max-review-requests", dest="review_requests", type=_count,
-                            help="Automatic post-task online review attempts, default 1. Zero keeps it local")
+            sp.add_argument("--max-review-requests", dest="review_requests", type=_count, choices=(0, 1),
+                            help="Reserve one optional terminal review within the total request cap. Default 0")
             sp.add_argument("--verification", type=json.loads)
             sp.add_argument("--max-rounds", dest="rounds", type=_count,
                             help="Main planning rounds only. Repairs, diagnostics and reviews use no main rounds")
@@ -90,6 +90,8 @@ def parser():
                             help="Limit new requests for human input. When exhausted, preserve task state until the limit is extended")
         if cmd == "resume":
             sp.add_argument("job")
+            sp.add_argument("--allow-seated-release", metavar="ARM",
+                            help="With --wait-for-reply, let R decide on verified release in place for this grasp only")
             sp.add_argument("--wait-for-reply", action="store_true",
                             help="Reattach to an unanswered question without retrying or checking actions")
         if cmd == "call":
@@ -107,7 +109,8 @@ def parser():
         if cmd == "advise":
             sp.add_argument("version", type=int)
             sp.add_argument("question")
-            sp.add_argument("text")
+            sp.add_argument("text", nargs="+", help="Reply to the current prompt. "
+                            "Use /extend 20 for one blocking limit or /extend requests=20 calls=100.")
         if cmd == "critic":
             sp.add_argument("--model", action="store_true")
             sp.add_argument("--output", type=Path)
@@ -189,7 +192,13 @@ def execute(args):
             db.signal(args.job, cmd)
             return db.load(args.job)
         if cmd == "advise":
-            return {"matched": db.advise(args.job, args.version, args.question, args.text)}
+            text = args.text if isinstance(args.text, str) else " ".join(args.text)
+            matched = db.advise(args.job, args.version, args.question, text)
+            reply = {"matched": matched}
+            if text.strip().startswith("/extend"):
+                reply["budget_notice"] = (db.load(args.job).get("budget_notice") if matched else
+                                          "Extension declined. Check the question, limits and positive increments.")
+            return reply
         if cmd == "reconcile":
             return db.reconcile(args.action_id, args.outcome, args.operator, args.evidence)
         if cmd == "report":
@@ -198,15 +207,19 @@ def execute(args):
             args.file.write_text(html, encoding="utf-8")
             return {"report": str(args.file.resolve())}
         if cmd == "critic":
-            from harness.review import get_review, review_summary
-            report = critic.analyze(db.events(args.job, with_seq=True))
+            from harness.review import get_review, process
+            report = critic.analyze(db.events(args.job, with_seq=True), checkpoint=db.load(args.job))
             report["automatic"] = get_review(db, args.job, args.library)
             saved = report["automatic"] or {}
-            if args.model and saved.get("model"):
-                report["model"] = saved["model"]
-            elif args.model:
-                report["model"] = model_review(JsonModel(), review_summary(report),
-                                               [catalog.describe(s.name) for s in catalog.search()])
+            if args.model:
+                # Never create a second route around the terminal claim or task ceiling.
+                if saved.get("state") in ("PENDING", "RUNNING", "RETRY"):
+                    process(db, args.job, JsonModel(allow_transport_retry=False))
+                    saved = report["automatic"] = get_review(db, args.job, args.library)
+                if saved.get("model"):
+                    report["model"] = saved["model"]
+                else:
+                    report["model_status"] = saved.get("reason") or saved.get("state") or "no_terminal_review"
             if args.output:
                 args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
             return report
@@ -224,6 +237,10 @@ def execute(args):
         planner = advisor if mode == "model" else None
         options = dict(advisor=advisor, wait=not getattr(args, "once", False), console=True)
         attach = cmd == "resume" and getattr(args, "wait_for_reply", False)
+        if getattr(args, "allow_seated_release", None) is not None:
+            if not attach:
+                raise ValueError("--allow-seated-release requires --wait-for-reply")
+            options["allow_seated_release"] = args.allow_seated_release
         with ExitStack() as stack:
             if vision and not attach:
                 stack.enter_context(vision)

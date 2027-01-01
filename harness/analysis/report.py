@@ -135,7 +135,9 @@ def _failures(report):
     rows = []
     for row in report["failure_chain"]:
         detail = row.get("reason") or row.get("text") or row.get("strategy")
-        if row.get("feedback"):
+        if row.get("instruction_counts"):
+            detail = ", ".join(f"{count} {_text(status)}" for status, count in row["instruction_counts"].items())
+        elif row.get("feedback"):
             detail = _text(detail) + _details("Observed feedback", row["feedback"])
         elif row.get("kind") in ("tool", "controller_wait"):
             detail = _text(detail) + _details("Observation", row)
@@ -153,6 +155,8 @@ def _failures(report):
     return ('<section><h2>Failures, recovery and action evidence</h2>'
             + highlight("First deviation", report["first_deviation"])
             + highlight("Last recorded blocker", report["final_blocker"])
+            + _details("Unresolved errors", report["unresolved_errors"])
+            + _details("Verified alternatives and sample sizes", report["verified_alternatives"])
             + _table(["Event", "Record", "Tool or arm", "Logged stage", "Reason or response", "Receipt"], rows)
             + "</section>")
 
@@ -206,7 +210,7 @@ def render(job, events, actions):
     start = next((e for e in events if e["kind"] == "start"), {})
     tools = [e for e in events if e["kind"] == "tool"]
     plans = [e for e in events if e["kind"] == "plan"]
-    report = critic.analyze(events)
+    report = critic.analyze(events, checkpoint=job)
     metrics = report["metrics"]
     devices = "".join(f'<span class="device">{_text(d)}</span>' for d in start.get("devices", []))
     times = [e["time"] for e in events if "time" in e]
@@ -214,13 +218,29 @@ def render(job, events, actions):
     stamp = (datetime.fromtimestamp(origin, timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
              + " UTC+8" if times else "Timestamp unavailable")
     duration = f"{times[-1] - origin:.3f} s" if len(times) > 1 else "—"
-    stats = [("Elapsed time", duration), ("Plan versions", len(plans)),
-             ("Main rounds", job.get("main_rounds")), ("Model requests", job.get("requests", metrics["reasoning_requests"])),
-             ("Tool and skill calls", len(tools)), ("Captures", job.get("captures", metrics["captures"])),
+    def seconds(name):
+        value = metrics.get(name)
+        return f"{value / 1000:.3f} s" if value is not None else "Unknown"
+    stats = [("Wall time", duration), ("Active time", seconds("active_ms")),
+             ("Paused", seconds("paused_ms")), ("Waiting for input", seconds("human_ms")),
+             ("Model time", seconds("model_ms")), ("Tool time", seconds("tools_ms")),
+             ("Capture time", seconds("capture_ms")), ("Other nested tool time", seconds("nested_tool_ms")),
+             ("Other top-level tool time", seconds("root_tool_ms")),
+             ("Controller time", seconds("motion_ms")), ("Reconciliation", seconds("reconcile_ms")),
+             ("Plan versions", metrics["plan_versions"]),
+             ("Main rounds", job.get("main_rounds", metrics["main_rounds"])), ("Model requests", job.get("requests", metrics["reasoning_requests"])),
+             ("Tool and skill calls", len(tools)), ("Logical operations", metrics["logical_operations"]),
+             ("Top-level calls", metrics["top_level_calls"]), ("Nested calls", metrics["nested_calls"]),
+             ("Tool charges", job.get("calls", metrics["tool_charges"])),
+             ("Captures", job.get("captures", metrics["captures"])), ("Valid exposures", metrics["valid_exposures"]),
              ("Input refreshes", metrics["upstream_refreshes"]), ("Local recoveries", metrics["local_recoveries"]),
-             ("Model recoveries", metrics["model_recoveries"]), ("Human requests", metrics["human_requests"]),
+             ("Model recoveries", metrics["model_recoveries"]), ("Human request events", metrics["human_events"]),
+             ("Input wait events", metrics["waiting_events"]), ("Resume events", metrics["resume_events"]),
+             ("Human charges", job.get("human", metrics["human_charges"])),
              ("Matched replies", metrics["human_interventions"]), ("Action records", len(actions)),
-             ("Not sent", metrics["not_sent"])]
+             ("Dispatched actions", metrics["dispatched_actions"]), ("Completed actions", metrics["completed_actions"]),
+             ("Not sent", metrics["not_sent"]), ("Trial lifts", metrics["trial_lifts"]),
+             ("Reported lifts", metrics["reported_lifts"]), ("Measured lifts", metrics["verified_lifts"])]
     cards = "".join(f"<div><small>{label}</small><b>{_text(value)}</b></div>" for label, value in stats)
     receipts = []
     for action in actions:
@@ -244,11 +264,18 @@ def render(job, events, actions):
 <small>Task ID {_text(job["id"])}  ·  Calibration version {_text(start.get("calibration"))}</small>
 <div class="devices">Devices {devices or "—"}</div>
 <div class="stats">{cards}</div></header>
+{_details("Model requests by purpose", metrics["request_counts"])}{_details("Model errors", metrics["request_failures"])}
+{_details("Operator instruction outcomes at this checkpoint", report["instruction_summary"])}
 {_failures(report)}
 <section><h2>Plans and revisions</h2>{_plans(plans)}</section>
 <section><h2>Measurements and verification</h2>{_measurements(tools)}
+{_details("Criteria and cited evidence", job.get("criterion_status", []))}
+{_details("Historical witnesses", job.get("process_witnesses", {}))}
 {_details("Goal and verification rules", task)}{_details("Saved observations and step results", job.get("facts", {}))}</section>
-<section><h2>Action receipts</h2>{_table(["Device", "Operation", "Step path", "Action status", "Action ID and details"], receipts)}</section>
+<section><h2>Action receipts</h2>{_table(["Device", "Operation", "Step path", "Action status", "Action ID and details"], receipts)}
+<p class="note">Several calls may use one observation or receipt. Only distinct completed receipts count toward multiple completions at a step.</p>
+{_details("Reused evidence and steps with multiple completions", report["repetitions"])}
+{_details("Dispatch attempts and feedback by step", report.get("action_steps", []))}</section>
 <section><h2>Tool and skill calls</h2>{_tool_summary(tools)}</section>
 <section><h2>Event timeline</h2><p class="note">Events appear in journal order. Expand a row to see errors, recovery attempts and raw event data. Each parent call includes the time spent on nested calls.</p>
 {_timeline(events, origin)}</section>

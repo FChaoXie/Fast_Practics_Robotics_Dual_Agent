@@ -33,6 +33,14 @@ def _save(ctx, frame):
     return str(final)
 
 
+def save_keyframe(ctx, frame):
+    """Persist an already accepted exposure without acquiring a replacement."""
+    if not frame.get("keyframe_path"):
+        frame["keyframe_path"] = _save(ctx, frame)
+        ctx.event("keyframe", path=frame["keyframe_path"], camera=frame["camera"], arm=frame.get("arm"),
+                  frame_id=frame["frame_id"], last_action_id=frame["last_action_id"])
+
+
 def _poses(ctx, arms, settings, phase):
     poses = {}
     for key in arms:
@@ -128,7 +136,8 @@ def capture_keyframe(ctx, camera=None, arm=None, save=True):
             # Missing extrinsics do not invalidate a camera-frame measurement.
             pass
     if save:
-        frame["keyframe_path"] = _save(ctx, frame)
-        ctx.event("keyframe", path=frame["keyframe_path"], camera=camera, arm=arm,
-                  frame_id=frame["frame_id"], last_action_id=frame["last_action_id"])
+        save_keyframe(ctx, frame)
+    # Only the actual stationary capture can be passed back to find_object.
+    # A copied dictionary with a substituted pose and the same UUID is not a frame.
+    ctx.session.__dict__.setdefault("_live_keyframes", {})[camera] = frame
     return frame
